@@ -1,67 +1,71 @@
-# astro-a100 workspace tools
+# AReaL workspace tools (AiLab SLE)
 
-Tools for the temporary AReaL workspace on `astro-a100` (a rented matpool container: 24
-CPU, 180 GB RAM, two A100-PCIE-40GB, Guangzhou / China Mobile egress), set up 2026-11-14
-after the phai and ailab machines became unavailable. Adapted from `../ailab/`. The
-machine-side copy under `/root/lgx/bin` is disposable; this directory is the source and
-`install.sh` puts it back.
+Tools for the AReaL workspace on the AiLab SLE GPU worker (`phai-ssh-gpu`: 128 CPU, 1.4
+TiB RAM, 8 × H200, quota group `llmagent_sle_gpu`) and its dev machine `science-agent`
+(`phai-ssh`: 6 cores, 13 GiB, the only machine with a route out). The workspace itself
+is on GPFS at `/root/phai-data/lgx` — a symlink to
+`/mnt/shared-storage-gpfs2/gpfs2-agent-sle/phai-labs/lgx` — so it survives any pod. The
+machine-side copy under `/root/phai-data/lgx/bin` is disposable; this directory is the
+source and `install.sh` puts it back.
 
-## What the machine can and cannot do (measured 2026-11-14)
+## What the machines can and cannot do (measured 2026-11-18)
 
-| Item          | Result                                                                                                                                                                                                                        |
-| ------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Privileges    | Unprivileged Docker container: no `CAP_SYS_ADMIN`/`NET_ADMIN`, seccomp + AppArmor `docker-default`, cgroups read-only, `mount` and `unshare` (incl. user namespaces) denied, no `/dev/kvm`, no `/dev/net/tun`, no init system |
-| Docker        | Static dockerd 27.3.1 (`vfs`, no bridge/iptables) starts, but `docker import` already fails with `unshare: operation not permitted`; no container can run. Docker Hub is also blocked                                         |
-| Codex sandbox | Not available (bubblewrap needs user namespaces; the legacy landlock path panics). Codex runs with `danger-full-access`; `codex-hooks/guard.py` is the only seatbelt                                                          |
-| Network       | Direct: GitHub, PyPI/tuna, `api.deepseek.com`, the CPA trojan exits. Blocked: HuggingFace, OpenAI, Google, Docker Hub                                                                                                         |
+| Item       | Result                                                                                                                                                                                                                                                                                 |
+| ---------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| GPU worker | Pod `ws-f7d3b33ab4592aac-worker-79pg6` (`gpu-lg-cmc-h-h200-1745`), root, user namespaces permitted. Rootfs is tmpfs and the platform may reclaim the pod: keep nothing of value on it                                                                                                  |
+| Drivers    | `/lib` and `/bin` point into the pod's shared rootfs, where 21 `libnvidia*`/`libcuda*` files and `nvidia-smi` are 0 bytes; the real driver (595.71.05) is at `/usr/lib/x86_64-linux-gnu` (`bin/lib.sh` adds it to `LD_LIBRARY_PATH`). Then 8 × 140 GiB                                 |
+| GPUs       | 4–7 are held by the self-hosted SGLang service (Qwen3.8-27B-FP8); 0–3 are for training but shared — read `/usr/bin/nvidia-smi` before claiming a card                                                                                                                                  |
+| Network    | The worker reaches no public host: dependencies through the dev machine's Nexus `:18080`, egress through its relay `:23787` (an HTTP proxy) — both at the dev machine's stable DNS name, not its pod IP. The dev machine exits via `httpproxy-headless.kubebrain.svc.pjlab.local:3128` |
+| Models     | CPA on the dev machine, `…science-agent….svc.pjlab.local:8317/v1` from the worker; SGLang gateway `127.0.0.1:23000/v1` on the worker (bearer auth)                                                                                                                                     |
+| Disk       | GPFS 1.0 TB, ~585 GB free, shared with colleagues' directories. Stop below the 40 GB floor                                                                                                                                                                                             |
 
-## Layout on the machine (`/root/lgx`)
+## Layout on the machine (`/root/phai-data/lgx`)
 
 `Areal/` checkout (the primary working directory), `_worktrees/`, `_artifacts/`,
 `_notes/`, `bin/` (this directory), `home/` (HOME, uv cache,
-`CODEX_HOME=home/.codex-cpa`), `tmp/` (TMPDIR), `cpa/` (CPA stack, mode 700). The
-machine-level agent rules are `AGENTS-workspace.md`, installed as `/root/lgx/AGENTS.md`.
-SSH and Codex land in `Areal/` (the repo checkout), not the parent directory.
+`CODEX_HOME=home/.codex-cpa`), `tmp/` (TMPDIR), plus the data this workspace
+accumulates: `benchmark/`, `datasets/`, `models/`, `eval-runs/` and
+`sglang-qwen38-serve/` (the serving stack on GPUs 4–7, off limits). The machine-level
+agent rules are `AGENTS-workspace.md`, installed as `/root/phai-data/lgx/AGENTS.md`. SSH
+and Codex land in `Areal/` (the repo checkout), not the parent directory.
+
+The workspace root is declared once, in `workspace.env`; everything else reads
+`AREAL_WORKSPACE_ROOT` from it. Changing GPFS mounts means repointing the
+`/root/phai-data` symlink, not editing scripts.
 
 ## Install and check
 
 ```bash
-areal-ssh 'cd /root/lgx/Areal && scripts/astro/install.sh'   # copies bin/, runs guard tests + doctor
-areal-ssh doctor.sh                                           # before any long job
+areal-ssh 'cd /root/phai-data/lgx/Areal && scripts/astro/install.sh'   # copies bin/, runs guard tests + doctor
+areal-ssh doctor.sh                                                     # before any long job
 ```
 
-`install.sh` never writes `cpa/keys` or an existing `home/.codex-cpa/config.toml`. The
-config was placed once from the AiLab backup
-(`~/phai-backup/secrets-20261113/credentials.tar`,
-`root/phai-dev/home/.codex-cpa/config.toml`, project path changed to `/root/lgx/Areal`).
-`uv` (0.11.1) is the WSL binary copied to `home/.local/bin`. `codex` (0.169.0) must be
-the whole standalone release directory (`~/.codex/packages/standalone/releases/<ver>/`
-on WSL, copied to `home/.local/lib/codex/` and symlinked): a lone `codex` binary starts,
-but every tool call fails because `codex-code-mode-host` is missing. `doctor.sh` checks
-for it.
+`install.sh` never overwrites an existing `home/.codex-cpa/config.toml`. The config sets
+the CPA provider and keeps `*KEY*` out of the environment Codex's commands see; its
+`base_url` must match the machine the job runs on (loopback on the dev machine, the dev
+machine's DNS name from the worker). `uv` is installed in `home/.local/bin` (and
+`bin/`); `codex` must be the whole standalone release directory, not a lone binary: the
+binary starts, but every tool call then fails because `codex-code-mode-host` is missing,
+and `doctor.sh` checks for it. Both machines already have `/usr/local/bin/codex`
+(0.170.0) pointing into a colleague's read-only release directory, which satisfies that
+check; a copy of our own belongs in `home/.local/lib/codex/` with a symlink in
+`home/.local/bin`. The dispatch tooling under `bin/` is not installed as of 2026-11-18 —
+run `install.sh` before using the dispatch path.
 
-## CPA (`cpactl.sh`, installed as `/root/lgx/bin/cpactl`)
+## Models
 
-The phai-cpa compose project rebuilt as native processes, because Docker cannot run
-here:
-
-| Service | Binary                                                        | Listens                                                            | Notes                                                                                                                                |
-| ------- | ------------------------------------------------------------- | ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------ |
-| egress  | mihomo v1.19.32                                               | 127.0.0.1:17893 (US exit), 127.0.0.1:17894 (Gemini fallback group) | the original cpu1 `mihomo/config.yaml`, dialling the same trojan exits directly; only `allow-lan`/`bind-address` changed to loopback |
-| cpa     | CLIProxyAPI v8.0.42 (official release, checksum verified)     | 127.0.0.1:8317                                                     | the original `keys/config.yaml`; only `server.host` → 127.0.0.1 and `oauth.auth-dir` → `/root/lgx/cpa/keys/auths`                    |
-| keeper  | CPA Usage Keeper v2.0.1 (official release, checksum verified) | \*:18319 (login required)                                          | env adapted to loopback addresses; DB restored from the 2026-11-12 AiLab backup (`keys/keeper/app.db`)                               |
-
-```bash
-areal-ssh cpactl status        # services, 401 from the API without a key, egress 204
-areal-ssh cpactl start         # after a container restart (idempotent)
-ssh -N -L 8317:127.0.0.1:8317 -L 18319:127.0.0.1:18319 astro-a100   # use it / see the dashboard from WSL
-```
-
-The OAuth credential is shared with any other CPA that has a copy (the AiLab one is down
-as of 2026-11-14). Run only one CPA that refreshes it; two refreshers invalidate each
-other's refresh token.
+Nothing in this directory runs a model gateway. The CPA used by Codex runs on the dev
+machine (`/root/phai-cpa`, port 8317) and is reached from the worker at
+`http://science-agent.zhangzhixia-p.ailab-llmagent.svc.pjlab.local:8317/v1`; the DNS
+name is stable, the pod IP is not. The SGLang service on GPUs 4–7 is driven by
+`/root/phai-data/lgx/sglang-qwen38-serve/bin/serve.sh start|stop|status` on the worker
+(settings in `serve.env`), which is the workspace's own state, not this toolkit's.
 
 ## WSL entry points (`wsl/`, installed in `~/.local/bin`)
+
+`phai-ssh` and `phai-ssh-gpu` are the general entry points to the two machines. The
+tools below add the AReaL workspace environment and the job protocol on top of the same
+SSH route.
 
 | Tool                                              | Use                                                                                                                           |
 | ------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
@@ -70,7 +74,9 @@ other's refresh token.
 | `areal-wait [--every S] [--max S] codex\|job ...` | poll `bin/check.sh` until the job ends; run it in the background                                                              |
 | `areal-sync [<branch>]`                           | push, merge, clean sync ref, re-install tools if `scripts/astro/` changed (see below)                                         |
 
-The SSH host defaults to `astro-a100`; override with `AREAL_SSH_HOST`.
+The SSH host defaults to `phai-gpu` (the GPU worker); override with `AREAL_SSH_HOST`
+(`phai-ailab` for the dev machine). The remote workspace root defaults to
+`/root/phai-data/lgx`; override with `AREAL_REMOTE_ROOT`.
 
 ```bash
 areal-sync                                     # sync current branch
@@ -83,8 +89,8 @@ areal-wait job codex/<topic> <task>
 
 ## Syncing code
 
-The checkout's `origin` is the public GitHub fork. The WSL remote `astro`
-(`astro-a100:/root/lgx/Areal`) has a push refspec that maps `<branch>` to
+The checkout's remote `alex` is the public GitHub fork. The WSL remote `astro`
+(`phai-gpu:/root/phai-data/lgx/Areal`) has a push refspec that maps `<branch>` to
 `sync/<branch>`. Use `areal-sync` to push, merge and clean up in one step:
 
 ```bash

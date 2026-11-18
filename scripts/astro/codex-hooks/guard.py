@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PreToolUse guard for every Codex job in the AReaL workspace on astro-a100 ($CODEX_HOME/hooks.json).
+"""PreToolUse guard for every Codex job in the AReaL workspace on the AiLab SLE machines ($CODEX_HOME/hooks.json).
 
 Codex runs here WITHOUT a filesystem sandbox: the machine is an unprivileged container that denies user
 namespaces, and Codex's Linux sandbox needs bubblewrap (tested 2026-11-14: bwrap "No permissions to create new
@@ -26,7 +26,7 @@ import sys
 import time
 from pathlib import Path
 
-# bin/codex-hooks/guard.py -> the workspace root (/root/lgx).
+# bin/codex-hooks/guard.py -> the workspace root (/root/phai-data/lgx).
 ROOT = Path(__file__).resolve().parents[2]
 LOG = ROOT / "tmp" / "codex-guard.log"
 LGX = re.escape(str(ROOT))

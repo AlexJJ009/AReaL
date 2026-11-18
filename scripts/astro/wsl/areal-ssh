@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# areal-ssh: run a command on the AReaL remote server (currently astro-a100), retrying only connection-setup
+# areal-ssh: run a command on the AReaL remote server (the AiLab SLE GPU worker), retrying only connection-setup
 # failures. Adapted from phai-ssh (2026-11-14).
 #
 # Usage: areal-ssh [--deadline SECONDS] [--raw] [ssh options...] 'remote command'
@@ -12,7 +12,7 @@
 # sockets (the master is stopped first). Not retried: the remote command's own exit status, or a drop after
 # the command started.
 set -u
-host=${AREAL_SSH_HOST:-astro-a100}
+host=${AREAL_SSH_HOST:-phai-gpu}
 deadline=100; raw=0
 while [ $# -gt 0 ]; do
   case $1 in
@@ -21,7 +21,7 @@ while [ $# -gt 0 ]; do
     *) break ;;
   esac
 done
-_remote_root="${AREAL_REMOTE_ROOT:-/root/lgx}"
+_remote_root="${AREAL_REMOTE_ROOT:-/root/phai-data/lgx}"
 if [ $# -ge 1 ] && [ "$raw" = 0 ]; then
   set -- "${@:1:$#-1}" "[ -r $_remote_root/bin/lib.sh ] && . $_remote_root/bin/lib.sh; ${!#}"
 fi

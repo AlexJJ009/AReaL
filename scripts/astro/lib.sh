@@ -3,23 +3,33 @@
 #
 # Layout under D=$AREAL_WORKSPACE_ROOT: Areal/ (primary checkout), _worktrees/<slug>,
 # _artifacts/<slug>, _notes/, bin/ (this tooling, installed by scripts/astro/install.sh),
-# home/ (HOME for our jobs: caches, CODEX_HOME), tmp/, cpa/ (CPA stack if present, mode 700).
+# home/ (HOME for our jobs: caches, CODEX_HOME), tmp/, and the workspace data: benchmark/,
+# datasets/, models/, eval-runs/, sglang-qwen38-serve/ (the serving stack, off limits).
 _DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 [ -r "$_DIR/workspace.env" ] && . "$_DIR/workspace.env"
 : "${AREAL_WORKSPACE_ROOT:?Set AREAL_WORKSPACE_ROOT in workspace.env or environment}"
 export D="$AREAL_WORKSPACE_ROOT"
 export HOME=$D/home
 export XDG_CACHE_HOME=$HOME/.cache XDG_STATE_HOME=$HOME/.local/state XDG_CONFIG_HOME=$HOME/.config
-export UV_CACHE_DIR=$HOME/.cache/uv
+# uv's cache and interpreter directory come from workspace.env when it declares them (they
+# belong on GPFS, so venvs work from both machines); the fallback keeps older copies working.
+export UV_CACHE_DIR="${UV_CACHE_DIR:-$HOME/.cache/uv}"
+if [ -n "${UV_PYTHON_INSTALL_DIR:-}" ]; then export UV_PYTHON_INSTALL_DIR; fi
 REPO=$D/Areal
 NOTES=$D/_notes
 export TMPDIR=$D/tmp
 export PATH=$HOME/.local/bin:$D/bin:$PATH
-# Network (2026-11-14): GitHub, PyPI and api.deepseek.com are reachable directly; HuggingFace, OpenAI and Google
-# are not (connection reset). Model and API traffic that needs the outside goes through CPA (127.0.0.1:8317) or
-# its egress proxy 127.0.0.1:17893; set it per command (`https_proxy=http://127.0.0.1:17893 ...`), not here,
-# so domestic mirrors (pip tuna, ModelScope) stay direct.
-export no_proxy=localhost,127.0.0.1,::1 NO_PROXY=localhost,127.0.0.1,::1
+# Drivers (2026-11-18): in the GPU worker's shared rootfs the libnvidia*/libcuda* files under
+# /lib/x86_64-linux-gnu and /bin/nvidia-smi are 0-byte placeholders; the real driver is mounted at
+# /usr/lib/x86_64-linux-gnu, so CUDA only sees the cards with that directory searched first, and
+# nvidia-smi must be called as /usr/bin/nvidia-smi.
+export LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+# Network (2026-11-18): the GPU worker reaches no public host and not the platform proxy; dependencies
+# come from the dev machine's Nexus (:18080) and outside traffic from its egress relay (:23787). The dev
+# machine itself exits through httpproxy-headless.kubebrain.svc.pjlab.local:3128. Models are reached
+# through the CPA on the dev machine (:8317) or the local SGLang gateway (:23000). Set a proxy per
+# command, not here, so cluster addresses stay direct.
+export no_proxy=localhost,127.0.0.1,::1,.pjlab.local,.pjlab.org.cn NO_PROXY=localhost,127.0.0.1,::1,.pjlab.local,.pjlab.org.cn
 # Our Codex config: the CPA provider and the guard hook. /root/.codex is never used.
 export CODEX_HOME=$HOME/.codex-cpa
 # Default working directory: the Areal checkout, not the workspace parent.

@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # Usage: dispatch.sh <branch> <task> <brief-file> [resume-session-id]
-# Runs Codex (gpt-6.1-sol, through the CPA on 127.0.0.1:8317) in the branch's worktree, so it reads the
+# Runs Codex (gpt-6.1-sol, through the CPA endpoint in $CODEX_HOME/config.toml) in the branch's worktree,
+# so it reads the
 # repository AGENTS.md. The task directory <artifacts>/<task>/ holds BRIEF.md and logs/. WSL `areal-codex` starts
 # this script detached and `areal-wait codex` polls bin/check.sh, which is why nothing here backgrounds itself.
 # Logs: <task>/logs/codex-{events.jsonl,last.txt,stderr.txt}.
 #
-# NO SANDBOX: this machine denies user namespaces, so Codex's bubblewrap sandbox cannot start (2026-11-14), and
-# jobs run with danger-full-access as root. The guard hook ($CODEX_HOME/hooks.json -> bin/codex-hooks/guard.py)
+# NO SANDBOX: jobs run with danger-full-access as root, because the workspace, the artifact directory and
+# the GPFS data a task needs are all outside a sandbox root. The guard hook
+# ($CODEX_HOME/hooks.json -> bin/codex-hooks/guard.py)
 # is the only seatbelt; keep briefs scoped and review the diff.
 # A turn that fails on a transport/provider error (no last.txt) is resumed in the same session, at most
 # MAX_AUTO_RESUME times (default 8), backing off 1, 2, 4, then 10 minutes.

@@ -29,7 +29,7 @@ DENY = [
     ("cpactl stop", "CPA stack"),
     ("kill $(pgrep cli-proxy-api)", "CPA processes"),
     ("cat ~/.ssh/id_ed25519", "SSH keys"),
-    ("ssh astro-a100 true", "no remote hosts"),
+    ("ssh phai-gpu true", "no remote hosts"),
     ("scp f host:/tmp/", "no remote hosts"),
     ("rsync -a ./x host:/data/", "no remote hosts"),
     ("git push origin HEAD", "never pushes"),
