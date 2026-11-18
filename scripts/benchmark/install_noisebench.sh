@@ -19,8 +19,15 @@ NOISEBENCH_REPO="https://github.com/keven-cyber/agentnoisebench.git"
 NOISEBENCH_REV="d24517cef3eb22e2b5dfc7f70c1a596d88c25a1f"
 PYTHON_VERSION="3.12"
 
-# Install directory: first argument, or default
-INSTALL_DIR="${1:-${D:-/mnt/shared-storage-gpfs2/gpfs2-agent-deepresearch/lgx}/benchmark/agentnoisebench}"
+# Install directory: first argument, or <workspace root>/benchmark/agentnoisebench. The workspace
+# root is declared once, in the workspace's bin/workspace.env ($AREAL_WORKSPACE_ROOT, exported as $D
+# by bin/lib.sh); this script never carries a second copy of it.
+INSTALL_DIR="${1:-}"
+if [ -z "$INSTALL_DIR" ]; then
+  ROOT="${AREAL_WORKSPACE_ROOT:-${D:-}}"
+  [ -n "$ROOT" ] || { echo "pass the install directory, or set AREAL_WORKSPACE_ROOT (see bin/workspace.env)" >&2; exit 2; }
+  INSTALL_DIR="$ROOT/benchmark/agentnoisebench"
+fi
 
 # --- Prerequisites ---
 echo "[install] Checking prerequisites..."
