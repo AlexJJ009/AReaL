@@ -54,6 +54,7 @@ by `bin/lib.sh`), not `/tmp`; files worth keeping go to the task's artifact dire
 | Path                                 | Contents                                                                                                |
 | ------------------------------------ | ------------------------------------------------------------------------------------------------------- |
 | `Areal/`                             | Primary checkout on `codex/sao-math` (remote `alex`: the public GitHub fork)                            |
+| `AReaL.git`                          | Bare repository: the common source every checkout here fetches from (WSL remote `ailab`)                |
 | `_worktrees/<slug>/`                 | One worktree per branch; `<slug>` is the branch name with `/` → `-`                                     |
 | `_artifacts/<slug>/<task>/`          | Task outputs: `BRIEF.md`, `logs/`, `REPORT.md`, evidence, run outputs (see below)                       |
 | `_notes/`                            | Long-lived records that outlive any single task: backlog, grants, decision logs (see below)             |
@@ -87,6 +88,13 @@ worktree so they survive branch deletion. Keep them current; delete completed it
 
 ## Branches, worktrees and jobs
 
+- **Code arrives by git, it is not edited over SSH.** `AReaL.git` next to the checkout
+  is a bare repository and the common source for every checkout here; WSL has it as
+  remote `ailab`. The flow is `git push ailab <branch>` in WSL, then
+  `git fetch ailab && git merge --ff-only ailab/<branch>` here. Both sides are shallow
+  clones, so the bare repository has `receive.shallowUpdate true`. The one exception is
+  a Codex task dispatched with `bin/dispatch.sh`, which edits inside its own worktree
+  and leaves the result uncommitted for review.
 - Create worktrees only with `bin/new-worktree.sh <branch> [<base>]`. Branches are
   `codex/<topic>`, merged back into `codex/sao-math`.
 - A worktree holds source changes only. Run outputs, data copies and logs go to the

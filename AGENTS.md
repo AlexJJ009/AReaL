@@ -38,6 +38,31 @@ availability, paths and launch tools belong in the current workspace instruction
   Delete completed cleanup plans, disposable prompts and obsolete backups after use;
   keep reusable instructions and unique experimental evidence.
 
+### Where the work runs
+
+The AiLab side is two machines sharing one GPFS workspace (`$D`): the dev machine
+`science-agent` and a disposable GPU worker pod. The workspace instructions
+(`scripts/ailab/AGENTS-workspace.md`) hold the hostnames, paths and launch tools.
+
+- **Write code in WSL, move it with git.** Editing, static checks, pre-commit and small
+  CPU tests happen in the WSL checkout. The bare `AReaL.git` on the workspace
+  (`$D/AReaL.git`, WSL remote `ailab`) is the common source for every AiLab checkout:
+  `git push ailab <branch>` here, then
+  `git fetch ailab && git merge --ff-only ailab/<branch>` in `$D/Areal`. No patch files
+  are passed between the two sides, and nothing is edited over SSH except a Codex task
+  dispatched with `bin/dispatch.sh`, whose changes are reviewed before they are
+  committed.
+- **Never build or run a test suite on the dev machine.** `science-agent` has 6 cores
+  and 13 GiB and is shared with the phai-relay project; a direct `pytest` there took its
+  load to 130 and blocked SSH for an hour (phai-relay, 2026-11-16). `uv sync` and any
+  CUDA-stack install are the same kind of load. The dev machine is for git, the Nexus
+  mirror and the egress relay only.
+- **Heavy work goes to the GPU worker, detached.** Queue it rather than holding the SSH
+  session: `areal-ssh "pueue add -- <cmd>"` or `run-job.sh <branch> <task> -- <cmd>`,
+  then poll with `areal-wait`. A fresh pod needs `scripts/ailab/bootstrap.sh` first.
+- The WSL `.claude/hooks/bash_guard.py` refuses a build or test aimed at the dev
+  machine; `# guard:allow <reason>` overrides it on the user's explicit request only.
+
 ### LLM APIs for users and judges
 
 - Use the approved DeepSeek models: `deepseek-flash` on the official API, or
@@ -81,6 +106,7 @@ uv run python docs/generate_cli_docs.py
 - No hardcoded secrets, paths, or endpoints.
 - No skipping pre-commit hooks.
 - No guessing cluster configs or rebuilding CUDA/driver stacks.
+- No builds or test suites on the AiLab dev machine (see *Where the work runs*).
 - Check each test's hardware and service requirements; explain unavailable checks.
 
 **Always do**:
