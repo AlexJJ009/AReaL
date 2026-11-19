@@ -61,7 +61,10 @@ The AiLab side is two machines sharing one GPFS workspace (`$D`): the dev machin
   session: `areal-ssh "pueue add -- <cmd>"` or `run-job.sh <branch> <task> -- <cmd>`,
   then poll with `areal-wait`. A fresh pod needs `scripts/ailab/bootstrap.sh` first.
 - The WSL `.claude/hooks/bash_guard.py` refuses a build or test aimed at the dev
-  machine; `# guard:allow <reason>` overrides it on the user's explicit request only.
+  machine, and a `git commit` or `git push` run over `areal-ssh` -- a commit made on
+  that side diverges the checkout and the next `--ff-only` sync refuses. Writing a file
+  over SSH is not blocked: until something commits it, it is only a dirty checkout.
+  `# guard:allow <reason>` overrides the guard on the user's explicit request only.
 
 ### LLM APIs for users and judges
 
