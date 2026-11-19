@@ -107,11 +107,28 @@ class EpisodeContext:
 _CONTEXT_CACHE: dict[str, EpisodeContext] = {}
 
 
-def episode_context(domain: str) -> EpisodeContext:
-    """Rebuild a domain's system prompt and tool schemas from the tau2 registry.
+def load_context_file(path: str | Path) -> None:
+    """Populate the context cache from ``dump_agent_context.py`` output.
 
-    Imported lazily so the full variant, and the tests, do not need tau2
-    installed.
+    This is how the lite variant runs where tau2 is not installed: the system
+    prompt and tool schemas are dumped once on a machine that has it.
+    """
+    payload = json.loads(Path(path).read_text())
+    for domain, context in payload.items():
+        if not context.get("system_prompt") or not context.get("tools"):
+            raise ValueError(f"{path}: {domain} has no system_prompt or tools")
+        _CONTEXT_CACHE[domain] = EpisodeContext(
+            system_prompt=context["system_prompt"], tools=context["tools"]
+        )
+    logger.info("loaded agent context for %s", ", ".join(sorted(payload)))
+
+
+def episode_context(domain: str) -> EpisodeContext:
+    """A domain's system prompt and tool schemas.
+
+    Served from the cache when ``--context-file`` was given, otherwise rebuilt
+    from the tau2 registry, imported lazily so the full variant and the tests
+    do not need tau2 installed.
     """
     if domain in _CONTEXT_CACHE:
         return _CONTEXT_CACHE[domain]
@@ -382,6 +399,9 @@ async def run(args: argparse.Namespace) -> int:
         logger.error("no input files")
         return 2
 
+    if args.context_file:
+        load_context_file(args.context_file)
+
     trajectories: list[NormalizedTrajectory] = []
     for path in paths:
         domain = args.domain or infer_domain(path)
@@ -502,6 +522,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--domain",
         choices=_DOMAIN_HINTS,
         help="override the domain inferred from the file name (lite needs it)",
+    )
+    parser.add_argument(
+        "--context-file",
+        help="JSON from scripts/tau2/dump_agent_context.py; lets the lite "
+        "variant run without tau2 installed",
     )
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--concurrency", type=int, default=16)

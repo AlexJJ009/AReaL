@@ -304,6 +304,22 @@ class Tau2PPOConfig(AsyncEvalPPOConfig):
     user_reliability_weight: bool = False
     user_reliability_shrink_k: float = 2.0
     user_reliability_warmup_epochs: int = 2
+    # Post-task self-check. After an episode ends and its reward is fixed, the
+    # same actor reports user-side events as JSON; a lookup turns them into
+    # Q_i and omega_i = stopgrad(Q_i) scales only that trajectory's policy
+    # surrogate loss. The self-check turn never enters the actor loss, the GAE
+    # or the token count.
+    selfcheck: bool = False
+    # "full" re-serialises the transcript with [#n] ids so events can be
+    # located; "lite" appends the instruction to the episode's own context, so
+    # the shared system+tools prefix stays cached but no ids are visible.
+    selfcheck_variant: str = "full"
+    # "trajectory" applies one omega_i to the whole episode. "turn" applies
+    # omega_it over message ranges, needs variant="full", and is deferred.
+    selfcheck_weighting: str = "trajectory"
+    # The model reads English; the Chinese templates exist for review only.
+    selfcheck_language: str = "en"
+    selfcheck_max_tokens: int = 1024
     critic_head_lr: float | None = None
     # Episode attempts after the first, as `tau2 run --max-retries` (default 3).
     infra_retries: int = 3
@@ -319,6 +335,7 @@ class Tau2PPOConfig(AsyncEvalPPOConfig):
     def __post_init__(self) -> None:
         super().__post_init__()
         self.validate_user_td_split()
+        self.validate_selfcheck()
         if self.algorithm not in ("grpo", "sao", "critic", "ppo"):
             raise ValueError(f"Unsupported τ² algorithm: {self.algorithm}")
         if (
@@ -341,6 +358,47 @@ class Tau2PPOConfig(AsyncEvalPPOConfig):
             1 <= self.min_usable_group_size <= self.gconfig.n_samples
         ):
             raise ValueError("min_usable_group_size must be in [1, gconfig.n_samples]")
+
+    def validate_selfcheck(self) -> None:
+        """Validate the post-task self-check switches."""
+        if not isinstance(self.selfcheck, bool):
+            raise ValueError("selfcheck must be a bool")
+        if self.selfcheck_variant not in ("full", "lite"):
+            raise ValueError("selfcheck_variant must be 'full' or 'lite'")
+        if self.selfcheck_weighting not in ("trajectory", "turn"):
+            raise ValueError("selfcheck_weighting must be 'trajectory' or 'turn'")
+        if self.selfcheck_language not in ("en", "zh"):
+            raise ValueError("selfcheck_language must be 'en' or 'zh'")
+        if (
+            isinstance(self.selfcheck_max_tokens, bool)
+            or not isinstance(self.selfcheck_max_tokens, int)
+            or self.selfcheck_max_tokens < 1
+        ):
+            raise ValueError("selfcheck_max_tokens must be a positive integer")
+        if self.selfcheck_weighting == "turn":
+            # omega_it needs the [#n] ids to map an event onto a token range.
+            if self.selfcheck_variant != "full":
+                raise ValueError(
+                    "selfcheck_weighting='turn' requires selfcheck_variant='full'"
+                )
+            raise NotImplementedError(
+                "turn-level omega_it is not implemented yet; use "
+                "selfcheck_weighting='trajectory'"
+            )
+        if not self.selfcheck:
+            return
+        # omega_i scales one trajectory's surrogate loss. Batch-level whitening
+        # recentres the batch across clean and polluted trajectories, which is
+        # the comparison this version is meant to make; it stays off here.
+        adv_norm = self.actor.adv_norm
+        if adv_norm is not None and "batch" in (
+            adv_norm.mean_level,
+            adv_norm.std_level,
+        ):
+            raise ValueError(
+                "selfcheck requires batch-level advantage whitening to be off: "
+                "set actor.adv_norm=null, or mean_level/std_level to 'group' or null"
+            )
 
     def validate_user_td_split(self) -> None:
         """Validate opt-in user-boundary settings, including structured loading."""

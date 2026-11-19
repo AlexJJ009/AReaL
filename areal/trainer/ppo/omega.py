@@ -84,28 +84,38 @@ def apply_omega_to_advantages(
     advantages: torch.Tensor,
     omega_weights: torch.Tensor,
 ) -> torch.Tensor:
-    """Broadcast per-trajectory weights onto token-level advantages.
+    """Scale token-level advantages by the self-check weights.
 
     Args:
         advantages: Shape ``[batch_size, seq_len]``.
-        omega_weights: Shape ``[batch_size]``, from
-            :func:`compute_omega_weights`.
+        omega_weights: Either ``[batch_size]`` -- one ``omega_i`` per
+            trajectory, broadcast over tokens -- or ``[batch_size, seq_len]``,
+            already token-aligned.  The training batch carries the token-aligned
+            form, because that is also the shape ``omega_it`` will use.
 
     Returns:
-        ``omega_i * A_{i,t}``, same shape and device as *advantages*.
+        ``omega * A``, same shape and device as *advantages*.
     """
     if advantages.ndim != 2:
         raise ValueError(
             f"advantages must be 2-D [batch_size, seq_len], got "
             f"{tuple(advantages.shape)}"
         )
-    if omega_weights.ndim != 1:
-        raise ValueError(
-            f"omega_weights must be 1-D [batch_size], got {tuple(omega_weights.shape)}"
-        )
-    if omega_weights.shape[0] != advantages.shape[0]:
-        raise ValueError(
-            f"omega_weights batch dimension ({omega_weights.shape[0]}) does not "
-            f"match advantages ({advantages.shape[0]})"
-        )
-    return advantages * omega_weights.unsqueeze(-1)
+    if omega_weights.ndim == 1:
+        if omega_weights.shape[0] != advantages.shape[0]:
+            raise ValueError(
+                f"omega_weights batch dimension ({omega_weights.shape[0]}) does "
+                f"not match advantages ({advantages.shape[0]})"
+            )
+        return advantages * omega_weights.unsqueeze(-1)
+    if omega_weights.ndim == 2:
+        if omega_weights.shape != advantages.shape:
+            raise ValueError(
+                f"token-aligned omega_weights must match advantages "
+                f"{tuple(advantages.shape)}, got {tuple(omega_weights.shape)}"
+            )
+        return advantages * omega_weights
+    raise ValueError(
+        f"omega_weights must be 1-D [batch_size] or 2-D [batch_size, seq_len], "
+        f"got {tuple(omega_weights.shape)}"
+    )

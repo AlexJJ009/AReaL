@@ -18,6 +18,7 @@ from areal.trainer.ppo.gae import (
     _compute_turn_level_gae,
 )
 from areal.trainer.ppo.lambda_fn import resolve_gae_lambda_fn
+from areal.trainer.ppo.omega import apply_omega_to_advantages
 from areal.trainer.ppo.stats import infer_token_denominator, training_sequence_mask
 from areal.trainer.ppo.trajectory import (
     action_token_rewards,
@@ -445,6 +446,24 @@ class PPOActor:
                 "user_reliability_weight must be finite and non-negative",
             )
             advantages = advantages * weight
+
+        # omega_i = stopgrad(Q_i) from the post-task self-check. Like the
+        # reliability weight above it is an actor-only multiplier applied after
+        # whitening; `returns` is already detached, so the critic cannot see it.
+        # The tensor is token-aligned so that turn-level omega_it needs no
+        # further change here.
+        if "selfcheck_weight" in data:
+            omega = data["selfcheck_weight"]
+            if omega.shape != advantages.shape or not torch.is_floating_point(omega):
+                raise ValueError(
+                    "selfcheck_weight must be token-aligned floating, got "
+                    f"{tuple(omega.shape)} vs advantages {tuple(advantages.shape)}"
+                )
+            torch._assert_async(
+                torch.all(torch.isfinite(omega) & (omega >= 0) & (omega <= 1)),
+                "selfcheck_weight must be finite and in [0, 1]",
+            )
+            advantages = apply_omega_to_advantages(advantages, omega)
 
         # Store data in the dict.
         data["advantages"] = advantages.detach()
