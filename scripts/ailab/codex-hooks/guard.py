@@ -7,7 +7,7 @@ namespace"; the legacy landlock path panics). Jobs therefore run as root with da
 is the only seatbelt. It reads the Bash command, plus any local shell script the command runs, and denies:
 
 - anything touching the CPA stack ($LGX/cpa: OAuth credentials, API keys, keeper DB) or its processes;
-- SSH keys and remote tools (ssh/scp/sftp/rsync to a host, autossh): Codex jobs on astro have no remote hosts;
+- SSH keys and remote tools (ssh/scp/sftp/rsync to a host, autossh): Codex jobs in this workspace have no remote hosts;
 - `git push`, `gh`, `codex login`, `/root/.codex`, `pkill -f`/`killall`;
 - recursive deletion of the workspace roots.
 
@@ -111,11 +111,13 @@ def check_words(words):
     tool = os.path.basename(words[0])
     args = words[1:]
     if tool in REMOTE_TOOLS and not (tool == "ssh" and args in (["-V"], [])):
-        return f"{tool}: Codex jobs on astro have no remote hosts"
+        return f"{tool}: Codex jobs in this workspace have no remote hosts"
     if tool == "rsync" and any(
         re.match(r"^[^/\s]+:", a) for a in args if not a.startswith("-")
     ):
-        return "rsync to a remote host: Codex jobs on astro have no remote hosts"
+        return (
+            "rsync to a remote host: Codex jobs in this workspace have no remote hosts"
+        )
     if tool == "rm" and any(a.startswith("-") and ("r" in a or "R" in a) for a in args):
         for a in args:
             if not a.startswith("-") and os.path.normpath(a) in PROTECTED:
@@ -170,7 +172,7 @@ def main():
         return 0
     if reason:
         log({"deny": command[:500], "reason": reason})
-        print(f"Blocked by the AReaL astro guard: {reason}", file=sys.stderr)
+        print(f"Blocked by the AReaL workspace guard: {reason}", file=sys.stderr)
         return 2
     return 0
 

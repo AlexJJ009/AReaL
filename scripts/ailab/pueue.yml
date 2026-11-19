@@ -1,0 +1,14 @@
+# pueue config for the AReaL workspace. Installed by bootstrap.sh to
+# $AREAL_WORKSPACE_ROOT/home/.config/pueue/pueue.yml, where lib.sh's XDG_CONFIG_HOME finds it.
+#
+# The socket is pod-local (/run), not on GPFS: a unix socket on a network filesystem is not reliable,
+# and the daemon is pod-local anyway. Everything with value -- the task list, logs, the state file --
+# stays under $AREAL_WORKSPACE_ROOT/home/.local/share/pueue on GPFS and survives the pod.
+shared:
+  unix_socket_path: /run/areal-pueue/pueue.socket
+  use_unix_socket: true
+daemon:
+  # One GPU job at a time. The cards are shared with colleagues; queueing two evaluations by accident
+  # is the failure this prevents. Add a wider group explicitly when a job really is parallel-safe.
+  default_parallel_tasks: 1
+  pause_group_on_failure: false

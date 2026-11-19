@@ -8,18 +8,24 @@ which Codex reads inside the worktree; **this file holds what only the machine d
 `bin/dispatch.sh`, because Codex only discovers `AGENTS.md` files inside its worktree
 and cannot see this file.
 
-The machine is an AiLab GPU worker pod, `ws-f7d3b33ab4592aac-worker-79pg6` (hostname
-`gpu-lg-cmc-h-h200-1745`) in quota group `llmagent_sle_gpu`: 128 CPU, 1.4 TiB RAM, eight
-H200 with 140 GiB each. It is entered from WSL with `phai-ssh-gpu`. The **pod is
-disposable**: its rootfs is tmpfs, there is no init system, background processes die
-with the pod, and the platform may reclaim it (it was started 2026-11-17 with
-`sleep 604800`, but the recorded `garbage-collection-seconds` is 86400). Nothing worth
-keeping may live only on the pod — everything goes to the workspace on GPFS.
+The machine is an AiLab GPU worker pod in quota group `llmagent_sle_gpu`, entered from
+WSL with `areal-ssh` (`--on gpu`, the default). **Which pod, and how many cards,
+changes**: as of 2026-11-19 it is `ws-f7d3b33ab4592aac-worker-w8lt5` (hostname
+`science-agent-qlqlf-2704-worker-0`) with 48 CPU, 97 GiB RAM and four H200 of 140 GiB;
+earlier pods had eight. Never plan from the numbers in this paragraph -- run
+`/usr/bin/nvidia-smi` and `bin/doctor.sh`. The pod is named in exactly one place, the
+`areal-gpu` entry of WSL's `~/.ssh/config`.
+
+The **pod is disposable**: its rootfs is tmpfs, there is no init system, background
+processes die with the pod, and the platform may reclaim it. Nothing worth keeping may
+live only on the pod -- everything goes to the workspace on GPFS. After a pod change run
+`scripts/ailab/bootstrap.sh` (`--no-codex` on an evaluation-only worker): the workspace
+survives, but the pueue daemon and anything else that was a process do not.
 
 The second machine is the **dev machine** `science-agent` (dev root `/root/phai-dev`,
-entered with `phai-ssh`): 6 cores, 13 GiB. It mounts the same GPFS and is the only way
-out to the internet, but it is **not for heavy compute** — no training, no evaluation
-sweeps, no `uv sync` of the CUDA extra.
+entered with `areal-ssh --on dev`): 6 cores, 13 GiB. It mounts the same GPFS and is the
+only way out to the internet, but it is **not for heavy compute** — no training, no
+evaluation sweeps, no `uv sync` of the CUDA extra.
 
 The workspace root is `/root/phai-data/lgx` on both machines: `/root/phai-data` is a
 symlink to the GPFS mount `/mnt/shared-storage-gpfs2/gpfs2-agent-sle/phai-labs`, so a
@@ -45,24 +51,24 @@ by `bin/lib.sh`), not `/tmp`; files worth keeping go to the task's artifact dire
 
 ## Layout
 
-| Path                                 | Contents                                                                                        |
-| ------------------------------------ | ----------------------------------------------------------------------------------------------- |
-| `Areal/`                             | Primary checkout on `codex/sao-math` (remote `alex`: the public GitHub fork)                    |
-| `_worktrees/<slug>/`                 | One worktree per branch; `<slug>` is the branch name with `/` → `-`                             |
-| `_artifacts/<slug>/<task>/`          | Task outputs: `BRIEF.md`, `logs/`, `REPORT.md`, evidence, run outputs (see below)               |
-| `_notes/`                            | Long-lived records that outlive any single task: backlog, grants, decision logs (see below)     |
-| `bin/`                               | Workspace tools, installed from `Areal/scripts/astro/`; each script's header says how to use it |
-| `home/`, `tmp/`                      | `HOME` of the dev tools (uv cache, `CODEX_HOME`), and `TMPDIR`                                  |
-| `benchmark/`, `datasets/`, `models/` | Benchmark checkouts (τ²-bench, AgentNoiseBench), their data and model weights                   |
-| `eval-runs/<date>-<name>/`           | One evaluation campaign per directory: its runner scripts, outputs and `README.md`              |
-| `sglang-qwen38-serve/`               | The self-hosted SGLang service on GPUs 4–7: `bin/serve.sh`, `serve.env`, state. Off limits      |
+| Path                                 | Contents                                                                                                |
+| ------------------------------------ | ------------------------------------------------------------------------------------------------------- |
+| `Areal/`                             | Primary checkout on `codex/sao-math` (remote `alex`: the public GitHub fork)                            |
+| `_worktrees/<slug>/`                 | One worktree per branch; `<slug>` is the branch name with `/` → `-`                                     |
+| `_artifacts/<slug>/<task>/`          | Task outputs: `BRIEF.md`, `logs/`, `REPORT.md`, evidence, run outputs (see below)                       |
+| `_notes/`                            | Long-lived records that outlive any single task: backlog, grants, decision logs (see below)             |
+| `bin/`                               | Workspace tools, installed from `Areal/scripts/ailab/`; each script's header says how to use it         |
+| `home/`, `tmp/`                      | `HOME` of the dev tools (uv cache, `CODEX_HOME`), and `TMPDIR`                                          |
+| `benchmark/`, `datasets/`, `models/` | Benchmark checkouts (τ²-bench, AgentNoiseBench), their data and model weights                           |
+| `eval-runs/<date>-<name>/`           | One evaluation campaign per directory: **outputs only**; the harness is `Areal/scripts/benchmark/eval/` |
+| `sglang-qwen38-serve/`               | The self-hosted SGLang service on GPUs 4–7: `bin/serve.sh`, `serve.env`, state. Off limits              |
 
 The `<slug>` for the primary checkout (`Areal/`) is derived from its branch name, e.g.
 `codex-sao-math` — not `main`.
 
-`bin/` currently holds only `uv`, `uvx`, `pueue`, `pueued` and `workspace.env`; the rest
-of the table above, and the workspace `AGENTS.md`, appear when
-`scripts/astro/install.sh` has been run. `codex` (0.170.0) is already on `PATH` as
+`bin/` holds the binaries that must survive a pod change (`uv`, `uvx`, `pueue`,
+`pueued`) plus the tooling `scripts/ailab/install.sh` copies in; `bootstrap.sh` runs
+that install and starts the pueue daemon. `codex` (0.170.0) is already on `PATH` as
 `/usr/local/bin/codex`, a symlink into a colleague's read-only release directory — treat
 it as borrowed, not ours.
 
@@ -99,22 +105,21 @@ worktree so they survive branch deletion. Keep them current; delete completed it
 
 ## GPUs
 
-The eight H200 are local to the pod. **GPUs 4–7 are held by the self-hosted SGLang
-service** (Qwen3.8-27B, ~118 GiB resident per card): never stop or reconfigure it to
-free a card. GPUs 0–3 are the ones our training may use, but the worker is shared and
-they are not idle by default — on 2026-11-18 all four carried a 131 GiB job. **Read
-`/usr/bin/nvidia-smi` and claim only what is actually free**; a run sized for four cards
-can find none. A GPU run, GPU evaluation or paid API job needs the user's approval first
-(see the repository `AGENTS.md`); Codex states in its REPORT what it would run, and
-Claude decides.
+The cards are local to the pod and **shared**: on the current four-H200 pod all four
+were carrying ~120 GiB of a colleague's SGLang service on 2026-11-19. That Qwen3.8-27B
+service is another project's; do not stop or reconfigure it to free a card unless the
+user says so. **Read `/usr/bin/nvidia-smi` and claim only what is actually free** -- a
+run sized for four cards can find none, and `nvidia-smi` called without the real driver
+directory on `LD_LIBRARY_PATH` prints nothing and exits 0 rather than failing. A GPU
+run, GPU evaluation or paid API job needs the user's approval first (see the repository
+`AGENTS.md`); Codex states in its REPORT what it would run, and Claude decides.
 
 ## Disk
 
-The GPFS mount holding the workspace is 1.0 TB with ~585 GB free (2026-11-18) and is
-shared with colleagues' directories, so free space is not ours alone. The pod's own
-rootfs is tmpfs and vanishes with the pod — never write data there. Check
-`df -h /root/phai-data` before writing anything large; any script writing GB-scale
-output must stop below 40 GB free.
+The GPFS mount holding the workspace had ~1.38 TB free on 2026-11-19 and is shared with
+colleagues' directories, so free space is not ours alone. The pod's own rootfs is tmpfs
+and vanishes with the pod — never write data there. Check `df -h /root/phai-data` before
+writing anything large; any script writing GB-scale output must stop below 40 GB free.
 
 ## Network and keys
 

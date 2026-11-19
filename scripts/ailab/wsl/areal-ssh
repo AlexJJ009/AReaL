@@ -1,0 +1,113 @@
+#!/usr/bin/env bash
+# areal-ssh: run a command on an AiLab machine of the AReaL workspace, retrying only
+# connection-setup failures. Robustness mechanisms adapted from phai-relay's phai-ssh (2026-11-19).
+#
+# Usage: areal-ssh [--on gpu|dev] [--deadline SECONDS] [--raw] [ssh options...] 'remote command'
+#        areal-ssh [--on gpu|dev] 'bash -s' < script.sh    # stdin is buffered and replayed on retry
+#
+# Targets (both mount the same GPFS workspace, so either can edit the checkout):
+#   --on gpu (default)  the GPU worker pod   (~/.ssh/config host areal-gpu; override AREAL_GPU_HOST)
+#   --on dev            the dev machine      (~/.ssh/config host phai-ailab; override AREAL_DEV_HOST)
+#
+# Two checks run inside the same SSH session that will run the command, before it:
+#   * Landing: on --on dev the remote hostname must be science-agent. The platform's HA selector has
+#     answered "backup" while the primary was healthy, which silently lands calls on the stale
+#     science-agent-bak dev root (2026-11-19); a mismatch exits 99 instead of running the command
+#     against the wrong state. Pin a specific pod for --on gpu with AREAL_GPU_LANDING; pods rotate
+#     (their id is already in the SSH user), so there is no default hostname to expect there.
+#   * Workspace: $AREAL_REMOTE_ROOT/Areal/.git must exist, or the call exits 98. This catches a
+#     machine where the GPFS mount is missing, which is what a wrong landing looks like in practice.
+# The remote command then runs with the workspace environment ($AREAL_REMOTE_ROOT/bin/lib.sh: TMPDIR,
+# HOME, PATH with uv, CODEX_HOME, LD_LIBRARY_PATH for the real driver, resolve, cwd=<checkout>) when
+# that file exists; --raw skips lib.sh but keeps both checks.
+#
+# The whole call, retries included, ends within --deadline (default 100 s), so it fits the Bash tool's
+# default 120 s foreground timeout. Retried: handshake resets/timeouts on either hop and a broken
+# ControlMaster socket (the master is stopped first, so the next attempt starts a fresh one).
+# Not retried: the remote command's own exit status, or a drop after the command started.
+set -u
+on=gpu
+deadline=100
+raw=0
+while [ $# -gt 0 ]; do
+  case $1 in
+    --on) on=$2; shift 2 ;;
+    --deadline) deadline=$2; shift 2 ;;
+    --raw) raw=1; shift ;;
+    *) break ;;
+  esac
+done
+
+case $on in
+  gpu) host=${AREAL_GPU_HOST:-areal-gpu}; expect_landing=${AREAL_GPU_LANDING:-} ;;
+  dev) host=${AREAL_DEV_HOST:-phai-ailab}; expect_landing=${AREAL_DEV_LANDING:-science-agent} ;;
+  *) echo "areal-ssh: --on gpu|dev" >&2; exit 2 ;;
+esac
+host=${AREAL_SSH_HOST:-$host}
+remote_root=${AREAL_REMOTE_ROOT:-/root/phai-data/lgx}
+
+# Reject extra unquoted command words before the guard: OpenSSH would otherwise treat them as the
+# start of the remote command, and the guard would wrap only the last one.
+valid_ssh_options() {
+  local OPTIND=1 opt
+  while getopts ':46AaBCc:D:E:e:F:fGI:i:J:KkL:l:Mm:NO:o:P:p:Q:qR:S:sTtVvW:w:XxYy' opt; do
+    case $opt in '?'|':'|G|N|O|Q|s|V|W) return 1 ;; esac
+  done
+  (( OPTIND == $# + 1 ))
+}
+
+guarded_command() {  # guarded_command <command>
+  printf 'expected=%s\n' "$expect_landing"
+  printf 'root=%s\n' "$remote_root"
+  cat <<'GUARD'
+if [ -n "$expected" ]; then
+  actual=$(hostname) || { echo "areal-ssh: could not verify remote hostname" >&2; exit 99; }
+  if [ "$actual" != "$expected" ]; then
+    printf 'areal-ssh: landed on %s, expected %s\n' "$actual" "$expected" >&2
+    exit 99
+  fi
+fi
+if [ ! -d "$root/Areal/.git" ]; then
+  printf 'areal-ssh: %s/Areal/.git is missing on %s; the workspace is not mounted here\n' "$root" "$(hostname)" >&2
+  exit 98
+fi
+GUARD
+  [ "$raw" = 0 ] && printf '%s\n' '[ -r "$root/bin/lib.sh" ] && . "$root/bin/lib.sh"'
+  printf '%s\n' "$1"
+}
+
+[ $# -ge 1 ] || { echo 'areal-ssh: expected a remote command' >&2; exit 2; }
+if ! valid_ssh_options "${@:1:$#-1}"; then
+  echo 'areal-ssh: pass the remote command as one quoted argument' >&2
+  exit 2
+fi
+set -- "${@:1:$#-1}" "$(guarded_command "${!#}")"
+
+tmp=$(mktemp -d) || exit 1
+trap 'rm -rf "$tmp"' EXIT
+: > "$tmp/in"
+if [ -p /dev/stdin ] || [ -f /dev/stdin ]; then cat > "$tmp/in"; fi  # only a pipe or file; never a tty
+
+setup_error='kex_exchange_identification|Connection reset by [0-9a-fA-F:.]+ port|Connection timed out|Connection refused|banner exchange|Connection closed by ([0-9a-fA-F:.]+|UNKNOWN) port [0-9]+$|read from master failed|Control socket connect|ControlSocket .* already exists|Could not resolve hostname'
+end=$(( $(date +%s) + deadline ))
+attempt=0
+while :; do
+  attempt=$((attempt + 1))
+  left=$(( end - $(date +%s) ))
+  if [ "$left" -lt 5 ]; then echo "areal-ssh: deadline ${deadline}s reached after $((attempt - 1)) attempts" >&2; exit 255; fi
+  timeout "$left" ssh -o ConnectTimeout=20 "$host" "$@" < "$tmp/in" 2> "$tmp/err"
+  rc=$?
+  # The gateway's harmless host-key probe failure is not an error of this call.
+  grep -v 'client_global_hostkeys_prove_confirm' "$tmp/err" >&2
+  # 124: the deadline killed ssh; the command may or may not have run, so it is reported, not retried.
+  [ "$rc" -eq 124 ] && { echo "areal-ssh: deadline ${deadline}s reached during attempt $attempt (not retried)" >&2; exit 124; }
+  # Only a 255 with a setup-phase message is retried; anything else is the remote command's own result.
+  if [ "$rc" -eq 255 ] && grep -Eq "$setup_error" "$tmp/err"; then
+    ssh -O stop "$host" 2>/dev/null
+  else
+    exit "$rc"
+  fi
+  [ "$attempt" -ge 3 ] && { echo "areal-ssh: giving up after $attempt attempts" >&2; exit 255; }
+  echo "areal-ssh: connection setup failed (attempt $attempt), retrying" >&2
+  sleep 5
+done

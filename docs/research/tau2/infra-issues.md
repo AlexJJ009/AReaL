@@ -221,8 +221,8 @@ SAO smoke 526 用修复后的代码跑了 2 步，两次推权重都成功，各
 `inclusionAI/AReaL-tau2-data`、[training-data.md §5](training-data.md)、`scripts/tau2/build_areal_task_pack.py`）。
 新工作区在 ailab 开发机（`science-agent`）的
 `/mnt/shared-storage-gpfs2/gpfs2-agent-deepresearch/lgx/areal-dev`，GPU 通过平台 `rjob`
-申请（该机本身无 GPU，6 CPU / 13 GB，与同事共用 root）。工具见
-[scripts/ailab/README.md](../../../scripts/ailab/README.md)。
+申请（该机本身无 GPU，6 CPU / 13 GB，与同事共用 root）。工具见 当时的 `scripts/ailab/README.md`（该目录已删除；现在的
+`scripts/ailab/` 是 2026-11-19 从 `scripts/astro/` 改名的新工具集）。
 
 重建的内容与校验：checkout 浅克隆（depth 460，fork 的完整 upstream 历史会让全量克隆在 13 GB 内存上被杀）加 WSL 侧 2 个提交的
 bundle，tree 与本地一致；官方 τ² `b7ea907` 与 fixed-v3 数据（三个 digest 与
@@ -240,9 +240,9 @@ bundle，tree 与本地一致；官方 τ² `b7ea907` 与 fixed-v3 数据（三�
 - 嫌疑但未证实：另一线程的一个 Codex 作业 ~12:20 启动，沙箱把 `.../lgx` 整个绑为可写。只扫过命令字符串，不是证据。
 - `df` 当时剩 228 GB，不是磁盘压力；同目录下任务的低盘清理门槛是 40 GB，未触发。
 
-**根因未定**。采取的措施是让这份副本可丢弃：工具与清单搬进仓库 `scripts/ailab/`，用 `install.sh` 装回机器； `doctor.sh`
-在长任务前检查 checkout / 脚本 / 工具 / 模型文件数 / 剩余空间（故意挪开文件验证过会变红）； `rebuild-checkout.sh` 用 fork
-加常驻工作区的 bundle 两分钟重建，不需要从 WSL 传输。
+**根因未定**。采取的措施是让这份副本可丢弃：工具与清单搬进仓库 `scripts/ailab/`（当时的那一份），用 `install.sh` 装回机器；
+`doctor.sh` 在长任务前检查 checkout / 脚本 / 工具 / 模型文件数 / 剩余空间（故意挪开文件验证过会变红）；
+`rebuild-checkout.sh` 用 fork 加常驻工作区的 bundle 两分钟重建，不需要从 WSL 传输。
 
 **11-09 14:30 的追加核查**（phai-relay-f6 会话答复）：它当时确实把整个 `.../lgx` 给了那个 Codex 作业写权限
 （`PHAI_CODEX_EXTRA_WRITABLE`，作业 `ops/local-model-cache`

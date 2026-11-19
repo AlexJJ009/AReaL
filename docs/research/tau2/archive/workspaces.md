@@ -30,9 +30,11 @@ WSL 与 phai 原先使用以下同步方式：
 
 ## ailab workspace
 
-- 开发机：`science-agent`；工作区：`/mnt/shared-storage-gpfs2/gpfs2-agent-deepresearch/lgx/areal-dev`。
-- 工具说明：[scripts/ailab/README.md](../../../../scripts/ailab/README.md)。
-- 机器规则与资源边界：[AGENTS-workspace.md](../../../../scripts/ailab/AGENTS-workspace.md)。
+- 开发机：`science-agent`；工作区：`/mnt/shared-storage-gpfs2/gpfs2-agent-deepresearch/lgx/areal-dev`
+  （该 GPFS project 此后被换成 `gpfs2-agent-sle/phai-labs`，旧路径已不存在）。
+- 当时的工具目录 `scripts/ailab/` 已被删除又重建：现在的同名目录是 2026-11-19 从 `scripts/astro/` 改名而来的 AiLab
+  SLE 工作区工具集（[README](../../../../scripts/ailab/README.md)、
+  [AGENTS-workspace.md](../../../../scripts/ailab/AGENTS-workspace.md)），不是本节描述的那一份。
 - 该环境通过 detached process 和 `check.sh` 管理作业，GPU 由平台 RJob 提供。
 - WSL 当时通过 `areal-codex` / `areal-wait`，经 `phai-ssh --on ailab` 调用远端工具。
 

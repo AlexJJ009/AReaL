@@ -2,7 +2,7 @@
 # Sourced by bin/*. Environment of the AReaL workspace, and resolve <branch> -> WT / ART.
 #
 # Layout under D=$AREAL_WORKSPACE_ROOT: Areal/ (primary checkout), _worktrees/<slug>,
-# _artifacts/<slug>, _notes/, bin/ (this tooling, installed by scripts/astro/install.sh),
+# _artifacts/<slug>, _notes/, bin/ (this tooling, installed by scripts/ailab/install.sh),
 # home/ (HOME for our jobs: caches, CODEX_HOME), tmp/, and the workspace data: benchmark/,
 # datasets/, models/, eval-runs/, sglang-qwen38-serve/ (the serving stack, off limits).
 _DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

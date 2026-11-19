@@ -35,9 +35,22 @@ The workspace root is declared once, in `workspace.env`; everything else reads
 
 ## Install and check
 
+After every pod change, one command:
+
 ```bash
-areal-ssh 'cd /root/phai-data/lgx/Areal && scripts/astro/install.sh'   # copies bin/, runs guard tests + doctor
-areal-ssh doctor.sh                                                     # before any long job
+areal-ssh --raw 'cd /root/phai-data/lgx/Areal && scripts/ailab/bootstrap.sh --no-codex'
+```
+
+`bootstrap.sh` checks the GPFS mount and the real NVIDIA driver, installs the pueue
+config and starts the daemon (both gone with the old pod), then runs `install.sh`, the
+guard tests and `doctor.sh`. It is idempotent. `--raw` is needed only before the first
+install, because that is what puts `bin/lib.sh` on the machine; afterwards plain
+`areal-ssh` works. Drop `--no-codex` on a machine that will run Codex -- it then also
+wants `home/.codex-cpa/config.toml`.
+
+```bash
+areal-ssh 'scripts/ailab/install.sh'   # tooling only, after editing scripts/ailab/
+areal-ssh doctor.sh                    # before any long job
 ```
 
 `install.sh` never overwrites an existing `home/.codex-cpa/config.toml`. The config sets
@@ -63,23 +76,42 @@ name is stable, the pod IP is not. The SGLang service on GPUs 4–7 is driven by
 
 ## WSL entry points (`wsl/`, installed in `~/.local/bin`)
 
-`phai-ssh` and `phai-ssh-gpu` are the general entry points to the two machines. The
-tools below add the AReaL workspace environment and the job protocol on top of the same
-SSH route.
+`phai-ssh` and `phai-ssh-gpu` are the phai-relay project's general entry points to the
+same two machines. The tools below are this project's: they add the AReaL workspace
+environment and the job protocol on top of the same SSH route, and each project keeps
+its own copy because the names and the working directory differ.
 
-| Tool                                              | Use                                                                                                                           |
-| ------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
-| `areal-ssh [--deadline S] [--raw] 'cmd'`          | run a command with the workspace environment (`bin/lib.sh`); retries only connection-setup failures, ends within the deadline |
-| `areal-codex <branch> <task> <brief> [session]`   | upload the brief and start `bin/dispatch.sh` detached; the CPA key goes over SSH stdin                                        |
-| `areal-wait [--every S] [--max S] codex\|job ...` | poll `bin/check.sh` until the job ends; run it in the background                                                              |
-| `areal-sync [<branch>]`                           | push, merge, clean sync ref, re-install tools if `scripts/astro/` changed (see below)                                         |
+| Tool                                                       | Use                                                                                                                           |
+| ---------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| `areal-ssh [--on gpu\|dev] [--deadline S] [--raw] 'cmd'`   | run a command with the workspace environment (`bin/lib.sh`); verifies where it landed, retries only connection-setup failures |
+| `areal-codex [--on …] <branch> <task> <brief> [session]`   | upload the brief and start `bin/dispatch.sh` detached; the CPA key goes over SSH stdin                                        |
+| `areal-wait [--on …] [--every S] [--max S] codex\|job ...` | poll `bin/check.sh` until the job ends; run it in the background                                                              |
 
-The SSH host defaults to `phai-gpu` (the GPU worker); override with `AREAL_SSH_HOST`
-(`phai-ailab` for the dev machine). The remote workspace root defaults to
-`/root/phai-data/lgx`; override with `AREAL_REMOTE_ROOT`.
+`--on gpu` (the default) is the GPU worker, `--on dev` the dev machine; both mount this
+workspace, so either can read and edit the checkout. The SSH hosts are the
+`~/.ssh/config` entries `areal-gpu` and `phai-ailab` (override with `AREAL_GPU_HOST` /
+`AREAL_DEV_HOST`, or `AREAL_SSH_HOST` for both); the remote workspace root defaults to
+`/root/phai-data/lgx` (`AREAL_REMOTE_ROOT`). **When the platform gives us a different
+worker, edit the `areal-gpu` entry's `User` and nothing else.**
+
+### Landing checks
+
+Before the remote command runs, in the same SSH session:
+
+- `--on dev` requires the hostname to be `science-agent`. The platform's HA selector has
+  answered "backup" while the primary was healthy, which silently lands calls on the
+  stale `science-agent-bak` dev root; a mismatch exits **99** rather than reading or
+  writing the wrong machine's state. Pin a pod for `--on gpu` with `AREAL_GPU_LANDING`
+  when it matters; pods rotate and their id is already in the SSH user, so nothing is
+  expected there by default.
+- Both targets require `$AREAL_REMOTE_ROOT/Areal/.git` to exist, or the call exits
+  **98**. A missing GPFS mount is what a wrong landing looks like in practice.
+
+`areal-wait` stops immediately on 98/99 and tolerates eight consecutive "cannot tell"
+polls before giving up, because a worktree being created and a broken job look the same
+for one poll.
 
 ```bash
-areal-sync                                     # sync current branch
 areal-ssh 'new-worktree.sh codex/<topic>'
 areal-codex codex/<topic> <task> ./brief.md
 areal-wait codex codex/<topic> <task>          # run_in_background
@@ -87,16 +119,18 @@ areal-ssh 'run-job.sh codex/<topic> <task> -- uv run pytest -q tests/test_x.py'
 areal-wait job codex/<topic> <task>
 ```
 
-## Syncing code
+## Moving code between WSL and the workspace
 
-The checkout's remote `alex` is the public GitHub fork. The WSL remote `astro`
-(`phai-gpu:/root/phai-data/lgx/Areal`) has a push refspec that maps `<branch>` to
-`sync/<branch>`. Use `areal-sync` to push, merge and clean up in one step:
+The checkout's remote `alex` is the public GitHub fork. The WSL clone also has the
+remote `ailab` (`phai-gpu-dp4:/root/phai-data/lgx/Areal`), which is the workspace
+checkout itself, so branches move with plain git:
 
 ```bash
-areal-sync              # sync the current branch
-areal-sync codex/foo    # sync a specific branch
+git fetch ailab                                   # see what the workspace has
+git push ailab <branch>:refs/heads/sync/<branch>  # hand a branch over
+areal-ssh 'git -C "$REPO" merge --ff-only sync/<branch> && git -C "$REPO" branch -d sync/<branch>'
 ```
 
-It automatically re-runs `install.sh` when `scripts/astro/` has changes. Override the
-git remote name with `AREAL_SYNC_REMOTE` (default: `astro`).
+Pushing to the branch the workspace has checked out is refused by git, which is why the
+hand-over goes through `sync/<branch>`. Re-run `install.sh` after changing anything in
+`scripts/ailab/`; nothing re-runs it automatically.

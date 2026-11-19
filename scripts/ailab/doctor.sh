@@ -1,25 +1,31 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # Usage: doctor.sh   Checks the workspace before a long job: one line per item, non-zero exit if any FAIL.
+# AREAL_SKIP_CODEX=1 drops the Codex items (config, model endpoint, code-mode host) on a worker that only
+# runs evaluation or training; everything else is still checked.
 # The model endpoint is whatever $CODEX_HOME/config.toml declares: the CPA runs on the dev machine, so a job
-# on the GPU worker must point at the dev machine's DNS name, not loopback (see scripts/astro/README.md).
+# on the GPU worker must point at the dev machine's DNS name, not loopback (see scripts/ailab/README.md).
 set -u
 . "$(dirname "$0")/lib.sh"
 rc=0
+skip_codex=${AREAL_SKIP_CODEX:-0}
 say() { printf '%-6s %s\n' "$1" "$2"; [ "$1" = FAIL ] && rc=1; return 0; }
 
 [ -d "$REPO/.git" ] && say OK "checkout $REPO" || say FAIL "checkout missing: $REPO"
 if [ -d "$REPO/.git" ]; then
   say OK "HEAD $(git -C "$REPO" rev-parse --short=8 HEAD) on $(git -C "$REPO" rev-parse --abbrev-ref HEAD), $(git -C "$REPO" status --porcelain | wc -l) uncommitted files"
 fi
-for f in bin/lib.sh bin/dispatch.sh bin/check.sh bin/run-job.sh bin/new-worktree.sh bin/codex-hooks/guard.py \
-         home/.codex-cpa/config.toml home/.codex-cpa/hooks.json AGENTS.md; do
+files="bin/lib.sh bin/dispatch.sh bin/check.sh bin/run-job.sh bin/new-worktree.sh bin/codex-hooks/guard.py AGENTS.md"
+[ "$skip_codex" = 1 ] || files="$files home/.codex-cpa/config.toml home/.codex-cpa/hooks.json"
+for f in $files; do
   [ -s "$D/$f" ] && say OK "$f" || say FAIL "missing $f"
 done
-for t in uv codex git python3; do
+tools="uv git python3"; [ "$skip_codex" = 1 ] || tools="$tools codex"
+for t in $tools; do
   command -v "$t" > /dev/null && say OK "tool $t -> $(command -v "$t")" || say FAIL "tool $t not on PATH"
 done
 # The model endpoint is declared once, in the Codex config; doctor reads it instead of carrying a copy.
+if [ "$skip_codex" = 1 ]; then say SKIP "Codex config, model endpoint and code-mode host (AREAL_SKIP_CODEX=1)"; else
 base=$(sed -n 's/^ *base_url *= *"\(.*\)" *$/\1/p' "$CODEX_HOME/config.toml" 2>/dev/null | head -1)
 if [ -z "$base" ]; then
   say FAIL "no base_url in $CODEX_HOME/config.toml"
@@ -33,6 +39,7 @@ fi
 if command -v codex > /dev/null; then
   host=$(dirname "$(readlink -f "$(command -v codex)")")/codex-code-mode-host
   [ -x "$host" ] && say OK "codex code-mode host $host" || say FAIL "missing $host: install the whole codex release dir"
+fi
 fi
 # The real driver is at /usr/lib/x86_64-linux-gnu; /bin/nvidia-smi in the worker's rootfs is a 0-byte stub.
 gpus=$(/usr/bin/nvidia-smi --query-gpu=name,memory.used --format=csv,noheader 2>/dev/null | tr '\n' ';')

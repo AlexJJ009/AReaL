@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Usage: areal-wait [--on gpu|dev] [--every SECONDS] [--max SECONDS] <kind> <args...>
+# Waits for a job in the AReaL workspace by polling its non-blocking bin/check.sh (kinds: codex, job).
+# Start it with run_in_background; it exits 0 when the job finished (printing its result), 2 when
+# check.sh cannot tell eight polls in a row, 3 on timeout, 98/99 when areal-ssh could not verify the
+# machine it landed on. Connection failures are retried by areal-ssh and do not end the wait.
+#
+# One "cannot tell" is not enough to stop: a worktree that is being created, a log file not yet
+# written, or a single bad poll all look the same as a finished-but-broken job. A wrong machine
+# (98/99) does stop immediately -- polling a second machine's state would never become true.
+set -u
+ssh_tool="$(dirname -- "$0")/areal-ssh"
+on=gpu; every=30; max=14400
+while [ $# -gt 0 ]; do
+  case $1 in
+    --on) on=$2; shift 2 ;;
+    --every) every=$2; shift 2 ;;
+    --max) max=$2; shift 2 ;;
+    *) break ;;
+  esac
+done
+[ $# -ge 1 ] || { sed -n 2,6p "$0" >&2; exit 2; }
+check="${AREAL_REMOTE_ROOT:-/root/phai-data/lgx}/bin/check.sh"
+args=$(printf '%q ' "$@")
+end=$(( $(date +%s) + max ))
+out=; unsure=0
+while [ "$(date +%s)" -lt "$end" ]; do
+  out=$("$ssh_tool" --on "$on" --deadline 60 "$check $args" 2>/dev/null); rc=$?
+  case $rc in
+    0) printf '%s\n' "$out"; exit 0 ;;
+    2) unsure=$((unsure + 1)); [ "$unsure" -ge 8 ] && { printf '%s\n' "$out"; exit 2; } ;;
+    98|99) echo "areal-wait: areal-ssh could not verify the machine (exit $rc); stopping" >&2; exit "$rc" ;;
+    *) unsure=0 ;;
+  esac
+  sleep "$every"
+done
+echo "timeout after ${max}s: $out"; exit 3
