@@ -1,0 +1,531 @@
+# SPDX-License-Identifier: Apache-2.0
+
+"""Score saved tau2 / AgentNoiseBench trajectories with the self-check prompt.
+
+Offline arm of the pre-experiment.  It re-reads trajectories that already exist
+on disk, so it costs no sampling and a prompt revision is just a re-run.
+
+Two variants, chosen with ``--variant``:
+
+``full``
+    One user message holding the ``[#n]`` rendering of the transcript.  The
+    model can locate events, so ``start_message_id`` / ``end_message_id`` /
+    ``evidence_message_ids`` come back.
+
+``lite``
+    The episode's own message list is rebuilt -- system prompt, tool schemas
+    and every turn -- and the instruction is appended as one more user turn, so
+    the model reads the context it lived through.  No numbering is visible.
+    The system+tools block is byte-identical to the episode's, which is both
+    what keeps the shared prefix cached and what gives the model the tool list
+    it needs to judge ``verifiability``; it also means the request carries the
+    task's tools, so the model may answer with a tool call instead of JSON.
+    That outcome is counted separately as the ``tool_call`` failure class.
+
+Outputs, under ``--output-dir``:
+
+``records.jsonl``
+    One line per trajectory: provenance, Q_i, omega_i, failure class, parsed
+    events, raw model output, token usage.
+``summary.json``
+    Counts and rates per condition: failure classes, Q_i distribution, and the
+    event-field breakdown.
+
+Example::
+
+    python scripts/tau2/selfcheck_offline.py \\
+        --input "$D/eval-runs/.../noisebench/*.json" \\
+        --variant full --language en \\
+        --base-url http://127.0.0.1:23001/v1 \\
+        --model Qwen/Qwen3-4B-Instruct-2507 \\
+        --output-dir "$D/selfcheck-runs/20261119-full-qwen3-4b"
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import collections
+import dataclasses
+import glob
+import json
+import os
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+from examples.tau2.selfcheck import (
+    NormalizedTrajectory,
+    load_simulations,
+    to_openai_messages,
+)
+
+from areal.selfcheck import (
+    max_message_id,
+    parse_self_check,
+    render_transcript,
+    result_q,
+)
+from areal.selfcheck.prompt import build_instruction
+from areal.utils import logging
+
+logger = logging.getLogger("SelfCheckOffline")
+
+# Domains whose policy and tool schemas can be rebuilt for the lite variant.
+# The trajectory does not store them, so they come from the tau2 registry and
+# the file name has to say which domain produced the run.
+_DOMAIN_HINTS = ("airline", "retail", "telecom")
+
+
+def infer_domain(path: str) -> str | None:
+    """Guess the tau2 domain from a results file name."""
+    stem = Path(path).stem.lower()
+    for domain in _DOMAIN_HINTS:
+        if stem.startswith(domain):
+            return domain
+    return None
+
+
+def infer_condition(path: str) -> str:
+    """``airline_user_cognition.json`` -> ``user_cognition``; else ``official``."""
+    stem = Path(path).stem
+    for domain in _DOMAIN_HINTS:
+        if stem.lower().startswith(domain + "_"):
+            return stem[len(domain) + 1 :]
+    return stem
+
+
+@dataclasses.dataclass
+class EpisodeContext:
+    """The system prompt and tool schemas the policy ran with."""
+
+    system_prompt: str
+    tools: list[dict[str, Any]]
+
+
+_CONTEXT_CACHE: dict[str, EpisodeContext] = {}
+
+
+def episode_context(domain: str) -> EpisodeContext:
+    """Rebuild a domain's system prompt and tool schemas from the tau2 registry.
+
+    Imported lazily so the full variant, and the tests, do not need tau2
+    installed.
+    """
+    if domain in _CONTEXT_CACHE:
+        return _CONTEXT_CACHE[domain]
+    from tau2.agent.llm_agent import AGENT_INSTRUCTION, SYSTEM_PROMPT
+    from tau2.registry import registry
+
+    env = registry.get_env_constructor(domain)()
+    context = EpisodeContext(
+        system_prompt=SYSTEM_PROMPT.format(
+            domain_policy=env.get_policy(), agent_instruction=AGENT_INSTRUCTION
+        ),
+        tools=[tool.openai_schema for tool in env.get_tools()],
+    )
+    _CONTEXT_CACHE[domain] = context
+    return context
+
+
+def build_request(
+    trajectory: NormalizedTrajectory,
+    *,
+    variant: str,
+    language: str,
+    domain: str | None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]] | None, int]:
+    """Build ``(messages, tools, max_message_id)`` for one trajectory."""
+    top_id = max_message_id(trajectory.messages)
+
+    if variant == "full":
+        instruction = build_instruction(
+            "full", language, transcript=render_transcript(trajectory.messages)
+        )
+        return [{"role": "user", "content": instruction}], None, top_id
+
+    if domain is None:
+        raise ValueError(
+            "the lite variant needs the domain to rebuild the system prompt "
+            "and tool schemas; pass --domain or name files <domain>_*.json"
+        )
+    context = episode_context(domain)
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": context.system_prompt}
+    ]
+    messages.extend(to_openai_messages(trajectory.raw_messages))
+    messages.append({"role": "user", "content": build_instruction("lite", language)})
+    return messages, context.tools, top_id
+
+
+async def score_one(
+    client: Any,
+    trajectory: NormalizedTrajectory,
+    *,
+    variant: str,
+    language: str,
+    domain: str | None,
+    model: str,
+    temperature: float,
+    max_tokens: int,
+    semaphore: asyncio.Semaphore,
+) -> dict[str, Any]:
+    """Send one self-check request and parse the reply."""
+    messages, tools, top_id = build_request(
+        trajectory, variant=variant, language=language, domain=domain
+    )
+    kwargs: dict[str, Any] = {
+        "model": model,
+        "messages": messages,
+        "temperature": temperature,
+        "max_completion_tokens": max_tokens,
+    }
+    if tools:
+        kwargs["tools"] = tools
+
+    started = time.monotonic()
+    async with semaphore:
+        try:
+            response = await client.chat.completions.create(**kwargs)
+        except Exception as exc:  # noqa: BLE001 - recorded, not swallowed
+            logger.warning("request failed for %s: %s", trajectory.source_id, exc)
+            return _record(
+                trajectory,
+                variant=variant,
+                top_id=top_id,
+                output="",
+                failure_override="request_error",
+                detail=str(exc),
+                elapsed=time.monotonic() - started,
+            )
+
+    choice = response.choices[0]
+    output = choice.message.content or ""
+    # A tools-enabled request can come back as a structured tool call rather
+    # than text; surface it so it lands in the `tool_call` failure class.
+    if not output and getattr(choice.message, "tool_calls", None):
+        output = "<tool_call>" + json.dumps(
+            [
+                {
+                    "name": c.function.name,
+                    "arguments": c.function.arguments,
+                }
+                for c in choice.message.tool_calls
+            ],
+            ensure_ascii=False,
+        )
+    usage = getattr(response, "usage", None)
+    return _record(
+        trajectory,
+        variant=variant,
+        top_id=top_id,
+        output=output,
+        elapsed=time.monotonic() - started,
+        usage={
+            "prompt_tokens": getattr(usage, "prompt_tokens", None),
+            "completion_tokens": getattr(usage, "completion_tokens", None),
+        }
+        if usage
+        else None,
+        finish_reason=choice.finish_reason,
+    )
+
+
+def _record(
+    trajectory: NormalizedTrajectory,
+    *,
+    variant: str,
+    top_id: int,
+    output: str,
+    elapsed: float,
+    failure_override: str | None = None,
+    detail: str = "",
+    usage: dict[str, Any] | None = None,
+    finish_reason: str | None = None,
+) -> dict[str, Any]:
+    if failure_override is not None:
+        failure, events, q, parsed_detail = failure_override, [], 1.0, detail
+    else:
+        result = parse_self_check(
+            output,
+            variant=variant,  # type: ignore[arg-type]
+            max_message_id=top_id if variant == "full" else None,
+        )
+        failure = result.failure
+        events = [dataclasses.asdict(e) for e in result.events]
+        q = result_q(result)
+        parsed_detail = result.detail
+
+    return {
+        "source_id": trajectory.source_id,
+        "meta": trajectory.meta,
+        "reward": trajectory.reward,
+        "termination_reason": trajectory.termination_reason,
+        "n_messages": len(trajectory.messages),
+        "max_message_id": top_id,
+        "positional_ids": trajectory.positional_ids,
+        "variant": variant,
+        "failure": failure,
+        "detail": parsed_detail,
+        "q": q,
+        "omega": q,
+        "events": events,
+        "raw_output": output,
+        "finish_reason": finish_reason,
+        "usage": usage,
+        "elapsed_s": round(elapsed, 3),
+    }
+
+
+def summarise(records: list[dict[str, Any]]) -> dict[str, Any]:
+    """Aggregate per condition: failure rates, Q distribution, field counts."""
+    by_condition: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
+    for record in records:
+        by_condition[record["meta"].get("condition", "unknown")].append(record)
+
+    def block(group: list[dict[str, Any]]) -> dict[str, Any]:
+        failures = collections.Counter(r["failure"] for r in group)
+        valid = [r for r in group if r["failure"] == "ok"]
+        q_counts = collections.Counter(r["q"] for r in valid)
+        events = [e for r in valid for e in r["events"]]
+        return {
+            "n": len(group),
+            "n_valid": len(valid),
+            "invalid_rate": round(1 - len(valid) / len(group), 4) if group else None,
+            "failures": dict(failures),
+            "q_distribution": {str(k): v for k, v in sorted(q_counts.items())},
+            "mean_q": (
+                round(sum(r["q"] for r in valid) / len(valid), 4) if valid else None
+            ),
+            "n_trajectories_with_events": sum(1 for r in valid if r["events"]),
+            "n_events": len(events),
+            "certainty": dict(collections.Counter(e["certainty"] for e in events)),
+            "verifiability": dict(
+                collections.Counter(e["verifiability"] for e in events)
+            ),
+            "effect": dict(collections.Counter(e["effect"] for e in events)),
+            "mean_reward": (
+                round(
+                    sum(r["reward"] for r in group if r["reward"] is not None)
+                    / max(1, sum(1 for r in group if r["reward"] is not None)),
+                    4,
+                )
+            ),
+        }
+
+    return {
+        "overall": block(records),
+        "by_condition": {k: block(v) for k, v in sorted(by_condition.items())},
+    }
+
+
+def dry_run(
+    args: argparse.Namespace,
+    trajectories: list[NormalizedTrajectory],
+    output_dir: Path,
+) -> int:
+    """Build every request and write it out without contacting a model.
+
+    This is how the prompt gets inspected and its size estimated before any GPU
+    time is spent, and it is the part of the script that runs on a CPU-only
+    box.
+    """
+    path = output_dir / "prompts.jsonl"
+    sizes: list[int] = []
+    with path.open("w") as handle:
+        for trajectory in trajectories:
+            messages, tools, top_id = build_request(
+                trajectory,
+                variant=args.variant,
+                language=args.language,
+                domain=args.domain or trajectory.meta.get("domain"),
+            )
+            chars = sum(len(m.get("content") or "") for m in messages)
+            sizes.append(chars)
+            handle.write(
+                json.dumps(
+                    {
+                        "source_id": trajectory.source_id,
+                        "meta": trajectory.meta,
+                        "variant": args.variant,
+                        "max_message_id": top_id,
+                        "n_messages": len(messages),
+                        "n_tools": len(tools or []),
+                        "prompt_chars": chars,
+                        "messages": messages,
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n"
+            )
+    sizes.sort()
+    logger.info(
+        "dry run: %d requests, prompt chars min/median/max %d/%d/%d -> %s",
+        len(sizes),
+        sizes[0],
+        sizes[len(sizes) // 2],
+        sizes[-1],
+        path,
+    )
+    return 0
+
+
+async def run(args: argparse.Namespace) -> int:
+    paths: list[str] = []
+    for pattern in args.input:
+        matched = sorted(glob.glob(pattern))
+        if not matched:
+            logger.warning("no files matched %s", pattern)
+        paths.extend(matched)
+    if not paths:
+        logger.error("no input files")
+        return 2
+
+    trajectories: list[NormalizedTrajectory] = []
+    for path in paths:
+        domain = args.domain or infer_domain(path)
+        loaded = load_simulations(
+            path, extra={"condition": infer_condition(path), "domain": domain}
+        )
+        trajectories.extend(loaded)
+        logger.info("%s: %d trajectories", Path(path).name, len(loaded))
+
+    if args.max_trajectories:
+        trajectories = trajectories[: args.max_trajectories]
+    if not trajectories:
+        logger.error("no trajectories with messages")
+        return 2
+
+    positional = sum(1 for t in trajectories if t.positional_ids)
+    if positional:
+        logger.warning(
+            "%d/%d trajectories fell back to positional numbering",
+            positional,
+            len(trajectories),
+        )
+
+    output_dir = Path(args.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    records_path = output_dir / "records.jsonl"
+    if records_path.exists() and not args.overwrite and not args.dry_run:
+        logger.error("%s exists; pass --overwrite to replace it", records_path)
+        return 2
+
+    if args.dry_run:
+        return dry_run(args, trajectories, output_dir)
+
+    if not args.model or not args.base_url:
+        logger.error("--model and --base-url are required unless --dry-run")
+        return 2
+
+    from openai import AsyncOpenAI
+
+    api_key = os.environ.get(args.api_key_env, "EMPTY")
+    client = AsyncOpenAI(base_url=args.base_url, api_key=api_key, timeout=args.timeout)
+    semaphore = asyncio.Semaphore(args.concurrency)
+
+    started = time.monotonic()
+    tasks = [
+        score_one(
+            client,
+            trajectory,
+            variant=args.variant,
+            language=args.language,
+            domain=args.domain or trajectory.meta.get("domain"),
+            model=args.model,
+            temperature=args.temperature,
+            max_tokens=args.max_tokens,
+            semaphore=semaphore,
+        )
+        for trajectory in trajectories
+    ]
+
+    records: list[dict[str, Any]] = []
+    with records_path.open("w") as handle:
+        for index, coro in enumerate(asyncio.as_completed(tasks), start=1):
+            record = await coro
+            records.append(record)
+            handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+            handle.flush()
+            if index % 25 == 0 or index == len(tasks):
+                logger.info("scored %d/%d", index, len(tasks))
+
+    summary = summarise(records)
+    summary["run"] = {
+        "variant": args.variant,
+        "language": args.language,
+        "model": args.model,
+        "base_url": args.base_url,
+        "temperature": args.temperature,
+        "max_tokens": args.max_tokens,
+        "concurrency": args.concurrency,
+        "n_inputs": len(paths),
+        "n_trajectories": len(trajectories),
+        "positional_id_fallbacks": positional,
+        "wall_seconds": round(time.monotonic() - started, 1),
+    }
+    (output_dir / "summary.json").write_text(
+        json.dumps(summary, ensure_ascii=False, indent=2)
+    )
+
+    overall = summary["overall"]
+    logger.info(
+        "done: %d trajectories, invalid rate %.3f, mean Q %s, %.1fs",
+        overall["n"],
+        overall["invalid_rate"],
+        overall["mean_q"],
+        summary["run"]["wall_seconds"],
+    )
+    logger.info("records: %s", records_path)
+    return 0
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--input",
+        nargs="+",
+        required=True,
+        help="results.json paths or globs (tau2 or AgentNoiseBench shape)",
+    )
+    parser.add_argument("--variant", choices=("full", "lite"), required=True)
+    parser.add_argument("--language", choices=("en", "zh"), default="en")
+    parser.add_argument("--model", help="required unless --dry-run")
+    parser.add_argument("--base-url", help="required unless --dry-run")
+    parser.add_argument(
+        "--api-key-env",
+        default="SELFCHECK_API_KEY",
+        help="environment variable holding the API key (never the key itself)",
+    )
+    parser.add_argument(
+        "--domain",
+        choices=_DOMAIN_HINTS,
+        help="override the domain inferred from the file name (lite needs it)",
+    )
+    parser.add_argument("--output-dir", required=True)
+    parser.add_argument("--concurrency", type=int, default=16)
+    parser.add_argument("--temperature", type=float, default=0.0)
+    parser.add_argument(
+        "--max-tokens",
+        type=int,
+        default=4096,
+        help="completion cap; keep it at the benchmark's own reply length",
+    )
+    parser.add_argument("--timeout", type=float, default=600.0)
+    parser.add_argument("--max-trajectories", type=int, default=0)
+    parser.add_argument("--overwrite", action="store_true")
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="build and dump the requests without calling a model",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    return asyncio.run(run(parse_args(argv)))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

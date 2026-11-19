@@ -1,0 +1,358 @@
+# SPDX-License-Identifier: Apache-2.0
+
+"""CPU-only tests for the self-check core: scoring, schema parsing, rendering."""
+
+import json
+
+import pytest
+
+from areal.selfcheck import (
+    INVALID_FALLBACK_Q,
+    Message,
+    ToolCall,
+    event_weight,
+    json_schema,
+    max_message_id,
+    parse_self_check,
+    render_transcript,
+    result_q,
+    trajectory_q,
+)
+from areal.selfcheck.prompt import build_instruction
+from areal.selfcheck.schema import SelfCheckEvent
+
+# ---------------------------------------------------------------- scoring --
+
+
+def _event(verifiability, effect, certainty="confirmed"):
+    return SelfCheckEvent(
+        certainty=certainty,
+        verifiability=verifiability,
+        effect=effect,
+        reason="r",
+    )
+
+
+# Every row of the appendix lookup table, written out independently of the
+# implementation so a table edit has to be made in two places to pass.
+@pytest.mark.parametrize(
+    "verifiability,effect,expected",
+    [
+        ("verifiable", "contained", 1.0),
+        ("verifiable", "repaired", 1.0),
+        ("verifiable", "disrupted", 1.0),
+        ("verifiable", "unclear", 1.0),
+        ("non_verifiable", "disrupted", 0.25),
+        ("non_verifiable", "repaired", 0.5),
+        ("non_verifiable", "unclear", 0.5),
+        ("non_verifiable", "contained", 0.8),
+        ("unclear", "disrupted", 0.5),
+        ("unclear", "repaired", 0.8),
+        ("unclear", "unclear", 0.8),
+        ("unclear", "contained", 1.0),
+    ],
+)
+def test_event_weight_matches_lookup_table(verifiability, effect, expected):
+    assert event_weight(_event(verifiability, effect)) == expected
+
+
+def test_event_weight_suspected_never_downweights():
+    # suspected is recorded but does not participate, i.e. equivalent to 1.0,
+    # even on the combination that would otherwise score the lowest tier.
+    strict = _event("non_verifiable", "disrupted", certainty="confirmed")
+    loose = _event("non_verifiable", "unclear", certainty="suspected")
+    assert event_weight(strict) == 0.25
+    assert event_weight(loose) == 1.0
+
+
+def test_trajectory_q_empty_is_one():
+    assert trajectory_q([]) == 1.0
+
+
+def test_trajectory_q_takes_lowest_confirmed_tier():
+    events = [
+        _event("non_verifiable", "contained"),  # 0.8
+        _event("unclear", "disrupted"),  # 0.5
+        _event("verifiable", "disrupted"),  # 1.0
+    ]
+    assert trajectory_q(events) == 0.5
+
+
+def test_trajectory_q_ignores_suspected_when_aggregating():
+    events = [
+        _event("non_verifiable", "unclear", certainty="suspected"),  # -> 1.0
+        _event("non_verifiable", "contained"),  # 0.8
+    ]
+    assert trajectory_q(events) == 0.8
+
+
+def test_result_q_falls_back_to_one_on_invalid():
+    result = parse_self_check("not json at all", variant="lite")
+    assert not result.ok
+    assert result_q(result) == INVALID_FALLBACK_Q == 1.0
+
+
+# ----------------------------------------------------------------- schema --
+
+LITE_OK = {
+    "schema_version": "4.0-lite",
+    "events": [
+        {
+            "certainty": "confirmed",
+            "verifiability": "non_verifiable",
+            "effect": "disrupted",
+            "reason": "user gave a wrong id",
+        }
+    ],
+}
+
+FULL_OK = {
+    "schema_version": "4.0",
+    "events": [
+        {
+            "start_message_id": 4,
+            "end_message_id": 7,
+            "certainty": "confirmed",
+            "verifiability": "verifiable",
+            "effect": "contained",
+            "evidence_message_ids": [4, 6],
+            "reason": "caught via lookup",
+        }
+    ],
+}
+
+
+def test_parse_lite_valid():
+    result = parse_self_check(json.dumps(LITE_OK), variant="lite")
+    assert result.ok, result.detail
+    assert len(result.events) == 1
+    assert result_q(result) == 0.25
+
+
+def test_parse_full_valid_keeps_ids():
+    result = parse_self_check(json.dumps(FULL_OK), variant="full", max_message_id=10)
+    assert result.ok, result.detail
+    event = result.events[0]
+    assert (event.start_message_id, event.end_message_id) == (4, 7)
+    assert event.evidence_message_ids == (4, 6)
+
+
+def test_parse_empty_events_is_valid_and_scores_one():
+    payload = {"schema_version": "4.0-lite", "events": []}
+    result = parse_self_check(json.dumps(payload), variant="lite")
+    assert result.ok
+    assert result_q(result) == 1.0
+
+
+def test_parse_strips_a_code_fence_but_reports_it():
+    text = "```json\n" + json.dumps(LITE_OK) + "\n```"
+    result = parse_self_check(text, variant="lite")
+    assert result.ok
+    assert "code fence" in result.detail
+
+
+def test_parse_classifies_tool_call_separately():
+    text = '<tool_call>\n{"name": "get_user_details", "arguments": {}}\n</tool_call>'
+    result = parse_self_check(text, variant="lite")
+    assert result.failure == "tool_call"
+
+
+def test_parse_classifies_empty_output():
+    assert parse_self_check("   ", variant="lite").failure == "empty_output"
+
+
+def test_parse_classifies_bad_json():
+    assert parse_self_check("{nope", variant="lite").failure == "not_json"
+
+
+def test_parse_rejects_wrong_schema_version():
+    payload = dict(LITE_OK, schema_version="4.0")
+    result = parse_self_check(json.dumps(payload), variant="lite")
+    assert result.failure == "schema"
+
+
+def test_parse_rejects_full_fields_under_lite():
+    payload = {
+        "schema_version": "4.0-lite",
+        "events": [dict(FULL_OK["events"][0])],
+    }
+    result = parse_self_check(json.dumps(payload), variant="lite")
+    assert result.failure == "schema"
+    assert "unexpected" in result.detail
+
+
+def test_parse_enforces_suspected_implies_unclear_effect():
+    payload = {
+        "schema_version": "4.0-lite",
+        "events": [
+            {
+                "certainty": "suspected",
+                "verifiability": "unclear",
+                "effect": "disrupted",
+                "reason": "hunch",
+            }
+        ],
+    }
+    result = parse_self_check(json.dumps(payload), variant="lite")
+    assert result.failure == "schema"
+    assert "effect=unclear" in result.detail
+
+
+def test_parse_rejects_out_of_range_message_id():
+    result = parse_self_check(json.dumps(FULL_OK), variant="full", max_message_id=5)
+    assert result.failure == "message_id"
+
+
+def test_parse_rejects_evidence_missing_start_id():
+    payload = json.loads(json.dumps(FULL_OK))
+    payload["events"][0]["evidence_message_ids"] = [6]
+    result = parse_self_check(json.dumps(payload), variant="full", max_message_id=10)
+    assert result.failure == "schema"
+
+
+def test_parse_rejects_end_before_start():
+    payload = json.loads(json.dumps(FULL_OK))
+    payload["events"][0]["end_message_id"] = 2
+    result = parse_self_check(json.dumps(payload), variant="full", max_message_id=10)
+    assert result.failure == "message_id"
+
+
+def test_parse_accepts_null_end_message_id():
+    payload = json.loads(json.dumps(FULL_OK))
+    payload["events"][0]["end_message_id"] = None
+    result = parse_self_check(json.dumps(payload), variant="full", max_message_id=10)
+    assert result.ok, result.detail
+    assert result.events[0].end_message_id is None
+
+
+def test_parse_rejects_bool_as_message_id():
+    payload = json.loads(json.dumps(FULL_OK))
+    payload["events"][0]["start_message_id"] = True
+    payload["events"][0]["evidence_message_ids"] = [True, 6]
+    result = parse_self_check(json.dumps(payload), variant="full", max_message_id=10)
+    assert result.failure == "message_id"
+
+
+def test_full_variant_requires_max_message_id():
+    with pytest.raises(ValueError, match="max_message_id"):
+        parse_self_check(json.dumps(FULL_OK), variant="full")
+
+
+def test_json_schema_variants_differ_only_in_id_fields():
+    lite = json_schema("lite")["properties"]["events"]["items"]["properties"]
+    full = json_schema("full")["properties"]["events"]["items"]["properties"]
+    assert set(full) - set(lite) == {
+        "start_message_id",
+        "end_message_id",
+        "evidence_message_ids",
+    }
+    assert set(lite) - set(full) == set()
+
+
+# ------------------------------------------------------------- transcript --
+
+
+def test_render_shows_tool_call_when_content_is_empty():
+    # A pure tool-call turn carries no content; rendering only `content` would
+    # emit a blank line and shift what the model counts.
+    messages = [
+        Message(message_id=1, role="assistant", content="Hi!"),
+        Message(
+            message_id=2,
+            role="assistant",
+            content=None,
+            tool_calls=(
+                ToolCall(
+                    name="get_reservation_details",
+                    arguments={"reservation_id": "JMO1MG"},
+                    call_id="call_abc",
+                ),
+            ),
+        ),
+        Message(
+            message_id=3,
+            role="tool",
+            content='{"cabin": "economy"}',
+            tool_call_id="call_abc",
+            tool_name="get_reservation_details",
+        ),
+    ]
+    text = render_transcript(messages)
+    lines = text.splitlines()
+    assert lines[0] == "[#1] assistant: Hi!"
+    assert lines[1] == "[#2] assistant:"
+    assert "tool_call get_reservation_details" in lines[2]
+    assert '{"reservation_id": "JMO1MG"}' in lines[2]
+    assert lines[3].startswith("[#3] tool get_reservation_details for call_abc:")
+    assert max_message_id(messages) == 3
+
+
+def test_render_rejects_non_increasing_ids():
+    messages = [
+        Message(message_id=2, role="user", content="a"),
+        Message(message_id=2, role="user", content="b"),
+    ]
+    with pytest.raises(ValueError, match="strictly increase"):
+        render_transcript(messages)
+
+
+def test_max_message_id_rejects_empty():
+    with pytest.raises(ValueError):
+        max_message_id([])
+
+
+# ----------------------------------------------------------------- prompt --
+
+
+def test_build_instruction_full_fills_both_placeholders():
+    text = build_instruction("full", "en", transcript="[#1] assistant: hi")
+    assert "{{JSON_SCHEMA}}" not in text
+    assert "{{TRAJECTORY}}" not in text
+    assert "[#1] assistant: hi" in text
+    assert '"4.0"' in text
+
+
+def test_build_instruction_lite_has_no_transcript_placeholder():
+    text = build_instruction("lite", "en")
+    assert "{{JSON_SCHEMA}}" not in text
+    assert "{{TRAJECTORY}}" not in text
+    assert '"4.0-lite"' in text
+
+
+def test_build_instruction_rejects_mismatched_arguments():
+    with pytest.raises(ValueError, match="requires a rendered transcript"):
+        build_instruction("full", "en")
+    with pytest.raises(ValueError, match="takes no transcript"):
+        build_instruction("lite", "en", transcript="[#1] assistant: hi")
+
+
+def test_prompts_tell_the_model_not_to_call_tools():
+    # The lite variant keeps the task's tool list in context to reuse the
+    # prefix cache, so the instruction has to suppress tool calls explicitly.
+    assert "Do not call any tools" in build_instruction("lite", "en")
+    assert "不要调用任何工具" in build_instruction("lite", "zh")
+
+
+def test_rendered_tool_call_marker_matches_the_one_the_instruction_names():
+    """The prompt tells the model to read `→ tool_call`; the renderer must emit it.
+
+    The instruction text is copied verbatim from the design doc, so a renderer
+    that used a different marker would silently point the model at something
+    that never appears in the transcript.
+    """
+    from areal.selfcheck.prompt import FULL_EN_TEMPLATE, FULL_ZH_TEMPLATE
+    from areal.selfcheck.transcript import Message, ToolCall, render_transcript
+
+    text = render_transcript(
+        [
+            Message(
+                message_id=1,
+                role="assistant",
+                content=None,
+                tool_calls=(ToolCall(name="get_x", arguments={}, call_id="c1"),),
+            )
+        ]
+    )
+    assert "→ tool_call get_x" in text
+    for template in (FULL_EN_TEMPLATE, FULL_ZH_TEMPLATE):
+        assert "`→ tool_call`" in template

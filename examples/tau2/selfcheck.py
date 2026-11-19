@@ -1,0 +1,232 @@
+# SPDX-License-Identifier: Apache-2.0
+
+"""Adapt saved tau2-family trajectories to the self-check input formats.
+
+Three on-disk shapes carry the same tau2 ``Message`` objects:
+
+* official tau2 runs -- ``results.json`` with a ``simulations`` list;
+* AgentNoiseBench runs -- same shape, plus ``noise_injections`` on each
+  simulation (empty in the 2026-11-18 run: the noise is baked into the user
+  scenario, so the label is per-episode, not per-message);
+* AReaL rollouts -- one ``<attempt>.json`` per attempt with a ``messages`` key.
+
+Field sets differ between sources (the official run carries the voice flags
+``is_audio``/``contains_speech``/``is_final_chunk``; the AgentNoiseBench run
+carries ``name`` on tool messages), so normalisation reads only what is common
+to all of them: ``role``, ``content``, ``tool_calls``, ``turn_idx``, and the
+tool message's ``id``.
+
+Message numbering is ``turn_idx + 1``.  ``turn_idx`` is assigned by the tau2
+orchestrator over the final, time-sorted trajectory and is persisted on every
+message type, so this reads an existing identifier instead of re-deriving one.
+Seed/history messages can carry ``turn_idx = None``; if any message is missing
+it, the whole trajectory falls back to positional numbering so that ids stay
+consistent within a transcript.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+from pathlib import Path
+from typing import Any
+
+from areal.selfcheck.transcript import Message, ToolCall
+
+__all__ = [
+    "NormalizedTrajectory",
+    "normalize_messages",
+    "to_openai_messages",
+    "load_simulations",
+    "load_areal_attempt",
+]
+
+
+@dataclasses.dataclass(frozen=True)
+class NormalizedTrajectory:
+    """One trajectory ready for self-check, with provenance."""
+
+    source_id: str
+    messages: list[Message]
+    raw_messages: list[dict[str, Any]]
+    reward: float | None
+    termination_reason: str | None
+    # True when turn_idx was missing and positional numbering was used.
+    positional_ids: bool
+    # Free-form provenance (file, domain, noise condition, trial, task id).
+    meta: dict[str, Any] = dataclasses.field(default_factory=dict)
+
+
+def _tool_calls(raw: dict[str, Any]) -> tuple[ToolCall, ...]:
+    calls = raw.get("tool_calls") or ()
+    out = []
+    for call in calls:
+        out.append(
+            ToolCall(
+                name=call.get("name", ""),
+                arguments=call.get("arguments", {}),
+                call_id=call.get("id") or None,
+            )
+        )
+    return tuple(out)
+
+
+def normalize_messages(
+    raw_messages: list[dict[str, Any]],
+) -> tuple[list[Message], bool]:
+    """Convert tau2 message dicts to :class:`Message`, numbering from 1.
+
+    Returns:
+        ``(messages, positional_ids)``.  ``positional_ids`` is True when
+        ``turn_idx`` was absent on at least one message and positional
+        numbering was used for the whole transcript.
+    """
+    if not raw_messages:
+        raise ValueError("trajectory has no messages")
+
+    turn_indices = [m.get("turn_idx") for m in raw_messages]
+    present = [idx for idx in turn_indices if isinstance(idx, int)]
+    # turn_idx is an enumerate() over the sorted trajectory, so it must be a
+    # complete 0-based run.  A missing value (seed/history messages) or a gap
+    # means the list was filtered or merged upstream and ids would silently
+    # point at the wrong message, so number positionally instead.
+    positional = len(present) != len(turn_indices) or sorted(present) != list(
+        range(len(turn_indices))
+    )
+
+    messages: list[Message] = []
+    for position, raw in enumerate(raw_messages, start=1):
+        idx = position if positional else int(raw["turn_idx"]) + 1
+        role = raw.get("role", "")
+        messages.append(
+            Message(
+                message_id=idx,
+                role=role,
+                content=raw.get("content"),
+                tool_calls=_tool_calls(raw) if role != "tool" else (),
+                tool_call_id=raw.get("id") if role == "tool" else None,
+                tool_name=raw.get("name") if role == "tool" else None,
+            )
+        )
+    messages.sort(key=lambda m: m.message_id)
+    return messages, positional
+
+
+def to_openai_messages(raw_messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Rebuild the OpenAI-format message list the policy actually received.
+
+    Used by the lite variant, where the self-check instruction is appended to
+    the real conversation so the shared system+tools prefix stays cached.
+    The system message and tool schemas are not stored in the trajectory and
+    must be supplied by the caller from the domain registry.
+    """
+    out: list[dict[str, Any]] = []
+    for raw in raw_messages:
+        role = raw.get("role")
+        content = raw.get("content") or ""
+        if role == "tool":
+            out.append(
+                {
+                    "role": "tool",
+                    "content": content,
+                    "tool_call_id": raw.get("id"),
+                }
+            )
+        elif role == "assistant":
+            entry: dict[str, Any] = {"role": "assistant", "content": content}
+            calls = raw.get("tool_calls") or []
+            if calls:
+                entry["tool_calls"] = [
+                    {
+                        "id": call.get("id"),
+                        "type": "function",
+                        "function": {
+                            "name": call.get("name", ""),
+                            "arguments": json.dumps(
+                                call.get("arguments", {}), ensure_ascii=False
+                            ),
+                        },
+                    }
+                    for call in calls
+                ]
+            out.append(entry)
+        elif role == "system":
+            out.append({"role": "system", "content": content})
+        else:
+            out.append({"role": "user", "content": content})
+    return out
+
+
+def _simulation_to_trajectory(
+    sim: dict[str, Any], *, path: Path, extra: dict[str, Any]
+) -> NormalizedTrajectory:
+    raw_messages = sim.get("messages") or []
+    messages, positional = normalize_messages(raw_messages)
+    reward_info = sim.get("reward_info") or {}
+    task_id = sim.get("task_id")
+    trial = sim.get("trial")
+    return NormalizedTrajectory(
+        source_id=f"{path.stem}:{task_id}:trial{trial}",
+        messages=messages,
+        raw_messages=raw_messages,
+        reward=reward_info.get("reward"),
+        termination_reason=sim.get("termination_reason"),
+        positional_ids=positional,
+        meta={
+            "file": str(path),
+            "task_id": task_id,
+            "trial": trial,
+            "simulation_id": sim.get("id"),
+            "seed": sim.get("seed"),
+            "noise_injections": sim.get("noise_injections"),
+            **extra,
+        },
+    )
+
+
+def load_simulations(
+    path: str | Path, *, extra: dict[str, Any] | None = None
+) -> list[NormalizedTrajectory]:
+    """Load every simulation from a tau2 or AgentNoiseBench results file.
+
+    Trajectories with no messages are skipped rather than raising, because a
+    run that crashed before the first turn is not a self-check failure; the
+    caller reports the skipped count.
+    """
+    path = Path(path)
+    payload = json.loads(path.read_text())
+    simulations = payload.get("simulations")
+    if not isinstance(simulations, list):
+        raise ValueError(f"{path} has no 'simulations' list")
+
+    out: list[NormalizedTrajectory] = []
+    for sim in simulations:
+        if not sim.get("messages"):
+            continue
+        out.append(_simulation_to_trajectory(sim, path=path, extra=extra or {}))
+    return out
+
+
+def load_areal_attempt(path: str | Path) -> NormalizedTrajectory | None:
+    """Load one AReaL per-attempt trajectory record, or None if it has none."""
+    path = Path(path)
+    record = json.loads(path.read_text())
+    raw_messages = record.get("messages") or []
+    if not raw_messages:
+        return None
+    messages, positional = normalize_messages(raw_messages)
+    reward_info = record.get("reward_info") or {}
+    return NormalizedTrajectory(
+        source_id=f"{path.parent.name}:{path.stem}",
+        messages=messages,
+        raw_messages=raw_messages,
+        reward=reward_info.get("reward"),
+        termination_reason=record.get("stop_reason"),
+        positional_ids=positional,
+        meta={
+            "file": str(path),
+            "status": record.get("status"),
+            "official_score": record.get("official_score"),
+            "policy_turns": record.get("policy_turns"),
+        },
+    )

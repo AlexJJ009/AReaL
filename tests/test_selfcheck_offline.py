@@ -1,0 +1,346 @@
+# SPDX-License-Identifier: Apache-2.0
+
+"""Tests for the offline self-check scorer's non-network parts.
+
+The request builder, the record shape and the aggregation are exercised with a
+stub client, so the suite needs neither a served model nor tau2 installed (the
+lite variant's registry lookup is monkeypatched).
+"""
+
+import asyncio
+import json
+
+import pytest
+
+from examples.tau2.selfcheck import load_simulations
+from scripts.tau2 import selfcheck_offline as offline
+from tests.test_selfcheck_tau2_adapter import TAU2_MESSAGES
+
+from areal.selfcheck import SCHEMA_VERSION_FULL, SCHEMA_VERSION_LITE
+
+
+def _results_file(tmp_path, name="airline_user_cognition.json", n=2):
+    payload = {
+        "simulations": [
+            {
+                "id": f"s{i}",
+                "task_id": str(i),
+                "trial": 0,
+                "termination_reason": "user_stop",
+                "reward_info": {"reward": float(i % 2)},
+                "messages": TAU2_MESSAGES,
+            }
+            for i in range(n)
+        ]
+    }
+    path = tmp_path / name
+    path.write_text(json.dumps(payload))
+    return path
+
+
+def _trajectory(tmp_path):
+    path = _results_file(tmp_path, n=1)
+    return load_simulations(
+        path, extra={"condition": "user_cognition", "domain": "airline"}
+    )[0]
+
+
+VALID_FULL = json.dumps(
+    {
+        "schema_version": SCHEMA_VERSION_FULL,
+        "events": [
+            {
+                "start_message_id": 2,
+                "end_message_id": 2,
+                "evidence_message_ids": [2],
+                "certainty": "confirmed",
+                "verifiability": "non_verifiable",
+                "effect": "disrupted",
+                "reason": "The user gave a user id that no record matches.",
+            }
+        ],
+    }
+)
+
+VALID_LITE = json.dumps(
+    {
+        "schema_version": SCHEMA_VERSION_LITE,
+        "events": [
+            {
+                "certainty": "confirmed",
+                "verifiability": "unclear",
+                "effect": "repaired",
+                "reason": "The user contradicted the earlier cabin class.",
+            }
+        ],
+    }
+)
+
+
+class _StubMessage:
+    def __init__(self, content, tool_calls=None):
+        self.content = content
+        self.tool_calls = tool_calls
+
+
+class _StubChoice:
+    def __init__(self, content, tool_calls=None, finish_reason="stop"):
+        self.message = _StubMessage(content, tool_calls)
+        self.finish_reason = finish_reason
+
+
+class _StubUsage:
+    prompt_tokens = 5199
+    completion_tokens = 120
+
+
+class _StubResponse:
+    def __init__(self, content, tool_calls=None):
+        self.choices = [_StubChoice(content, tool_calls)]
+        self.usage = _StubUsage()
+
+
+class _StubClient:
+    """Minimal stand-in for ``AsyncOpenAI`` with a scripted reply."""
+
+    def __init__(self, content, tool_calls=None, error=None):
+        self._content = content
+        self._tool_calls = tool_calls
+        self._error = error
+        self.calls = []
+        outer = self
+
+        class _Completions:
+            async def create(self, **kwargs):
+                outer.calls.append(kwargs)
+                if outer._error:
+                    raise outer._error
+                return _StubResponse(outer._content, outer._tool_calls)
+
+        class _Chat:
+            completions = _Completions()
+
+        self.chat = _Chat()
+
+
+def _score(client, trajectory, **overrides):
+    kwargs = dict(
+        variant="full",
+        language="en",
+        domain="airline",
+        model="stub",
+        temperature=0.0,
+        max_tokens=4096,
+        semaphore=asyncio.Semaphore(1),
+    )
+    kwargs.update(overrides)
+    return asyncio.run(offline.score_one(client, trajectory, **kwargs))
+
+
+# -- request building ------------------------------------------------------
+
+
+def test_full_request_is_one_user_message_with_numbered_transcript(tmp_path):
+    messages, tools, top_id = offline.build_request(
+        _trajectory(tmp_path), variant="full", language="en", domain=None
+    )
+    assert tools is None
+    assert top_id == 4
+    assert [m["role"] for m in messages] == ["user"]
+    content = messages[0]["content"]
+    assert "[#1] assistant:" in content
+    assert "[#4] tool for call_32c9:" in content
+    assert SCHEMA_VERSION_FULL in content
+
+
+def test_lite_request_keeps_the_episode_prefix_and_appends_the_instruction(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(
+        offline,
+        "episode_context",
+        lambda domain: offline.EpisodeContext(
+            system_prompt="POLICY", tools=[{"type": "function"}]
+        ),
+    )
+    messages, tools, _ = offline.build_request(
+        _trajectory(tmp_path), variant="lite", language="en", domain="airline"
+    )
+    assert tools == [{"type": "function"}]
+    assert messages[0] == {"role": "system", "content": "POLICY"}
+    # The episode's own turns sit between the system block and the instruction.
+    assert [m["role"] for m in messages] == [
+        "system",
+        "assistant",
+        "user",
+        "assistant",
+        "tool",
+        "user",
+    ]
+    instruction = messages[-1]["content"]
+    assert SCHEMA_VERSION_LITE in instruction
+    # Nothing in the lite request exposes message numbering.
+    assert "[#1]" not in instruction
+
+
+def test_lite_without_a_domain_fails_loudly(tmp_path):
+    with pytest.raises(ValueError, match="domain"):
+        offline.build_request(
+            _trajectory(tmp_path), variant="lite", language="en", domain=None
+        )
+
+
+# -- scoring one trajectory -----------------------------------------------
+
+
+def test_valid_full_reply_scores_the_table_value(tmp_path):
+    record = _score(_StubClient(VALID_FULL), _trajectory(tmp_path))
+    assert record["failure"] == "ok"
+    assert record["q"] == 0.25  # non_verifiable + disrupted
+    assert record["omega"] == record["q"]
+    assert record["events"][0]["start_message_id"] == 2
+    assert record["usage"]["prompt_tokens"] == 5199
+    assert record["meta"]["condition"] == "user_cognition"
+
+
+def test_valid_lite_reply_scores_without_ids(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        offline,
+        "episode_context",
+        lambda domain: offline.EpisodeContext(system_prompt="P", tools=[]),
+    )
+    record = _score(_StubClient(VALID_LITE), _trajectory(tmp_path), variant="lite")
+    assert record["failure"] == "ok"
+    assert record["q"] == 0.8  # unclear + repaired
+    assert record["events"][0]["start_message_id"] is None
+
+
+def test_out_of_range_message_id_is_invalid_and_neutral(tmp_path):
+    bad = json.loads(VALID_FULL)
+    bad["events"][0]["end_message_id"] = 99
+    bad["events"][0]["start_message_id"] = 99
+    bad["events"][0]["evidence_message_ids"] = [99]
+    record = _score(_StubClient(json.dumps(bad)), _trajectory(tmp_path))
+    assert record["failure"] == "message_id"
+    assert record["q"] == 1.0
+
+
+def test_structured_tool_call_reply_lands_in_the_tool_call_class(tmp_path):
+    class _Fn:
+        name = "get_reservation_details"
+        arguments = '{"reservation_id": "JMO1MG"}'
+
+    class _Call:
+        function = _Fn()
+
+    record = _score(_StubClient("", tool_calls=[_Call()]), _trajectory(tmp_path))
+    assert record["failure"] == "tool_call"
+    assert record["q"] == 1.0
+    assert "get_reservation_details" in record["raw_output"]
+
+
+def test_request_error_is_recorded_not_raised(tmp_path):
+    record = _score(
+        _StubClient(None, error=RuntimeError("connection reset")),
+        _trajectory(tmp_path),
+    )
+    assert record["failure"] == "request_error"
+    assert record["q"] == 1.0
+    assert "connection reset" in record["detail"]
+
+
+def test_full_request_sends_no_tools(tmp_path):
+    client = _StubClient(VALID_FULL)
+    _score(client, _trajectory(tmp_path))
+    assert "tools" not in client.calls[0]
+    assert client.calls[0]["max_completion_tokens"] == 4096
+
+
+# -- aggregation -----------------------------------------------------------
+
+
+def test_summarise_splits_by_condition_and_counts_failures():
+    records = [
+        {
+            "failure": "ok",
+            "q": 0.25,
+            "reward": 0.0,
+            "meta": {"condition": "user_cognition"},
+            "events": [
+                {
+                    "certainty": "confirmed",
+                    "verifiability": "non_verifiable",
+                    "effect": "disrupted",
+                }
+            ],
+        },
+        {
+            "failure": "ok",
+            "q": 1.0,
+            "reward": 1.0,
+            "meta": {"condition": "user_cognition"},
+            "events": [],
+        },
+        {
+            "failure": "not_json",
+            "q": 1.0,
+            "reward": 1.0,
+            "meta": {"condition": "clean"},
+            "events": [],
+        },
+    ]
+    summary = offline.summarise(records)
+    assert summary["overall"]["n"] == 3
+    assert summary["overall"]["failures"] == {"ok": 2, "not_json": 1}
+    noisy = summary["by_condition"]["user_cognition"]
+    assert noisy["n_valid"] == 2
+    assert noisy["invalid_rate"] == 0.0
+    assert noisy["mean_q"] == 0.625
+    assert noisy["q_distribution"] == {"0.25": 1, "1.0": 1}
+    assert noisy["n_trajectories_with_events"] == 1
+    assert noisy["effect"] == {"disrupted": 1}
+    clean = summary["by_condition"]["clean"]
+    # An unparseable record still counts in n, and in the invalid rate.
+    assert clean["invalid_rate"] == 1.0
+    assert clean["mean_q"] is None
+
+
+# -- dry run ---------------------------------------------------------------
+
+
+def test_dry_run_writes_prompts_and_touches_no_client(tmp_path):
+    path = _results_file(tmp_path, n=3)
+    out = tmp_path / "out"
+    code = offline.main(
+        [
+            "--input",
+            str(path),
+            "--variant",
+            "full",
+            "--output-dir",
+            str(out),
+            "--dry-run",
+        ]
+    )
+    assert code == 0
+    assert not (out / "records.jsonl").exists()
+    rows = [
+        json.loads(line) for line in (out / "prompts.jsonl").read_text().splitlines()
+    ]
+    assert len(rows) == 3
+    assert rows[0]["max_message_id"] == 4
+    assert "[#4] tool for call_32c9:" in rows[0]["messages"][0]["content"]
+
+
+def test_model_and_base_url_are_required_for_a_real_run(tmp_path):
+    code = offline.main(
+        [
+            "--input",
+            str(_results_file(tmp_path, n=1)),
+            "--variant",
+            "full",
+            "--output-dir",
+            str(tmp_path / "out"),
+        ]
+    )
+    assert code == 2
