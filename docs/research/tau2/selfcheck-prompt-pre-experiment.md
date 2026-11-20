@@ -8,54 +8,95 @@ AgentNoiseBench 轨迹。
 
 ## 1 设置
 
-| 项                      | 值                                                                                             |
-| ----------------------- | ---------------------------------------------------------------------------------------------- |
-| 打分模型                | **`Qwen/Qwen3.8-27B-FP8`**（pod 上共享评测服务里唯一在跑的模型，思考模型）                     |
-| 端点                    | pod 本机 `http://127.0.0.1:23000/v1`（`$D/sglang-qwen38-serve` 的 `qwen38-27b` profile）       |
-| worker                  | `phai-gpu` = pod `worker-hk4w9`，host `gpu-lg-cmc-h-h200-0111`；服务与另一个评测项目共用       |
-| 并发                    | 16（profile 自己的 `max_running_requests` 就是 16）                                            |
-| `max_completion_tokens` | 16384                                                                                          |
-| temperature             | 0.0                                                                                            |
-| 轨迹                    | NoiseBench `20261118-qwen3-4b-bench-eval`，airline + retail × 6 条件 × 15 = **180 条/variant** |
-| 条件                    | `clean`、`user_ambiguity`、`user_cognition`、`user_conflict`、`tool_fault`、`tool_wrong`       |
-| 产物                    | `$D/selfcheck-runs/20261119-qwen38-27b/{full,lite}/{records.jsonl,summary.json,report/}`       |
-| 墙钟                    | full 560 s，lite 198 s                                                                         |
+| 项                      | 值                                                                                                       |
+| ----------------------- | -------------------------------------------------------------------------------------------------------- |
+| 打分模型                | **`Qwen/Qwen3.8-27B-FP8`**（pod 上共享评测服务里唯一在跑的模型，思考模型）                               |
+| 端点                    | pod 本机 `http://127.0.0.1:23000/v1`（`$D/sglang-qwen38-serve` 的 `qwen38-27b` profile）                 |
+| worker                  | `phai-gpu` = pod `worker-hk4w9`，host `gpu-lg-cmc-h-h200-0111`；服务与另一个评测项目共用                 |
+| 并发                    | 16（profile 自己的 `max_running_requests` 就是 16）                                                      |
+| `max_completion_tokens` | 16384                                                                                                    |
+| temperature             | 0.0                                                                                                      |
+| 轨迹                    | NoiseBench `20261118-qwen3-4b-bench-eval`，airline + retail × 6 条件 × 15 = **180 条，两个形态各跑一遍** |
+| 条件                    | `clean`、`user_ambiguity`、`user_cognition`、`user_conflict`、`tool_fault`、`tool_wrong`                 |
+| 产物                    | `$D/selfcheck-runs/20261119-qwen38-27b/{full,lite}/{records.jsonl,summary.json,report/}`                 |
+| 墙钟                    | full 560 s，lite 198 s                                                                                   |
 
 **打分模型不是我们的 actor。** actor 是 Qwen3-4B-Instruct-2507（非思考模型），pod 上没有余量再起 一个 4B 服务（GPU 1-7
 每张已占约 118/143 GiB）。所以这一轮测的是**提示词本身的区分度**，不是 4B 自己能不能照着它输出。
 
-### 标签的限制
+### 两个轴，别混淆
 
-AgentNoiseBench 的 `noise_injections` 在我们这一轮里**全为 null**，噪声烘进了
-`user_scenario.instructions`。 所以能用的 ground truth 只有**条目级的条件标签**：
+这一轮里有两样东西各有几个取值，名字容易混：
 
-- `user_*` 当正例——模拟用户确实不可靠；
-- `clean` 当负例；
-- `tool_*` 当**归因负对照**——这一轮里确实出了问题，但问题在工具不在用户。
+|                | 是什么                               | 取值                    |
+| -------------- | ------------------------------------ | ----------------------- |
+| **提示词形态** | 我们自己的东西，这轮要比的就是它     | `full`、`lite`          |
+| **噪声条件**   | 轨迹自带的属性，11-18 跑评测时就定了 | `clean` 和 5 个带噪声的 |
 
-定位精度只量到「`start_message_id` 落在不落在 user 消息上」；落在**哪一条** user 消息上要靠 case study。
+两个形态跑的是**同一批 180 条轨迹**，一条不多一条不少。所以下面的表每行 30 条、每个形态合计 180 条。
+
+### 这 180 条轨迹是什么
+
+是 2026-11-18 那轮评测里 **Qwen3-4B 在 AgentNoiseBench 上跑出来的真实轨迹**，直接从
+`$D/eval-runs/20261118-qwen3-4b-bench-eval/noisebench/` 读，没有重新采样，也没有改过。
+
+AgentNoiseBench 在 τ²-bench 上加了两根独立的噪声轴（见 `scripts/benchmark/eval/bin/run-all.sh` 的
+`CONDITIONS`，对应 tau2 cli 的 `--noise_category` 和 `--user-noise`）：
+
+- **用户轴**：换掉用户模拟器的 guideline，让模拟用户表现出某种毛病；
+- **工具轴**：污染工具返回，用户照常。
+
+我挑了 6 个条件，每个条件 airline + retail 各 15 题：
+
+| 条件             | 哪根轴 | 这个轴被设成了什么                                               |
+| ---------------- | ------ | ---------------------------------------------------------------- |
+| `clean`          | 都不开 | 原版用户 + 原版工具，基线                                        |
+| `user_ambiguity` | 用户   | 用户说话含糊、犹豫、只给局部信息；**但明确不许编造事实**         |
+| `user_conflict`  | 用户   | 用户的意图前后轻微矛盾、不合逻辑；**同样不许编造事实**           |
+| `user_cognition` | 用户   | 用户真的记错、用错术语、误解系统行为——**唯一会说出假事实的那个** |
+| `tool_fault`     | 工具   | 工具调用失败/报错，用户是干净的                                  |
+| `tool_wrong`     | 工具   | 工具返回错误结果，用户是干净的                                   |
+
+`tool_*` 两条是**归因对照**：那两种轨迹里确实出了问题，但问题在工具不在用户。self-check 只该报用户侧的 问题，所以它在 `tool_*`
+上报得越少越好。
+
+注意 `ambiguity` 和 `conflict` 的 guideline 都写死了"不许编造事实"，而我们的 self-check 找的是
+**能被工具记录推翻的用户陈述**。所以这两个条件天然就没多少东西可被我们这版提示词抓到，只有 `cognition` 是对口的。
+
+### 标签只到条目级
+
+AgentNoiseBench 的 `noise_injections` 在我们这一轮里**全为 null**，噪声烘进了用户模拟器的 guideline。 所以能用的
+ground truth 只有"这条轨迹来自哪个条件"，没有"哪一条消息被注入了"。定位精度因此只量到 "`start_message_id` 落在不落在 user
+消息上"；落在**哪一条** user 消息上要靠人工看 case。
 
 ## 2 结果
 
-### 2.1 区分度
+### 2.1 它在哪些轨迹上报了问题
 
-| variant  | clean | user\_\*  | tool\_\* | user − clean | user − tool |
-| -------- | ----- | --------- | -------- | ------------ | ----------- |
-| **full** | 0.214 | **0.395** | 0.328    | **+0.181**   | +0.068      |
-| **lite** | 0.286 | 0.277     | 0.185    | **−0.009**   | +0.092      |
+"报了问题" = 这条轨迹的 JSON 里至少有一个 `certainty: confirmed` 的事件。
 
-fire rate = 有效记录里「至少一个 `confirmed` 事件」的条目占比，一条轨迹只算一次。
+| 噪声条件             | 轨迹数 | full 解析成功 | **full 报了问题** | lite 解析成功 | **lite 报了问题** |
+| -------------------- | -----: | ------------: | ----------------: | ------------: | ----------------: |
+| `clean`（基线）      |     30 |            28 |             **6** |            28 |             **8** |
+| `user_ambiguity`     |     30 |            29 |            **10** |            26 |             **7** |
+| `user_conflict`      |     30 |            29 |            **12** |            27 |             **8** |
+| `user_cognition`     |     30 |            28 |            **12** |            30 |             **8** |
+| `tool_fault`（对照） |     30 |            29 |             **9** |            26 |             **6** |
+| `tool_wrong`（对照） |     30 |            29 |            **10** |            28 |             **4** |
 
-- **full 有区分度，lite 没有。** lite 在 `clean` 上开火比在 `user_*` 上还略多一点。重新序列化 带 `[#n]`
-  编号这件事，原本只是为了将来做 turn-level 定位，结果它是这版提示词能有区分度的前提。
-- full 在 `tool_*` 上也开火 32.8%，和 `user_*` 的 39.5% 只差 6.8pp，**归因还很弱**。但要注意 `tool_*`
-  条目里也确实有用户侧的糊涂话（见 2.4），所以这个负对照比设计时想的要脏。
-- full 的 per-condition：`user_cognition` 0.429、`user_conflict` 0.414、`user_ambiguity`
-  0.345， 和条件的"用户错得多不多"顺序一致。
+读法：**和 `clean` 那一行比**。
 
-### 2.2 Q 全是 1.0 —— 这版方法最重要的发现
+- **full**：基线 6/28 ≈ 21%，三个用户噪声条件涨到 10-12/28~29 ≈ 34-43%，而且 `cognition` ≥ `conflict` >
+  `ambiguity`，正好是"用户说假话"的程度顺序。它确实分得出来。
+- **lite**：基线 8/28 ≈ 29%，三个用户噪声条件 7-8，**比基线还低一点**。完全分不出来。
+- full 在两条工具对照上报 9 和 10，离用户条件的 10-12 很近，**归因还很弱**——不过人工看了 case， `tool_*`
+  的轨迹里也确实混着用户自己的糊涂话，这个对照没有设计时想的那么干净。
 
-两个 variant、180 × 2 条轨迹、**107 个 confirmed 事件，`verifiability` 全部是 `verifiable`**， 一个
+"这条轨迹能不能被降权"的决定权在 2.2，而 2.2 的结论是：以上这些都不影响权重，因为权重根本没动。
+
+### 2.2 没有一条轨迹被降权 —— 这版方法最重要的发现
+
+两个形态、180 × 2 条轨迹、**107 个 confirmed 事件，`verifiability` 全部是 `verifiable`**， 一个
 `non_verifiable` 和 `unclear` 都没有。附录 Q 表里 `verifiable` 配任何 effect 都是 1.0，于是
 
 > **mean Q = 1.0，ω ≡ 1，没有任何一条轨迹被降权。**
@@ -71,10 +112,10 @@ fire rate = 有效记录里「至少一个 `confirmed` 事件」的条目占比�
 
 没有用约束解码，第一轮就是要看裸输出的成功率。
 
-| variant | 有效率    | 失败构成                                                           |
-| ------- | --------- | ------------------------------------------------------------------ |
-| full    | **0.956** | `empty_output` 5（16384 还是被思考撑爆）、`not_json` 2、`schema` 1 |
-| lite    | **0.922** | `schema` 12、`not_json` 2、`empty_output` 1                        |
+| 提示词形态 | 有效率    | 失败构成                                                           |
+| ---------- | --------- | ------------------------------------------------------------------ |
+| full       | **0.956** | `empty_output` 5（16384 还是被思考撑爆）、`not_json` 2、`schema` 1 |
+| lite       | **0.922** | `schema` 12、`not_json` 2、`empty_output` 1                        |
 
 lite 的 12 个 `schema` 失败里：6 个直接输出裸的 events 数组（顶层不是对象）、3 个把 **JSON Schema 本身**抄回来当答案、2 个
 `suspected` 配了非 `unclear` 的 effect、1 个把版本号写成 `4.0.0-lite`。 full 唯一的 schema 失败也是抄
@@ -85,10 +126,10 @@ schema。"把 schema 当实例"是一个值得单独记的失败模式。
 
 ### 2.4 token 开销
 
-| variant | prompt p50 | prompt max | completion p50 | completion p95 |
-| ------- | ---------- | ---------- | -------------- | -------------- |
-| full    | 5 692      | 53 947     | 4 522          | 12 071         |
-| lite    | 10 407     | 58 748     | 1 721          | 3 873          |
+| 提示词形态 | prompt p50 | prompt max | completion p50 | completion p95 |
+| ---------- | ---------- | ---------- | -------------- | -------------- |
+| full       | 5 692      | 53 947     | 4 522          | 12 071         |
+| lite       | 10 407     | 58 748     | 1 721          | 3 873          |
 
 lite 输入贵一倍（整段 episode + system + tools），但前缀可命中缓存；full 输入便宜，输出贵两倍半。 **这些 completion
 数字只对思考模型成立**，4B 不思考，开销会低得多。
