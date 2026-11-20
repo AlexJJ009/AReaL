@@ -1,0 +1,134 @@
+diff --git a/tau2-bench-main/src/tau2/data_model/simulation.py b/tau2-bench-main/src/tau2/data_model/simulation.py
+index caf2be9..373d874 100644
+--- a/tau2-bench-main/src/tau2/data_model/simulation.py
++++ b/tau2-bench-main/src/tau2/data_model/simulation.py
+@@ -434,6 +434,9 @@ class TerminationReason(str, Enum):
+     AGENT_STOP = "agent_stop"
+     MAX_STEPS = "max_steps"
+     TOO_MANY_ERRORS = "too_many_errors"
++    # Local backport from upstream tau2: the simulation never produced a verdict
++    # because the harness or the serving stack failed. Excluded from metrics.
++    INFRASTRUCTURE_ERROR = "infrastructure_error"
+ 
+ 
+ class SimulationRun(BaseModel):
+@@ -472,6 +475,10 @@ class SimulationRun(BaseModel):
+         description="Tool-side noise injections recorded during the simulation.",
+         default=None,
+     )
++    info: Optional[dict] = Field(
++        description="Free-form details; carries the error for an infrastructure failure.",
++        default=None,
++    )
+ 
+ 
+ class Results(BaseModel):
+@@ -546,7 +553,7 @@ class Results(BaseModel):
+                 "task_id": sim.task_id,
+                 "trial": sim.trial,
+                 "seed": sim.seed,
+-                "reward": sim.reward_info.reward,
++                "reward": sim.reward_info.reward if sim.reward_info else None,
+                 "agent_cost": sim.agent_cost,
+                 "user_cost": sim.user_cost,
+                 "termination_reason": sim.termination_reason,
+diff --git a/tau2-bench-main/src/tau2/metrics/agent_metrics.py b/tau2-bench-main/src/tau2/metrics/agent_metrics.py
+index 00235a9..9921976 100644
+--- a/tau2-bench-main/src/tau2/metrics/agent_metrics.py
++++ b/tau2-bench-main/src/tau2/metrics/agent_metrics.py
+@@ -5,7 +5,7 @@ import pandas as pd
+ from loguru import logger
+ from pydantic import BaseModel
+ 
+-from tau2.data_model.simulation import Results
++from tau2.data_model.simulation import Results, TerminationReason
+ 
+ 
+ def is_successful(reward: float) -> bool:
+@@ -115,6 +115,26 @@ def get_metrics_df(results: Results) -> tuple[pd.DataFrame, int]:
+     Returns the maximum number of trials that can be used for pass^k metrics.
+     """
+     df = results.to_df()
++    # Local backport from upstream tau2 (agent_metrics.py:140-145): a simulation that
++    # never produced a verdict must not be scored as a failure, or one bad reply from
++    # the serving stack silently deflates the pass rate. Report the count separately.
++    # Compare on the enum's *value*, not the member. A pandas object Series compared
++    # against a str-Enum member silently evaluates to all-False -- it raises nothing and
++    # filters nothing, so the exclusion would look applied while the infra-error rows
++    # stayed in and deflated the pass rate. (Upstream agent_metrics.py:145 compares
++    # against the member; check it before trusting it there too.)
++    _reason = df.termination_reason.map(lambda r: getattr(r, "value", r))
++    _infra = TerminationReason.INFRASTRUCTURE_ERROR.value
++    infra_count = int((_reason == _infra).sum())
++    if infra_count > 0:
++        logger.warning(
++            f"Excluding {infra_count} infrastructure error simulation(s) from metrics."
++        )
++        df = df[_reason != _infra]
++    if df.empty:
++        logger.warning("Every simulation was an infrastructure error; no metrics.")
++        df["success"] = pd.Series(dtype=bool)
++        return df, 0
+     df["success"] = df.reward.apply(is_successful)
+     if len(df.info_num_trials.unique()) > 1:
+         logger.warning(
+@@ -192,7 +212,6 @@ def compute_metrics(results: Results) -> AgentMetrics:
+     # 计算NL断言通过率
+     nl_rewards = []
+     nl_rewards_add = []
+-    print('simulation.reward_info.nl_assertions:',simulation.reward_info.nl_assertions)
+     for simulation in results.simulations:
+         if simulation.reward_info and simulation.reward_info.nl_assertions:
+             nl_rubrics_count = len(simulation.reward_info.nl_assertions)
+diff --git a/tau2-bench-main/src/tau2/run.py b/tau2-bench-main/src/tau2/run.py
+index 4b7d669..778119e 100644
+--- a/tau2-bench-main/src/tau2/run.py
++++ b/tau2-bench-main/src/tau2/run.py
+@@ -1,6 +1,8 @@
+ import json
+ import multiprocessing
+ import random
++import traceback
++import uuid
+ from concurrent.futures import ThreadPoolExecutor
+ from pathlib import Path
+ from typing import Optional
+@@ -14,6 +16,7 @@ from tau2.data_model.simulation import (
+     Results,
+     RunConfig,
+     SimulationRun,
++    TerminationReason,
+     UserInfo,
+ )
+ from tau2.data_model.tasks import Task
+@@ -376,8 +379,29 @@ def run_tasks(
+                 ConsoleDisplay.display_simulation(simulation, show_details=False)
+             _save(simulation)
+         except Exception as e:
++            # Upstream tau2 records the failure and carries on; this fork used to
++            # `raise e`, which propagated through executor.map and discarded every
++            # simulation still in flight (a whole condition lost to one bad reply).
+             logger.error(f"Error running task {task.id}, trial {trial}: {e}")
+-            raise e
++            now = get_now()
++            simulation = SimulationRun(
++                id=str(uuid.uuid4()),
++                task_id=task.id,
++                timestamp=now,
++                start_time=now,
++                end_time=now,
++                duration=0.0,
++                termination_reason=TerminationReason.INFRASTRUCTURE_ERROR,
++                messages=[],
++                trial=trial,
++                seed=seed,
++                info={
++                    "error": str(e),
++                    "error_type": type(e).__name__,
++                    "error_traceback": traceback.format_exc(),
++                },
++            )
++            _save(simulation)
+         return simulation
+ 
+     args = []
