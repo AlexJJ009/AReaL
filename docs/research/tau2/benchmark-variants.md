@@ -134,8 +134,9 @@ Retail train 的 72、96、37、41、67 与 test 的 71、97、36、42、68 是�
 1. **生成数据目录**：`python scripts/tau2/build_fixed_data.py <official data> <out>`，生成的 digest
    必须等于 `benchmark_variant.TASK_FILE_SHA256["fixed"]`。
 
-   - 当前目录：`_cache/tau2-bench-b7ea9074c1cba482b30687fecdb5c8425fd6f619-fixed-v3/data`。
-     Airline digest 为
+   - 当前目录：AI Lab GPU worker 上的 `$D/_datasets/tau2-data-fixed-v3/data`（2026-11-17 从
+     `areal-dev/_cache/tau2-bench-b7ea9074c1cba482b30687fecdb5c8425fd6f619-fixed-v3`
+     迁来，逐文件一致）。Airline digest 为
      `25086da158eedb97aee3bce2bc131d6acea094267bee6fd1c71933f74d90ef74`； Retail 为
      `5b7a8fa30a7615b4e8f8d1fc21a66fb85ba6d337a06ce50f4a9565258098301f`。
    - v2 目录 `…-fixed-v2/data` 保留且未改写。使用历史代码 `eb09aa24`，设置 `TAU2_DATA_DIR`

@@ -1,7 +1,7 @@
 # 10月26日讨论记录：Qwen 用户训练的几个 run，以及要补的 case study
 
 2026-10-26。数据读于 01:57–03:30 PDT；run 4 当时训练到第 60 步左右，还没有评测。图由
-[`scripts/figures/plot_qwenuser.py`](../scripts/figures/plot_qwenuser.py)
+[`scripts/figures/plot_qwenuser.py`](../../scripts/figures/plot_qwenuser.py)
 在开发机上生成，评测和训练日志新增后重跑即可更新。
 
 ## 0 先看手里已有的结果
@@ -27,7 +27,7 @@
 $\epsilon$（或直接估计 $a$），就能给 agent 它"本应得到"的 advantage。
 
 结论是这个拆分在我们的设定下做不到，理由有三条（详细推导见 [reflection-20261024 §2](reflection-20261024.md) 和
-[m2-additive-vs-multiplicative](m2-additive-vs-multiplicative-20261022.md)）。
+m2-additive-vs-multiplicative）。
 
 **(1) 不可辨识。** 只看对话和结局 reward $R$ 时，"用户错了"、"用户难缠但 agent 没应对好"、"agent
 先错了、用户顺着走"能产生同样的数据，$\epsilon$ 没有被数据确定。我们试过的四种做法都是在这里失败的：
@@ -98,24 +98,24 @@ bootstrap 能不能把 credit 放对，取决于 critic 把意外放在了哪里
   可能把用户的乱说也学成了"agent 不行"。§5 C 直接测这一点（GPU，待批准）。
 - **前提 2：部分挪动就够了。** SAO 的 $\lambda$ 接近 1，写错之前本来正确的 token 仍要背约 3/4 的罚（§3.2 例子 2 的第 1
   条）。挪动这一部分能不能改变训练结果，要看 run 4 和 run 5 的 2×2
-  比较（[run card §13](../experiments/2026-10-24-qwenuser-no-telecom.md)）。如果 run 4 不比 run 5
-  好，或两者都不比 $\lambda=1$ 好，这条线就该停。
+  比较（[run card §13](../../experiments/2026-10-24-qwenuser-no-telecom.md)）。如果 run 4 不比
+  run 5 好，或两者都不比 $\lambda=1$ 好，这条线就该停。
 
 ## 2 现在发现的问题
 
 PPO 和 SAO 训练中已经看到的（来源在括号里）：
 
-1. **Telecom 用 Qwen 用户训不动**（[infra-issues §5](../infra-issues.md)、上面的第 4 条）：问题在用户模拟器，不在
-   agent。run 3 带着 Telecom 训练，训练成功率 0.39 → 0.44；去掉后的 run 3′ 是 0.55 → 0.64（第 1–10 步 → 第
-   101–120 步均值，两者训练集不同，不能直接比）。
+1. **Telecom 用 Qwen 用户训不动**（[infra-issues §5](../../infra-issues.md)、上面的第 4
+   条）：问题在用户模拟器，不在 agent。run 3 带着 Telecom 训练，训练成功率 0.39 → 0.44；去掉后的 run 3′ 是 0.55 →
+   0.64（第 1–10 步 → 第 101–120 步均值，两者训练集不同，不能直接比）。
 1. **结论依赖评测用户。** 同一对 checkpoint，DeepSeek 用户和 Qwen 用户给出相反的排名（第 0 节第 2 条）。Qwen
    用户评测本身噪声也大：同一 checkpoint 两次评测相差 −5.0 / −2.5 / +6.2pp。
 1. **Airline 在所有 run 里都不涨**：训练集里需要拒绝或不写库的题占 15.8%，test 里占
-   70%（[train-test-coverage](../train-test-coverage/REPORT.md)，backlog #1，未改数据）。
+   70%（[train-test-coverage](../../train-test-coverage/REPORT.md)，backlog #1，未改数据）。
 1. **对话变长、撞上下文上限。** SAO 让超过 32K 的 episode 从 4 增到 76（reflection §5.2）；run 2′ 在 Qwen 评测里有
    4/320 条因上下文超限失败，run 3′ 没有。
 1. **合规侵蚀**：标准 PPO 下"同意不足"（B5）+14–17pp，agent
-   学会的是问得不完整，不是不问（[compliance-erosion](../compliance-erosion-case-study/REPORT.md)）。
+   学会的是问得不完整，不是不问（[compliance-erosion](../../compliance-erosion-case-study/REPORT.md)）。
 1. **Qwen 用户下的轨迹还没有人读过。** 第 0 节的每条结果都只有分数。
 
 ## 3 现在的方法：advantage 和 loss 的完整式子
@@ -271,7 +271,7 @@ batch 上计算。
 
 ## 4 结果
 
-![qwenuser_runs](../figures/qwenuser_runs.png)
+![qwenuser_runs](../../figures/qwenuser_runs.png)
 
 图：前两行是离线评测的 mean@4（每题多次成功率的平均，agent T=0，用户和 judge T=0），阴影是按题 bootstrap 的 95% CI；第一行用
 DeepSeek 官方 `deepseek-flash` 作用户和 judge，第二行用 Qwen3.5-4B 作用户、火山 DeepSeek V4.1 Flash 作
@@ -486,5 +486,6 @@ run card：
 
 ### D　之后
 
-run 4 / run 5 的评测出来后，按 [run card §13](../experiments/2026-10-24-qwenuser-no-telecom.md)
-预先登记的判断读 2×2 交互，并把评测点补进上面的图。
+run 4 / run 5 的评测出来后，按
+[run card §13](../../experiments/2026-10-24-qwenuser-no-telecom.md) 预先登记的判断读 2×2
+交互，并把评测点补进上面的图。

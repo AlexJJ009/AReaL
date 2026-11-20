@@ -1,8 +1,8 @@
 # 反思：τ² 交互式 RL 项目的切入点出了什么问题（2026-10-24）
 
 依据：本目录的
-[problem-and-plan.md](problem-and-plan.md)、[paper-roadmap.md](paper-roadmap.md)、[motivation-review-20261013.md](motivation-review-20261013.md)、[m2-additive-vs-multiplicative-20261022.md](m2-additive-vs-multiplicative-20261022.md)，以及
-[privileged-critic-case-study](../privileged-critic-case-study/REPORT.md)、[ppo-privileged-649-midrun](../ppo-privileged-649-midrun/REPORT.md)、[compliance-erosion-case-study](../compliance-erosion-case-study/REPORT.md)、[train-test-coverage](../train-test-coverage/REPORT.md)
+problem-and-plan.md、paper-roadmap.md、[motivation-review-20261013.md](motivation-review-20261013.md)、m2-additive-vs-multiplicative-20261022.md，以及
+[privileged-critic-case-study](../../privileged-critic-case-study/REPORT.md)、[ppo-privileged-649-midrun](../../ppo-privileged-649-midrun/REPORT.md)、[compliance-erosion-case-study](../../compliance-erosion-case-study/REPORT.md)、[train-test-coverage](../../train-test-coverage/REPORT.md)
 和 Rajan Agarwal 的博客 [How not to do research](https://www.rajan.sh/multiplayer)。开发机状态读于
 2026-10-24：run 3（680，标准 critic + Qwen 用户）训练已结束，离线评测（新 key）还在跑，没有最终分数；682（带剧本 critic +
 M2）已被 stash，没有在排队（见 §5.1 的 10-24 更新）。

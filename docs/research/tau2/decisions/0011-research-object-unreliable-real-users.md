@@ -5,7 +5,7 @@
 ## Context
 
 motivation review
-指出：问题陈述说的是真实用户在线训练，证据却全部来自模拟器违反剧本，必须先定研究对象是哪一种（[research-direction/motivation-review-20261013.md](../research-direction/motivation-review-20261013.md)）。
+指出：问题陈述说的是真实用户在线训练，证据却全部来自模拟器违反剧本，必须先定研究对象是哪一种（[motivation-review-20261013.md](../archive/research-direction-2026-10/motivation-review-20261013.md)）。
 
 ## Decision
 
@@ -14,9 +14,10 @@ motivation review
 
 ## 后续范围变化
 
-[10-19 问题与计划 §1](../research-direction/problem-and-plan.md)明确，用户剧本只在模拟器中可得，
-因此方法针对“用模拟器训练”，不覆盖“从真人部署中学习”。[10-24 反思 §2–3](../research-direction/reflection-20261024.md)
-进一步指出用户错误伤害训练尚未证实、归因不可辨识；[10-30 简报 §5、§7](../research-direction/brief-20261030/BRIEF.md)
+`10-19 问题与计划 §1`（2026-11-17 删除，见
+[research-direction/](../research-direction/README.md)）明确，用户剧本只在模拟器中可得，
+因此方法针对“用模拟器训练”，不覆盖“从真人部署中学习”。[10-24 反思 §2–3](../archive/research-direction-2026-10/reflection-20261024.md)
+进一步指出用户错误伤害训练尚未证实、归因不可辨识；[10-30 简报 §5、§7](../reports/brief-20261030/BRIEF.md)
 记录了后续实验未稳定改善评测，并重新提出研究问题。原 Decision 保留为动机来源；真人反馈仍是愿景， 新的研究对象或方法需由用户选择，不能由这些实验结果视为已采纳。
 
 ## Consequences

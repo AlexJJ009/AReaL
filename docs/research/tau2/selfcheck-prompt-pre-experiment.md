@@ -1,7 +1,13 @@
-# self-check 提示词离线预实验（2026-11-19）
+# self-check 提示词离线预实验（2026-11-19 / 11-20）
 
-第一轮离线预实验，只回答一个问题：**这版 self-check 提示词在真实轨迹上有没有区分度**。 不涉及训练，不改轨迹，用的是 2026-11-18 已经存盘的
+离线预实验，只回答一个问题：**这版 self-check 提示词在真实轨迹上有没有区分度**。 不涉及训练，不改轨迹，用的是 2026-11-18 已经存盘的
 AgentNoiseBench 轨迹。
+
+两轮，同一批 180 条轨迹：
+
+- **v4.0**（11-19，第 1-3 节）：裸解码，没有约束解码也没有重试。
+- **v4.1**（11-20，第 5 节）：改了 `verifiable` / `non_verifiable` 的措辞，加上 xgrammar 约束解码和 JSON
+  失败后的拒绝采样。
 
 方法和 Q 表见飞书设计文档；实现见 `areal/selfcheck/`、`scripts/tau2/selfcheck_offline.py`、
 `scripts/tau2/selfcheck_report.py`。
@@ -162,11 +168,104 @@ lite 输入贵一倍（整段 episode + system + tools），但前缀可命中�
 ## 3 待定项
 
 - 同一套提示词在 **Qwen3-4B-Instruct-2507** 上重跑：需要我们自己的 4B 服务，目前 pod 无显存余量。
-- Q 表 / `verifiability` 定义的方法决策（2.2）。
+- Q 表 / `verifiability` 定义的方法决策：措辞口子已在 v4.1 堵上（5.2），但 ω 仍几乎恒等 1， Q 表本身是否匹配这批数据的失败模式还没定。
+- 换 user simulator 重跑 NoiseBench，产出降权候选更密的轨迹（5.5）。
 - turn-level ω_it：`full` 的 id 已经证明可用，`selfcheck_weighting="turn"` 目前抛
   `NotImplementedError`。
 - 在线 self-check 路径，以及"self-check 的 instruction/输出 token 不进 actor loss、GAE、token 计数"的断言。
 - telecom 没进这一轮（11-18 的 telecom NoiseBench 只跑了 2-4 个 sim，样本不足）。
+
+## 5 v4.1：改措辞 + 约束解码 + 拒绝采样（2026-11-20）
+
+2.2 和 2.3 各留了一个口子，这一轮一起堵：
+
+| 改动                               | 针对                                                              |
+| ---------------------------------- | ----------------------------------------------------------------- |
+| 重写 `verifiable`/`non_verifiable` | 2.2：`could clarify` 被读成"有能力开口问"，吃掉了全部降权候选     |
+| xgrammar 约束解码                  | 2.3：`not_json` / `schema` / 把 schema 抄回来当答案               |
+| JSON 失败后拒绝采样（最多 3 次）   | 2.3 里约束解码管不到的语义约束，以及思考撑爆导致的 `empty_output` |
+
+措辞（EN，ZH 同步改）：
+
+```
+- verifiable: The agent could settle the issue from available tools, records, or prior
+  turns, or by asking the user — count asking only if the user then supplied what was needed.
+- non_verifiable: Nothing available could settle it and asking did not either: the needed
+  fact or choice existed only with the user, who did not supply it after being asked.
+```
+
+schema 版本 `4.0` → `4.1`。约束解码送的是 `decoding_schema()`：xgrammar 不支持 `allOf`/`if`/`then`/
+`uniqueItems`/`minimum` 等关键字（送进去直接 400），所以这些被剥掉，`const` 改写成单值 `enum`； **合法性仍然只由
+`parse_self_check` 判定**，约束解码只负责让模型少犯低级错。重试必须升温 （temperature 0.0 在这台服务上是 bit
+级可复现的，重采样等于重放），所以 `--retry-temperature 0.7`。
+
+并发 50，其余设置同第 1 节。产物 `$D/selfcheck-runs/20261120-qwen38-27b-v41/`，墙钟 full 375 s、lite 140
+s。
+
+### 5.1 格式问题基本没了
+
+| 形态 | v4.0 有效率 | v4.1 首次尝试 | v4.1 重试后 | v4.1 首次失败构成            |
+| ---- | ----------- | ------------- | ----------- | ---------------------------- |
+| full | 172/180     | 176/180       | **179/180** | `empty_output` 4             |
+| lite | 165/180     | 177/180       | **180/180** | `schema` 1、`empty_output` 2 |
+
+`not_json` 和"把 JSON Schema 抄回来当答案"**一条都没有了**，lite 的 12 个 `schema` 失败降到 1 个 （剩的那个是
+xgrammar 管不到的语义约束：`suspected` 必须配 `unclear`）。剩下的失败全是 `empty_output`——27B 思考撑爆
+16384，跟格式无关，重试能救回 3/7。
+
+### 5.2 降权终于出现了，但只有 6-7 条
+
+| 形态 | confirmed 事件 | verifiability 分布                         | mean Q    | ω\<1 的轨迹 |
+| ---- | -------------- | ------------------------------------------ | --------- | ----------- |
+| full | 73             | verifiable 66、non_verifiable 5、unclear 2 | **0.975** | 7/179       |
+| lite | 50             | verifiable 44、non_verifiable 6、unclear 0 | **0.975** | 6/180       |
+
+v4.0 是 `verifiable` 100%、mean Q 恒等 1.0。措辞改动在它自己的目标上**生效了**：所有 `non_verifiable` 的
+`reason` 读下来都是同一个形状——"agent 明确问了，用户反复不给"，正是 2.2 里那 9 条 被误收的候选。例：
+
+> The user repeatedly failed to provide the required explicit refund-method choice after
+> the agent asked, blocking return processing.
+
+但量级只有 6-7 条 / 180。2.2 的第 1 条结论没变：**这批数据本身降权候选就少**，措辞只是把它们放了出来。
+
+### 5.3 `unclear` 没有意外抬头
+
+这是改措辞时专门要盯的风险（新措辞两边都要求"问过"，agent 压根没问的轨迹字面上两边都不贴合， 可能被塞进 `unclear`）：
+
+| 形态 | clean | tool_noise | user_noise |
+| ---- | ----- | ---------- | ---------- |
+| full | 0     | 0.048      | 0.023      |
+| lite | 0     | 0          | 0          |
+
+全场 2 个 `unclear` 事件（都在 full），占 73 个事件的 2.7%。没有抬头，这个风险没有兑现。
+
+### 5.4 区分度：full 变窄了，lite 还是没有
+
+"报了至少一个 confirmed 事件的轨迹占比"（口径同 2.1）：
+
+| 形态 | clean | user\_\* 平均 | tool\_\* 平均 | user − clean              |
+| ---- | ----- | ------------- | ------------- | ------------------------- |
+| full | 0.300 | 0.427         | 0.333         | **+0.127**（v4.0 +0.181） |
+| lite | 0.300 | 0.278         | 0.217         | **−0.022**（v4.0 −0.009） |
+
+两件事要说清：
+
+1. **lite 还是没有区分度**，两轮一致。单独追加一句 instruction、让 actor 在原语境里自审，27B 分不开 用户噪声和干净轨迹。
+1. **full 的 gap 从 +18.1pp 收窄到 +12.7pp。** 直接原因是 `clean` 的报告率从 6/28 涨到 9/30，而 `user_*`
+   基本没动。这两轮的有效样本数不同（v4.0 有 8-15 条因为格式失败被剔掉，v4.1 几乎没有）， 所以差值不能当成纯粹的措辞效应；同时 30 条一格的噪声本来就在
+   ±8pp 量级，+12.7 和 +18.1 在这个样本量下区分不开。**不要把"收窄"当成结论**，它需要更大样本才能判。
+
+另外，被降权的 6-7 条**没有集中在 `user_*`**（full：clean 1、user 3、tool 3）。其中 `retail_clean:10` 在 full
+和 lite 里都被判 0.25，reason 一致（用户被反复要求提供 order ID 后明确拒绝）。 `clean`
+只代表"没注入噪声"，不代表用户一定配合——这一条看起来是真阳性，不是误伤。但这也说明 **降权信号和 NoiseBench 的条件标签不是一回事**，不能拿条件标签当降权的
+ground truth。
+
+### 5.5 这一轮之后的判断
+
+- 格式问题可以结案：约束解码 + 拒绝采样之后，剩余失败全是思考长度，换成不思考的 4B 大概率消失。
+- **方法上的核心问题没解决**：ω 仍然几乎恒等 1（mean Q 0.975），降权只在 180 条里抓到 6-7 条。 要么这批轨迹确实没什么可降的，要么 Q 表 /
+  事件定义抓的不是这批数据里的主要失败模式。
+- 下一步要分清这两者，需要**降权候选更密的轨迹**：换不同的 user simulator 重跑一轮 NoiseBench 评测（之前那批轨迹已丢失），再在新轨迹上重测。
 
 ## 4 复现
 

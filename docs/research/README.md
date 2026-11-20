@@ -8,7 +8,9 @@
   - [tau2/decisions/](tau2/decisions/README.md)：τ² 决策记录（ADR）。
   - [tau2/experiments/](tau2/experiments/README.md)：实验记录，每个实验一份。
   - [tau2/critic/](tau2/critic/README.md)：critic 实验。
-  - [tau2/research-direction/](tau2/research-direction/README.md)：研究方向讨论。
+  - [tau2/research-direction/](tau2/research-direction/README.md)：2026-10
+    研究方向讨论的索引；当前方法设计在飞书文档，保留的记录在
+    [tau2/archive/research-direction-2026-10/](tau2/archive/research-direction-2026-10/README.md)。
   - [tau2/scripts/](tau2/scripts/)：核查脚本。
 - sao/：SAO 相关核查，2026-09。
   - [sao/2026-09-22-sao-miles-values-audit.md](sao/2026-09-22-sao-miles-values-audit.md)：yyht/miles-values

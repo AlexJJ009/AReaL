@@ -14,6 +14,10 @@ CSV 由 `../../scripts/collect_brief_tables.py` 从备份的 `summary.json` 和 
 
 ## 可以一起给的材料
 
-`BRIEF.md` 是入口，其余按需要给。简报 §8 列了它引用的仓库文档；问到推导细节时再补
-`problem-and-plan.md`、`discussion-20261026-qwenuser-runs.md`、`appendix-math-review-codex.md`
-这类原文更有效。两篇论文的 PDF 在本地 `.scratch/papers/`。GitHub connector 只能读到已推送到 fork 的文件。
+`BRIEF.md` 是入口，其余按需要给。简报 §8 列了它引用的仓库文档；问到推导细节时再补原文更有效。两篇论文的 PDF 在本地
+`.scratch/papers/`。GitHub connector 只能读到已推送到 fork 的文件。
+
+2026-11-17 的目录整理改了这些原文的位置：剧本 critic 的设计见
+[critic/privileged-critic-design.md](../../critic/privileged-critic-design.md)，
+[discussion-20261026-qwenuser-runs.md](../../archive/research-direction-2026-10/discussion-20261026-qwenuser-runs.md)
+在 archive 里，`problem-and-plan.md` 和 `appendix-math-review-codex.md` 已删除（git `c86fb2a`）。

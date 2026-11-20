@@ -25,7 +25,8 @@
   v3/v4 标注上的离线验证 （G+T recall 约 80%，U3 约 57%；约 30% 的 agent 致败被误判为用户错误）。
 - [user-error-detectors/](user-error-detectors/REPORT.md)：规则、gold、因果 judge 三类检测器在标注集和
   critic 前向边界上的离线比较。训练轨迹上用户致败几乎都是 U1，失败门控的 U1 规则 precision 约 82%，judge 没有增量；
-  这是当时的检测器选择；10-19 后已放弃检测器主线，见[问题与计划 §3](research-direction/problem-and-plan.md)。
+  这是当时的检测器选择；10-19 后已放弃检测器主线，原因见 `problem-and-plan.md §3`（2026-11-17 删除，见
+  [research-direction/](research-direction/README.md)）。
 
 ### 训练
 
@@ -66,7 +67,14 @@
 
 - [injection/DESIGN.md](injection/DESIGN.md)：用户错误注入器设计（2026-11-09 草案，待讨论；未实现、未运行）。
 
-- [research-direction/](research-direction/README.md)：问题定义、分析、相关工作、方法草案附录、审稿。
+- [critic/privileged-critic-design.md](critic/privileged-critic-design.md)：剧本
+  critic（privileged critic）的设计、token 读数位置和剧本样例；已实现（`critic_user_scenario`）。
+
+- [related-work.md](related-work.md)：相关工作与撞车检查。
+
+- [research-direction/](research-direction/README.md)：2026-10 的问题定义与方法草案，已在 11-17
+  整理：当前方法设计在飞书文档，过时的草案已删除，保留的记录见
+  [archive/research-direction-2026-10/](archive/research-direction-2026-10/README.md)。
 
 - [decisions/](decisions/README.md)：决策记录（ADR）。
 

@@ -32,8 +32,8 @@ tau2 上目前报告的 4B 结果：IAPO（2608.24588）Qwen3-4B 38.4，GRPO 34.
 
 tau2-bench
 官方仓库（[sierra-research/tau2-bench](https://github.com/sierra-research/tau2-bench)）的变体定义和我们的修补见
-[benchmark-variants.md](../benchmark-variants.md)。AReaL-tau2-data（[inclusionAI/AReaL-tau2-data](https://huggingface.co/datasets/inclusionAI/AReaL-tau2-data)，[ModelScope 镜像](https://modelscope.cn/datasets/inclusionAI/AReaL-tau2-data)，文件一致）的训练数据用法见
-[training-data.md](../training-data.md)。
+[benchmark-variants.md](benchmark-variants.md)。AReaL-tau2-data（[inclusionAI/AReaL-tau2-data](https://huggingface.co/datasets/inclusionAI/AReaL-tau2-data)，[ModelScope 镜像](https://modelscope.cn/datasets/inclusionAI/AReaL-tau2-data)，文件一致）的训练数据用法见
+[training-data.md](training-data.md)。
 
 **经典 RL 中的对应理论**（`related_classical_rl.md`，14 篇读了方法和定理）：
 
@@ -47,7 +47,7 @@ tau2-bench
 **经典方法在我们场景里没有解决的问题：**
 
 1. **我们拿不到用户的噪声**。用户是 DeepSeek API、temperature
-   0，剩下的随机性来自服务端的非确定性（[capability-gaps.md §1.3](../capability-gaps.md)：同组首句用户消息 386/386
+   0，剩下的随机性来自服务端的非确定性（[capability-gaps.md §1.3](capability-gaps.md)：同组首句用户消息 386/386
    组都不全相同），我们控制不了。
 1. **"运气"的分解不唯一**。同一个用户分布可以用不同方式写成"确定函数 + 噪声"，每种都无偏，但给出不同的运气/能力划分。
 1. **对话分叉后共用噪声失效**。agent 第一轮说法不同，用户后面每一轮的上下文就不同，同一份噪声对应的回复不再可比。
@@ -68,8 +68,7 @@ tau2-bench
 
 **对实验设计的修正：**
 
-- E1 改称"AutoForge 式整条 mask"，作为 baseline（已改入
-  [analysis.md §4](analysis.md)、[analysis.md §5](analysis.md)）。
+- E1 改称"AutoForge 式整条 mask"，作为 baseline（已改入 analysis.md §4、analysis.md §5）。
 - 不再引用 Coverage, Not Targeting（2609.02417）：τ² 结论只来自一次 policy 更新（LoRA），主结果
   +3.6pp，作者报告的评测噪声与效应同级（一个 seed 重评测变化 +0.159），4B 上无差异。
 - 不与 GiGPO（[2505.10978](https://arxiv.org/abs/2505.10978)，2025-05，"Group-in-Group Policy
@@ -78,7 +77,7 @@ tau2-bench
   rollout，更用不了。IAPO 论文里 Qwen3-4B 上 GiGPO 37.2、 GRPO 34.8（agent 报告），差距在噪声量级。
 - 做 $\Delta_u$ 之前，先按用户回合边界分桶报告 SAO critic 的 EV；critic 在中间状态预测偏平时，$\Delta_u$ 会被压向 0。
 - UserProxyBench 报告成功 episode 中 24.4% 含用户违规，与
-  [capability-gaps.md §1.3](../capability-gaps.md) 的 29% 可以互相印证，可写入 motivation（agent
+  [capability-gaps.md §1.3](capability-gaps.md) 的 29% 可以互相印证，可写入 motivation（agent
   报告，未核对）。
 
 文献部分除标注"已核对"的以外，都以检索 agent 的报告为准，引用前要核实全文。
@@ -93,14 +92,14 @@ tau2-bench
 advantage、clip 或 critic 目标。但每个部件都有人做过，评审可以把本方向拆成"AutoForge 的软化在线版 + P-GRPO 的 critic 版 +
 RGPO 的 RL 版"，必须正面回答这个拆分。
 
-| 工作                                                                                   | 已覆盖的部分                                                                                                                                                | 没覆盖的部分                                                                                                                                                                                                                                                                                                   |
-| -------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [P-GRPO（2603.10009，Apple，2026）](https://arxiv.org/abs/2603.10009)，已核对标题      | 按用户或用户组 ID 在线维护 reward 的均值和方差，advantage 取 $(R-\mu_u)/\sigma_u$。Qwen3-8B MovieLens 0.719 → 0.757；随机分组无增益                         | 目的是偏好不同，不是用户可靠；没有 critic。2026-10-13 更正：Eq.(7) 等价于组内优势乘按用户组的缩放 $\sigma_G/\sigma_p$ 再加平移，所以也是按用户缩放；历史统计的公式本身不要求同一 prompt 多条，只是实验用了组采样。与 [appendix-method-draft-16.11.md](appendix-method-draft-16.11.md) 的按用户逆方差加权很接近 |
-| [RGPO（2607.20515，2026）](https://arxiv.org/abs/2607.20515)，已核对标题；Crowd-PrefRL | 估计每个标注者的可靠度，按它给样本加权                                                                                                                      | 离线；靠多人标注同一样本来估计；不是 RL 交互                                                                                                                                                                                                                                                                   |
-| AutoForge MEU（2512.22857）                                                            | 在 τ/τ² 上去掉用户造成失败的轨迹                                                                                                                            | judge 看用户意图（特权信息）；按 episode 0/1；要组采样；不跨 episode 积累用户信息                                                                                                                                                                                                                              |
-| FACA（2608.17499）                                                                     | 每轮用户反应进入 advantage，τ 系列                                                                                                                          | 读模拟器私有字段；没有可靠度；GRPO                                                                                                                                                                                                                                                                             |
-| SAO（2607.07508）、CLaaS                                                               | 单条 rollout 加学得的 critic（value model 由微调后的初始化而来，$\lambda_{critic}=1$，10 步 warmup，K=2，冻结 attention），Skip-Observation GAE；一次性场景 | 没有用户维度                                                                                                                                                                                                                                                                                                   |
-| RLHI（2509.25137）                                                                     | 在真实用户日志上按用户质量过滤很关键（+23.4，不过滤 +2.5）                                                                                                  | 离线、LLM 判断、硬过滤                                                                                                                                                                                                                                                                                         |
+| 工作                                                                                   | 已覆盖的部分                                                                                                                                                | 没覆盖的部分                                                                                                                                                                                                                                                                 |
+| -------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [P-GRPO（2603.10009，Apple，2026）](https://arxiv.org/abs/2603.10009)，已核对标题      | 按用户或用户组 ID 在线维护 reward 的均值和方差，advantage 取 $(R-\mu_u)/\sigma_u$。Qwen3-8B MovieLens 0.719 → 0.757；随机分组无增益                         | 目的是偏好不同，不是用户可靠；没有 critic。2026-10-13 更正：Eq.(7) 等价于组内优势乘按用户组的缩放 $\sigma_G/\sigma_p$ 再加平移，所以也是按用户缩放；历史统计的公式本身不要求同一 prompt 多条，只是实验用了组采样。与 appendix-method-draft-16.11.md 的按用户逆方差加权很接近 |
+| [RGPO（2607.20515，2026）](https://arxiv.org/abs/2607.20515)，已核对标题；Crowd-PrefRL | 估计每个标注者的可靠度，按它给样本加权                                                                                                                      | 离线；靠多人标注同一样本来估计；不是 RL 交互                                                                                                                                                                                                                                 |
+| AutoForge MEU（2512.22857）                                                            | 在 τ/τ² 上去掉用户造成失败的轨迹                                                                                                                            | judge 看用户意图（特权信息）；按 episode 0/1；要组采样；不跨 episode 积累用户信息                                                                                                                                                                                            |
+| FACA（2608.17499）                                                                     | 每轮用户反应进入 advantage，τ 系列                                                                                                                          | 读模拟器私有字段；没有可靠度；GRPO                                                                                                                                                                                                                                           |
+| SAO（2607.07508）、CLaaS                                                               | 单条 rollout 加学得的 critic（value model 由微调后的初始化而来，$\lambda_{critic}=1$，10 步 warmup，K=2，冻结 attention），Skip-Observation GAE；一次性场景 | 没有用户维度                                                                                                                                                                                                                                                                 |
+| RLHI（2509.25137）                                                                     | 在真实用户日志上按用户质量过滤很关键（+23.4，不过滤 +2.5）                                                                                                  | 离线、LLM 判断、硬过滤                                                                                                                                                                                                                                                       |
 
 **仍然空着的：**
 
@@ -109,13 +108,12 @@ RGPO 的 RL 版"，必须正面回答这个拆分。
 1. 把用户池的构成（提前结束、隐瞒信息、偏离目标的比例）作为受控变量。
 1. **区分"用户不可靠"和"用户难但有信息量"**。这一点决定方法是否成立，是这个方向真正的研究问题：agent 在难用户上做得差，恰恰最该学。
 
-**对 [analysis.md §7](analysis.md) 方案的两处修正**（推导见
-[appendix-method-draft-16.11.md](appendix-method-draft-16.11.md)）：
+**对 analysis.md §7 方案的两处修正**（推导见 appendix-method-draft-16.11.md）：
 
 - 最初设想的可靠度 $\bar r_u = \text{mean}(R - V(s_0))$ 不可用：critic 训练好之后，它对每个用户都趋于
-  0（[appendix-method-draft-16.11.md](appendix-method-draft-16.11.md) 第 2 步）。
-- 降低某些用户的权重，等于改变训练目标中各用户的比重，可能把训练推向容易的用户（[appendix-method-draft-16.11.md](appendix-method-draft-16.11.md)
-  第 1 步）。评测必须按用户类型分别报告，并报告最差用户组的成功率。
+  0（appendix-method-draft-16.11.md 第 2 步）。
+- 降低某些用户的权重，等于改变训练目标中各用户的比重，可能把训练推向容易的用户（appendix-method-draft-16.11.md 第 1
+  步）。评测必须按用户类型分别报告，并报告最差用户组的成功率。
 
 **必须比较的 baseline**（都满足"单条 rollout、不用特权信息"）：
 

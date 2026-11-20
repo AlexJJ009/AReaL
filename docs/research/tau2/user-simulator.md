@@ -28,9 +28,9 @@ completed" （`simulation_guidelines_voice.md:42`），文本版没有，措辞�
 **口径。** actor 固定为训练前的 Qwen3.5-4B（non-thinking，policy temperature 0）；fixed v3 变体；官方 test
 60 题（Airline 20、Retail 40）× 4 次。用户模拟器和 NL judge 都用各模型的默认模式：DeepSeek-Flash 和 Doubao 开
 thinking，此时 temperature 不生效；Qwen3.5-4B 用户关 thinking、temperature 0。NL judge 固定为
-DeepSeek-Flash（`9e7082dc` 起与用户解耦，见
-[problem-and-plan.md §3](research-direction/problem-and-plan.md)）。mean@4 等于 pass^1。超出
-32K 上下文的 episode 第一次出现就记 0 分并计入（6/4/3/1/3 条，依次为
+DeepSeek-Flash（`9e7082dc` 起与用户解耦，见 `problem-and-plan.md §3`，2026-11-17 删除，见
+[research-direction/](research-direction/README.md)）。mean@4 等于 pass^1。超出 32K 上下文的
+episode 第一次出现就记 0 分并计入（6/4/3/1/3 条，依次为
 DeepSeek、Turbo、Lite、GLM、Qwen；[ADR 0009](../../decisions/0009-official-tau2-runner-semantics.md)）。计分脚本
 `scripts/rescore/rescore.py`。
 

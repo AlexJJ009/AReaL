@@ -4,9 +4,8 @@
 > docs/research/2026-10-09-tau2-high-baseline-audit/README.md。
 
 **要回答的问题**：训练集从官方 train 扩到"AReaL pack v2 + 官方 fixed train"之后，Qwen3.5-4B 的 critic₀ 在官方
-fixed test 上的 explained variance
-能否变成正的。[problem-and-plan.md §4](../research-direction/problem-and-plan.md) 的方法线和 SAO
-都以此为前提。
+fixed test 上的 explained variance 能否变成正的。[剧本 critic 设计 §1](privileged-critic-design.md)
+的方法线和 SAO 都以此为前提。
 
 **上一次 critic₀ 的诊断**（`tau2-training-20260927-nonthinking/critic-formal-v1`，official 变体，含
 Telecom，178 题 × 2 epoch = 24 次更新）：
