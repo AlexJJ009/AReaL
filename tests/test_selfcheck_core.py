@@ -8,6 +8,8 @@ import pytest
 
 from areal.selfcheck import (
     INVALID_FALLBACK_Q,
+    SCHEMA_VERSION_FULL,
+    SCHEMA_VERSION_LITE,
     Message,
     ToolCall,
     event_weight,
@@ -19,7 +21,7 @@ from areal.selfcheck import (
     trajectory_q,
 )
 from areal.selfcheck.prompt import build_instruction
-from areal.selfcheck.schema import SelfCheckEvent
+from areal.selfcheck.schema import CERTAINTY_VALUES, SelfCheckEvent
 
 # ---------------------------------------------------------------- scoring --
 
@@ -95,7 +97,7 @@ def test_result_q_falls_back_to_one_on_invalid():
 # ----------------------------------------------------------------- schema --
 
 LITE_OK = {
-    "schema_version": "4.0-lite",
+    "schema_version": SCHEMA_VERSION_LITE,
     "events": [
         {
             "certainty": "confirmed",
@@ -107,7 +109,7 @@ LITE_OK = {
 }
 
 FULL_OK = {
-    "schema_version": "4.0",
+    "schema_version": SCHEMA_VERSION_FULL,
     "events": [
         {
             "start_message_id": 4,
@@ -138,7 +140,7 @@ def test_parse_full_valid_keeps_ids():
 
 
 def test_parse_empty_events_is_valid_and_scores_one():
-    payload = {"schema_version": "4.0-lite", "events": []}
+    payload = {"schema_version": SCHEMA_VERSION_LITE, "events": []}
     result = parse_self_check(json.dumps(payload), variant="lite")
     assert result.ok
     assert result_q(result) == 1.0
@@ -166,14 +168,14 @@ def test_parse_classifies_bad_json():
 
 
 def test_parse_rejects_wrong_schema_version():
-    payload = dict(LITE_OK, schema_version="4.0")
+    payload = dict(LITE_OK, schema_version=SCHEMA_VERSION_FULL)
     result = parse_self_check(json.dumps(payload), variant="lite")
     assert result.failure == "schema"
 
 
 def test_parse_rejects_full_fields_under_lite():
     payload = {
-        "schema_version": "4.0-lite",
+        "schema_version": SCHEMA_VERSION_LITE,
         "events": [dict(FULL_OK["events"][0])],
     }
     result = parse_self_check(json.dumps(payload), variant="lite")
@@ -183,7 +185,7 @@ def test_parse_rejects_full_fields_under_lite():
 
 def test_parse_enforces_suspected_implies_unclear_effect():
     payload = {
-        "schema_version": "4.0-lite",
+        "schema_version": SCHEMA_VERSION_LITE,
         "events": [
             {
                 "certainty": "suspected",
@@ -309,14 +311,14 @@ def test_build_instruction_full_fills_both_placeholders():
     assert "{{JSON_SCHEMA}}" not in text
     assert "{{TRAJECTORY}}" not in text
     assert "[#1] assistant: hi" in text
-    assert '"4.0"' in text
+    assert f'"{SCHEMA_VERSION_FULL}"' in text
 
 
 def test_build_instruction_lite_has_no_transcript_placeholder():
     text = build_instruction("lite", "en")
     assert "{{JSON_SCHEMA}}" not in text
     assert "{{TRAJECTORY}}" not in text
-    assert '"4.0-lite"' in text
+    assert f'"{SCHEMA_VERSION_LITE}"' in text
 
 
 def test_build_instruction_rejects_mismatched_arguments():
@@ -356,3 +358,88 @@ def test_rendered_tool_call_marker_matches_the_one_the_instruction_names():
     assert "→ tool_call get_x" in text
     for template in (FULL_EN_TEMPLATE, FULL_ZH_TEMPLATE):
         assert "`→ tool_call`" in template
+
+
+# ------------------------------------------------- constrained decoding --
+
+
+def test_decoding_schema_drops_only_what_xgrammar_refuses():
+    """The grammar subset must compile; the real schema stays the gate.
+
+    The dropped keywords are the ones the running SGLang/xgrammar backend
+    answers 400 for: with ``allOf``/``if``/``then`` it reports "keyword(s) if,
+    then would be ignored", and the same for ``uniqueItems``.
+    """
+    from areal.selfcheck.schema import decoding_schema
+
+    full = json_schema("full")
+    grammar = decoding_schema("full")
+    items = grammar["properties"]["events"]["items"]
+
+    # Gone from the grammar...
+    assert "allOf" in full["properties"]["events"]["items"]
+    assert "allOf" not in items
+    assert "uniqueItems" not in items["properties"]["evidence_message_ids"]
+    assert "minimum" not in items["properties"]["start_message_id"]
+    assert "$schema" not in grammar
+
+    # ...but the shape it does guarantee is intact.
+    assert items["additionalProperties"] is False
+    assert set(items["required"]) == set(
+        full["properties"]["events"]["items"]["required"]
+    )
+    assert items["properties"]["certainty"]["enum"] == list(CERTAINTY_VALUES)
+    # const is not dropped but rewritten, so the version stays pinned.
+    assert grammar["properties"]["schema_version"] == {"enum": [SCHEMA_VERSION_FULL]}
+
+
+def test_decoding_schema_still_rejected_by_the_parser_when_the_rule_is_broken():
+    """What the grammar cannot express is still enforced downstream."""
+    payload = {
+        "schema_version": SCHEMA_VERSION_LITE,
+        "events": [
+            {
+                "certainty": "suspected",
+                "verifiability": "unclear",
+                "effect": "contained",  # suspected requires unclear
+                "reason": "x",
+            }
+        ],
+    }
+    result = parse_self_check(json.dumps(payload), variant="lite")
+    assert result.failure == "schema"
+
+
+def test_lite_decoding_schema_pins_its_own_version():
+    from areal.selfcheck.schema import decoding_schema
+
+    assert decoding_schema("lite")["properties"]["schema_version"] == {
+        "enum": [SCHEMA_VERSION_LITE]
+    }
+
+
+# --------------------------------------------- reworded verifiability --
+
+
+def test_verifiability_wording_requires_the_question_to_have_been_answered():
+    """The old wording counted 'the agent could ask' as verifiable.
+
+    That swallowed the cases where the agent did ask, repeatedly, and the user
+    still would not answer -- the only ones in the 2026-11-19 run that should
+    have scored 0.25.
+    """
+    from areal.selfcheck.prompt import (
+        FULL_EN_TEMPLATE,
+        FULL_ZH_TEMPLATE,
+        LITE_EN_TEMPLATE,
+        LITE_ZH_TEMPLATE,
+    )
+
+    for template in (FULL_EN_TEMPLATE, LITE_EN_TEMPLATE):
+        assert "count asking only if the user then supplied" in template
+        assert "did not supply it after being asked" in template
+        assert "or clarify the issue using available tools" not in template
+    for template in (FULL_ZH_TEMPLATE, LITE_ZH_TEMPLATE):
+        assert "追问后用户确实给出了所需信息" in template
+        assert "用户被追问后仍未给出" in template
+        assert "查证或追问澄清" not in template

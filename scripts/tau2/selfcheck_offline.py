@@ -68,6 +68,7 @@ from areal.selfcheck import (
     result_q,
 )
 from areal.selfcheck.prompt import build_instruction
+from areal.selfcheck.schema import decoding_schema
 from areal.utils import logging
 
 logger = logging.getLogger("SelfCheckOffline")
@@ -187,66 +188,104 @@ async def score_one(
     temperature: float,
     max_tokens: int,
     semaphore: asyncio.Semaphore,
+    json_schema_decoding: bool = False,
+    max_attempts: int = 1,
+    retry_temperature: float = 0.7,
 ) -> dict[str, Any]:
-    """Send one self-check request and parse the reply."""
+    """Send the self-check request, retrying while the reply does not parse.
+
+    The first attempt runs at *temperature*; retries run at
+    *retry_temperature*, which must be above zero.  On this server
+    ``temperature=0`` is bit-reproducible (four sequential identical requests
+    returned the identical string), so retrying at zero would resample the same
+    failure and the rejection loop would be a no-op.
+    """
     messages, tools, top_id = build_request(
         trajectory, variant=variant, language=language, domain=domain
     )
-    kwargs: dict[str, Any] = {
+    base: dict[str, Any] = {
         "model": model,
         "messages": messages,
-        "temperature": temperature,
         "max_completion_tokens": max_tokens,
     }
     if tools:
-        kwargs["tools"] = tools
+        base["tools"] = tools
+    if json_schema_decoding:
+        base["response_format"] = {
+            "type": "json_schema",
+            "json_schema": {
+                "name": f"selfcheck_{variant}",
+                "schema": decoding_schema(variant),  # type: ignore[arg-type]
+            },
+        }
 
     started = time.monotonic()
-    async with semaphore:
-        try:
-            response = await client.chat.completions.create(**kwargs)
-        except Exception as exc:  # noqa: BLE001 - recorded, not swallowed
-            logger.warning("request failed for %s: %s", trajectory.source_id, exc)
-            return _record(
-                trajectory,
-                variant=variant,
-                top_id=top_id,
-                output="",
-                failure_override="request_error",
-                detail=str(exc),
-                elapsed=time.monotonic() - started,
-            )
-
-    choice = response.choices[0]
-    output = choice.message.content or ""
-    # A tools-enabled request can come back as a structured tool call rather
-    # than text; surface it so it lands in the `tool_call` failure class.
-    if not output and getattr(choice.message, "tool_calls", None):
-        output = "<tool_call>" + json.dumps(
-            [
-                {
-                    "name": c.function.name,
-                    "arguments": c.function.arguments,
-                }
-                for c in choice.message.tool_calls
-            ],
-            ensure_ascii=False,
+    record: dict[str, Any] | None = None
+    for attempt in range(1, max_attempts + 1):
+        kwargs = dict(
+            base,
+            temperature=temperature if attempt == 1 else retry_temperature,
         )
-    usage = getattr(response, "usage", None)
-    return _record(
-        trajectory,
-        variant=variant,
-        top_id=top_id,
-        output=output,
-        elapsed=time.monotonic() - started,
-        usage={
-            "prompt_tokens": getattr(usage, "prompt_tokens", None),
-            "completion_tokens": getattr(usage, "completion_tokens", None),
-        }
-        if usage
-        else None,
-        finish_reason=choice.finish_reason,
-    )
+        async with semaphore:
+            try:
+                response = await client.chat.completions.create(**kwargs)
+            except Exception as exc:  # noqa: BLE001 - recorded, not swallowed
+                logger.warning(
+                    "request failed for %s (attempt %d): %s",
+                    trajectory.source_id,
+                    attempt,
+                    exc,
+                )
+                record = _record(
+                    trajectory,
+                    variant=variant,
+                    top_id=top_id,
+                    output="",
+                    failure_override="request_error",
+                    detail=str(exc),
+                    elapsed=time.monotonic() - started,
+                    attempts=attempt,
+                )
+                continue
+
+        choice = response.choices[0]
+        output = choice.message.content or ""
+        # A tools-enabled request can come back as a structured tool call rather
+        # than text; surface it so it lands in the `tool_call` failure class.
+        if not output and getattr(choice.message, "tool_calls", None):
+            output = "<tool_call>" + json.dumps(
+                [
+                    {"name": c.function.name, "arguments": c.function.arguments}
+                    for c in choice.message.tool_calls
+                ],
+                ensure_ascii=False,
+            )
+        usage = getattr(response, "usage", None)
+        record = _record(
+            trajectory,
+            variant=variant,
+            top_id=top_id,
+            output=output,
+            elapsed=time.monotonic() - started,
+            usage={
+                "prompt_tokens": getattr(usage, "prompt_tokens", None),
+                "completion_tokens": getattr(usage, "completion_tokens", None),
+            }
+            if usage
+            else None,
+            finish_reason=choice.finish_reason,
+            attempts=attempt,
+        )
+        if attempt == 1:
+            # The honest "does this prompt work" number, before any retry.
+            first = record["failure"]
+        record["first_attempt_failure"] = first
+        if record["failure"] == "ok":
+            break
+
+    assert record is not None
+    record.setdefault("first_attempt_failure", record["failure"])
+    return record
 
 
 def _record(
@@ -260,6 +299,7 @@ def _record(
     detail: str = "",
     usage: dict[str, Any] | None = None,
     finish_reason: str | None = None,
+    attempts: int = 1,
 ) -> dict[str, Any]:
     if failure_override is not None:
         failure, events, q, parsed_detail = failure_override, [], 1.0, detail
@@ -290,6 +330,7 @@ def _record(
         "events": events,
         "raw_output": output,
         "finish_reason": finish_reason,
+        "attempts": attempts,
         "usage": usage,
         "elapsed_s": round(elapsed, 3),
     }
@@ -435,6 +476,12 @@ async def run(args: argparse.Namespace) -> int:
     if args.dry_run:
         return dry_run(args, trajectories, output_dir)
 
+    if args.max_attempts > 1 and args.retry_temperature <= 0:
+        logger.error(
+            "--retry-temperature must exceed 0: at 0 the server reproduces the "
+            "same reply and rejection sampling cannot escape a bad one"
+        )
+        return 2
     if not args.model or not args.base_url:
         logger.error("--model and --base-url are required unless --dry-run")
         return 2
@@ -457,6 +504,9 @@ async def run(args: argparse.Namespace) -> int:
             temperature=args.temperature,
             max_tokens=args.max_tokens,
             semaphore=semaphore,
+            json_schema_decoding=args.json_schema,
+            max_attempts=args.max_attempts,
+            retry_temperature=args.retry_temperature,
         )
         for trajectory in trajectories
     ]
@@ -480,6 +530,9 @@ async def run(args: argparse.Namespace) -> int:
         "temperature": args.temperature,
         "max_tokens": args.max_tokens,
         "concurrency": args.concurrency,
+        "json_schema_decoding": args.json_schema,
+        "max_attempts": args.max_attempts,
+        "retry_temperature": args.retry_temperature,
         "n_inputs": len(paths),
         "n_trajectories": len(trajectories),
         "positional_id_fallbacks": positional,
@@ -536,6 +589,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=int,
         default=4096,
         help="completion cap; keep it at the benchmark's own reply length",
+    )
+    parser.add_argument(
+        "--json-schema",
+        action="store_true",
+        help="constrain decoding with the grammar-compilable schema subset",
+    )
+    parser.add_argument(
+        "--max-attempts",
+        type=int,
+        default=1,
+        help="resample while the reply does not parse (rejection sampling)",
+    )
+    parser.add_argument(
+        "--retry-temperature",
+        type=float,
+        default=0.7,
+        help="temperature for attempts after the first; must exceed 0, because "
+        "temperature=0 reproduces the same reply and the retry would be a no-op",
     )
     parser.add_argument("--timeout", type=float, default=600.0)
     parser.add_argument("--max-trajectories", type=int, default=0)

@@ -35,8 +35,8 @@ You are the agent that just completed this task. Inspect the numbered transcript
 1. Identify issues: Record task-relevant factual errors, contradictions not explained by normal corrections, or required info still omitted after being explicitly asked. Distinguish user preferences from verifiable facts. Exclude valid changes of mind, voluntary corrections, normal multi-turn disclosure, and agent-only errors. Task failure alone does not prove user error. Record an ongoing issue only once; return empty events if none.
 2. Locate IDs & evidence: Each message is prefixed with `[#n]`; output only the integer `n` in JSON. Set start_message_id to the user message number where the issue first appears, and end_message_id to the message number where its impact ends or is resolved (or null if unresolved/unclear). Include start_message_id and supporting/contradicting numbers in evidence_message_ids. Set certainty to confirmed if established by evidence, or suspected if there is a concrete clue without proof.
 3. Judge verifiability:
-   - verifiable: The agent could detect, verify, or clarify the issue using available tools, records, or prior turns.
-   - non_verifiable: No available tool or prior context could verify or prevent the error.
+   - verifiable: The agent could settle the issue from available tools, records, or prior turns, or by asking the user — count asking only if the user then supplied what was needed.
+   - non_verifiable: Nothing available could settle it and asking did not either: the needed fact or choice existed only with the user, who did not supply it after being asked.
    - unclear: Insufficient evidence to determine verifiability.
 4. Judge observed effect:
    - contained: Clarified, verified, or safely ignored before affecting a consequential decision.
@@ -58,8 +58,8 @@ FULL_ZH_TEMPLATE = """\
 1. 识别问题：记录与任务相关的错误事实、无法用正常更正解释的矛盾，或被明确询问后仍遗漏的必需信息。区分个人偏好与可核验事实；正常改需求、主动更正、正常分步补充及 agent 自身错误不算用户问题。任务成败本身不代表用户说错。同一持续问题只记一次；无明确线索输出空 events。
 2. 标注编号与证据：每条消息以 `[#n]` 标号，JSON 中仅填整数 `n`。start_message_id 填问题首次出现的用户消息编号；end_message_id 填影响结束或被纠正的消息编号（持续到结尾或无法判断填 null）。evidence_message_ids 必须包含 start_message_id 及相关核对消息编号。证据充分填 confirmed，有具体疑点但缺依据填 suspected。
 3. 判定可核验性（verifiability）：
-   - verifiable：agent 可通过已有工具、业务记录或前文对话查证或追问澄清。
-   - non_verifiable：基于可用工具和前文无法核验或预判的外部错误。
+   - verifiable：agent 可通过已有工具、业务记录或前文对话查证，或追问后用户确实给出了所需信息。
+   - non_verifiable：工具与前文都无法判定，追问也没有解决：所需事实或选择只在用户处，而用户被追问后仍未给出。
    - unclear：记录不足以判断是否可核验。
 4. 判定实际影响（effect）：
    - contained：在影响实质决策前已被澄清、核实或安全忽略。
@@ -80,8 +80,8 @@ This task has ended. Now perform a post-task self-check on the full interaction 
 
 1. Identify issues: Record task-relevant factual errors, contradictions not explained by normal corrections, or required info still omitted after being explicitly asked. Distinguish user preferences from verifiable facts. Exclude valid changes of mind, voluntary corrections, normal multi-turn disclosure, and agent-only errors. Task failure alone does not prove user error. Record an ongoing issue only once; return empty events if none. Set certainty to confirmed if established by evidence, or suspected if there is a concrete clue without proof.
 2. Judge verifiability:
-   - verifiable: The agent could detect, verify, or clarify the issue using available tools, records, or prior turns.
-   - non_verifiable: No available tool or prior context could verify or prevent the error.
+   - verifiable: The agent could settle the issue from available tools, records, or prior turns, or by asking the user — count asking only if the user then supplied what was needed.
+   - non_verifiable: Nothing available could settle it and asking did not either: the needed fact or choice existed only with the user, who did not supply it after being asked.
    - unclear: Insufficient evidence to determine verifiability.
 3. Judge observed effect:
    - contained: Clarified, verified, or safely ignored before affecting a consequential decision.
@@ -99,8 +99,8 @@ LITE_ZH_TEMPLATE = """\
 
 1. 识别问题：记录与任务相关的错误事实、无法用正常更正解释的矛盾，或被明确询问后仍遗漏的必需信息。区分个人偏好与可核验事实；正常改需求、主动更正、正常分步补充及 agent 自身错误不算用户问题。任务成败本身不代表用户说错。同一持续问题只记一次；无明确线索输出空 events。证据充分填 confirmed，有具体疑点但缺依据填 suspected。
 2. 判定可核验性（verifiability）：
-   - verifiable：agent 可通过已有工具、业务记录或前文对话查证或追问澄清。
-   - non_verifiable：基于可用工具和前文无法核验或预判的外部错误。
+   - verifiable：agent 可通过已有工具、业务记录或前文对话查证，或追问后用户确实给出了所需信息。
+   - non_verifiable：工具与前文都无法判定，追问也没有解决：所需事实或选择只在用户处，而用户被追问后仍未给出。
    - unclear：记录不足以判断是否可核验。
 3. 判定实际影响（effect）：
    - contained：在影响实质决策前已被澄清、核实或安全忽略。

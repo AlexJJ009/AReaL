@@ -34,6 +34,7 @@ from typing import Any, Literal
 __all__ = [
     "SCHEMA_VERSION_FULL",
     "SCHEMA_VERSION_LITE",
+    "decoding_schema",
     "CERTAINTY_VALUES",
     "VERIFIABILITY_VALUES",
     "EFFECT_VALUES",
@@ -44,8 +45,8 @@ __all__ = [
     "parse_self_check",
 ]
 
-SCHEMA_VERSION_FULL = "4.0"
-SCHEMA_VERSION_LITE = "4.0-lite"
+SCHEMA_VERSION_FULL = "4.1"
+SCHEMA_VERSION_LITE = "4.1-lite"
 
 CERTAINTY_VALUES: tuple[str, ...] = ("confirmed", "suspected")
 VERIFIABILITY_VALUES: tuple[str, ...] = ("verifiable", "non_verifiable", "unclear")
@@ -164,6 +165,57 @@ def json_schema(variant: Variant) -> dict[str, Any]:
             },
         },
     }
+
+
+# xgrammar, the backend SGLang compiles `response_format` with, refuses a
+# schema containing any of these and returns 400 rather than ignoring them.
+# Verified against the running server: with `allOf`/`if`/`then` it answers
+# "keyword(s) if, then would be ignored"; with `uniqueItems` likewise.
+_UNSUPPORTED_BY_XGRAMMAR = frozenset(
+    {
+        "allOf",
+        "if",
+        "then",
+        "uniqueItems",
+        "minimum",
+        "maximum",
+        "minItems",
+        "minLength",
+        "$schema",
+    }
+)
+
+
+def _drop_unsupported(node: Any) -> Any:
+    if isinstance(node, dict):
+        return {
+            key: _drop_unsupported(value)
+            for key, value in node.items()
+            if key not in _UNSUPPORTED_BY_XGRAMMAR
+        }
+    if isinstance(node, list):
+        return [_drop_unsupported(item) for item in node]
+    return node
+
+
+def decoding_schema(variant: Variant) -> dict[str, Any]:
+    """The grammar-compilable subset of :func:`json_schema`.
+
+    Constrained decoding can only guarantee *shape*: the top level is an
+    object, the fields are present, the enums hold, nothing extra appears.
+    Everything xgrammar cannot compile is dropped here and stays enforced in
+    :func:`parse_self_check`, which remains the only gate on validity --
+    ``suspected`` implying ``effect=unclear``, the id range, and evidence being
+    non-empty and unique.
+
+    ``const`` becomes a one-value ``enum`` rather than being dropped, so the
+    grammar still pins ``schema_version`` to this prompt's contract; a run
+    cannot silently answer with the previous version's string.
+    """
+    schema = _drop_unsupported(json_schema(variant))
+    version = schema["properties"]["schema_version"].pop("const")
+    schema["properties"]["schema_version"] = {"enum": [version]}
+    return schema
 
 
 def _strip_fences(text: str) -> str:

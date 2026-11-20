@@ -81,7 +81,27 @@ def summarise(records: list[dict[str, Any]], key) -> dict[str, Any]:
         out[name] = {
             "n": len(group),
             "json_valid_rate": _rate(len(valid), len(group)),
+            # Before any retry: the honest "does this prompt work" number, and
+            # the one comparable with a run that had no rejection sampling.
+            "json_valid_rate_first_attempt": _rate(
+                sum(
+                    1
+                    for r in group
+                    if r.get("first_attempt_failure", r["failure"]) == "ok"
+                ),
+                len(group),
+            ),
+            "mean_attempts": (
+                round(statistics.mean([r.get("attempts", 1) for r in group]), 3)
+                if group
+                else None
+            ),
             "failures": dict(collections.Counter(r["failure"] for r in group)),
+            "first_attempt_failures": dict(
+                collections.Counter(
+                    r.get("first_attempt_failure", r["failure"]) for r in group
+                )
+            ),
             # Detection rate counts an episode once, however many events it has.
             "fire_rate": _rate(len(fired), len(valid)),
             "suspected_only_rate": _rate(len(suspected_only), len(valid)),
@@ -96,6 +116,18 @@ def summarise(records: list[dict[str, Any]], key) -> dict[str, Any]:
                 collections.Counter(
                     e["verifiability"] for r in valid for e in confirmed(r)
                 )
+            ),
+            # Watched on purpose: the reworded verifiable/non_verifiable pair
+            # does not literally cover "the agent never asked at all", so a
+            # jump in `unclear` here is the sign that the gap is being used.
+            "unclear_share": _rate(
+                sum(
+                    1
+                    for r in valid
+                    for e in confirmed(r)
+                    if e["verifiability"] == "unclear"
+                ),
+                sum(len(confirmed(r)) for r in valid),
             ),
             "effect": dict(
                 collections.Counter(e["effect"] for r in valid for e in confirmed(r))

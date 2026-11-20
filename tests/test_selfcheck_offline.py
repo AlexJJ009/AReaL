@@ -344,3 +344,104 @@ def test_model_and_base_url_are_required_for_a_real_run(tmp_path):
         ]
     )
     assert code == 2
+
+
+# -- rejection sampling and constrained decoding --------------------------
+
+
+class _ScriptedClient:
+    """Replies from a scripted list, one per attempt, recording each request."""
+
+    def __init__(self, replies):
+        self._replies = list(replies)
+        self.calls = []
+        outer = self
+
+        class _Completions:
+            async def create(self, **kwargs):
+                outer.calls.append(kwargs)
+                content = outer._replies[
+                    min(len(outer.calls) - 1, len(outer._replies) - 1)
+                ]
+                return _StubResponse(content)
+
+        class _Chat:
+            completions = _Completions()
+
+        self.chat = _Chat()
+
+
+def test_retry_resamples_until_the_reply_parses(tmp_path):
+    client = _ScriptedClient(["not json at all", VALID_FULL])
+    record = _score(client, _trajectory(tmp_path), max_attempts=3)
+
+    assert record["failure"] == "ok"
+    assert record["q"] == 0.25
+    assert record["attempts"] == 2
+    # The run still reports what the prompt did unaided.
+    assert record["first_attempt_failure"] == "not_json"
+
+
+def test_retry_raises_the_temperature_after_the_first_attempt(tmp_path):
+    """At temperature 0 this server reproduces the reply, so a retry at 0 is a no-op."""
+    client = _ScriptedClient(["nope", "nope", VALID_FULL])
+    record = _score(
+        client, _trajectory(tmp_path), max_attempts=3, retry_temperature=0.7
+    )
+    assert [c["temperature"] for c in client.calls] == [0.0, 0.7, 0.7]
+    assert record["attempts"] == 3
+
+
+def test_retry_gives_up_and_keeps_the_last_failure(tmp_path):
+    client = _ScriptedClient(["nope"])
+    record = _score(client, _trajectory(tmp_path), max_attempts=2)
+    assert record["failure"] == "not_json"
+    assert record["attempts"] == 2
+    assert record["q"] == 1.0
+
+
+def test_no_retry_by_default(tmp_path):
+    client = _ScriptedClient(["nope", VALID_FULL])
+    record = _score(client, _trajectory(tmp_path))
+    assert record["attempts"] == 1
+    assert record["failure"] == "not_json"
+
+
+def test_json_schema_flag_sends_the_grammar_subset(tmp_path):
+    from areal.selfcheck.schema import decoding_schema
+
+    client = _ScriptedClient([VALID_FULL])
+    _score(client, _trajectory(tmp_path), json_schema_decoding=True)
+    fmt = client.calls[0]["response_format"]
+    assert fmt["type"] == "json_schema"
+    assert fmt["json_schema"]["schema"] == decoding_schema("full")
+    # The grammar must be the compilable subset, never the prompt's schema.
+    assert "allOf" not in fmt["json_schema"]["schema"]["properties"]["events"]["items"]
+
+
+def test_json_schema_is_off_unless_asked(tmp_path):
+    client = _ScriptedClient([VALID_FULL])
+    _score(client, _trajectory(tmp_path))
+    assert "response_format" not in client.calls[0]
+
+
+def test_retry_temperature_of_zero_is_refused(tmp_path):
+    code = offline.main(
+        [
+            "--input",
+            str(_results_file(tmp_path, n=1)),
+            "--variant",
+            "full",
+            "--model",
+            "m",
+            "--base-url",
+            "http://x/v1",
+            "--output-dir",
+            str(tmp_path / "out"),
+            "--max-attempts",
+            "3",
+            "--retry-temperature",
+            "0",
+        ]
+    )
+    assert code == 2
