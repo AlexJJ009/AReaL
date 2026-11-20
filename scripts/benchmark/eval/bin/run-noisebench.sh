@@ -1,11 +1,19 @@
 #!/usr/bin/env bash
 # AgentNoiseBench (keven-cyber/agentnoisebench@d24517c, a τ²-bench fork that injects tool and user
-# noise and adds a deviation audit) against an existing OpenAI-compatible endpoint. Nothing is served
-# locally: the agent, the user simulator, the NL-assertions judge and the noise/deviation judges all
-# talk to $SGLANG_ENDPOINT, so no paid API is involved.
+# noise and adds a deviation audit) against an existing OpenAI-compatible endpoint. By default
+# nothing is served locally: the agent, the user simulator, the NL-assertions judge and the
+# noise/deviation judges all talk to $SGLANG_ENDPOINT, so no paid API is involved.
+#
+# Optionally, the user simulator alone can be pointed at a second, remote OpenAI-compatible
+# endpoint (e.g. DeepSeek/GLM/Kimi on Volcano Ark) while the agent, the judge and the noise
+# generator keep talking to the local endpoint. See USER_SIM_* below and README.md.
 #
 # Usage: run-noisebench.sh <domain> <label> <noise_category> <user_noise> [NUM_TASKS|all] [TRIALS]
 # Env: SGLANG_ENDPOINT, SGLANG_MODEL, MODEL_ALIAS, CONCURRENCY, MAX_STEPS, RUN_DIR
+#      USER_SIM_ALIAS, USER_SIM_MODEL, USER_SIM_BASE_URL, USER_SIM_KEY_ENV_FILE, USER_SIM_KEY_ENV,
+#      USER_SIM_MAX_TOKENS, USER_SIM_TEMPERATURE (optional, see README.md)
+#      DRY_RUN=1 prints the generated config and the resolved tau2 argv, with secrets redacted,
+#      and exits without invoking tau2.
 set -euo pipefail
 
 BIN=$(cd "$(dirname "$0")" && pwd)
@@ -41,6 +49,28 @@ KEY=$(tr -d '\r\n' < "$KEY_FILE")
 OUT=$RUN_DIR/noisebench
 mkdir -p "$OUT/logs"
 
+# Optional split user simulator: a remote OpenAI-compatible model takes --user-llm while the
+# agent, the NL-assertions judge (gpt-4o-mini key below) and the noise/deviation judges
+# (API_KEY/BASE_URL/MODEL/EVAL below) stay on the local endpoint untouched. Unset USER_SIM_ALIAS
+# and every line below is a no-op -- the generated config and the tau2 invocation are byte-identical
+# to before this feature existed.
+USER_SIM_ALIAS=${USER_SIM_ALIAS:-}
+if [ -n "$USER_SIM_ALIAS" ]; then
+  USER_SIM_MODEL=${USER_SIM_MODEL:?set USER_SIM_MODEL, the provider model id, when USER_SIM_ALIAS is set}
+  USER_SIM_BASE_URL=${USER_SIM_BASE_URL:?set USER_SIM_BASE_URL (plain base, no /chat/completions) when USER_SIM_ALIAS is set}
+  USER_SIM_KEY_ENV_FILE=${USER_SIM_KEY_ENV_FILE:?set USER_SIM_KEY_ENV_FILE (a dotenv file holding the key) when USER_SIM_ALIAS is set}
+  USER_SIM_KEY_ENV=${USER_SIM_KEY_ENV:?set USER_SIM_KEY_ENV (the variable name inside USER_SIM_KEY_ENV_FILE) when USER_SIM_ALIAS is set}
+  USER_SIM_MAX_TOKENS=${USER_SIM_MAX_TOKENS:-8192}
+  USER_SIM_TEMPERATURE=${USER_SIM_TEMPERATURE:-0.0}
+  # Source in a subshell so only the one named variable escapes, never the rest of the file's env.
+  USER_SIM_KEY=$(set -a; . "$USER_SIM_KEY_ENV_FILE"; set +a; printf '%s' "${!USER_SIM_KEY_ENV:-}")
+  if [ -z "$USER_SIM_KEY" ]; then
+    echo "USER_SIM_KEY_ENV=$USER_SIM_KEY_ENV not found (or empty) in USER_SIM_KEY_ENV_FILE=$USER_SIM_KEY_ENV_FILE" >&2
+    exit 1
+  fi
+fi
+USER_LLM=${USER_SIM_ALIAS:-$ALIAS}
+
 # One config file per alias, holding the bearer token; never world-readable, never in argv.
 umask 077
 CFG=$RUN_DIR/models-$ALIAS.yaml
@@ -69,11 +99,28 @@ models:
       enable_thinking: false
 YAML
 
+if [ -n "$USER_SIM_ALIAS" ]; then
+  # Deep-merged over `default:` (tau2.config._deep_merge_dict): base_url and headers.Authorization
+  # are overridden here, headers.Content-Type is inherited from `default:` unchanged.
+  cat >> "$CFG" <<YAML2
+
+  - name: $USER_SIM_ALIAS
+    model: $USER_SIM_MODEL
+    max_tokens: $USER_SIM_MAX_TOKENS
+    temperature: $USER_SIM_TEMPERATURE
+    base_url: ${USER_SIM_BASE_URL%/}/chat/completions
+    headers:
+      Authorization: "Bearer $USER_SIM_KEY"
+YAML2
+fi
+chmod 600 "$CFG"
+
 # tau2 / NoiseBench configuration
 export TAU2_DATA_DIR=$TAU2/data
 export TAU2_MODEL_CONFIG_PATH=$CFG
 export NOISE_ENV_PATH=/dev/null
 # Config_API: noise generation (EVAL) and the deviation audit (MODEL), OpenAI SDK style.
+# Untouched by USER_SIM_*: the noise generator and the deviation judge always stay local.
 export API_KEY=$KEY
 export BASE_URL=$ENDPOINT/v1
 export MODEL=$SERVED
@@ -95,18 +142,31 @@ YES_FILE=$(mktemp)
 trap 'rm -f "$YES_FILE"' EXIT
 for _ in $(seq 1 200); do echo y; done > "$YES_FILE"
 
-echo "[$(date -Is)] START endpoint=$ENDPOINT model=$SERVED domain=$DOMAIN tasks=$NUM_TASKS trials=$TRIALS noise=$NOISE_CATEGORY user_noise=$USER_NOISE conc=$CONCURRENCY"
+CMD=(
+  "$VENV/bin/tau2" run
+  --domain "$DOMAIN"
+  "${TASK_ARGS[@]}" --num-trials "$TRIALS"
+  --max-concurrency "$CONCURRENCY"
+  --agent-llm "$ALIAS" --user-llm "$USER_LLM"
+  --noise_category "$NOISE_CATEGORY" --noise_nums 100000 --max_single_tool_noise "$MAX_STN"
+  --user-noise "$USER_NOISE"
+  --max-steps "$MAX_STEPS" --seed 300
+  --save-to "$SAVE"
+  --log-level WARNING
+)
+
+if [ "${DRY_RUN:-0}" != 0 ]; then
+  echo "[dry-run] generated config: $CFG (redacted)"
+  sed -E 's/(Authorization: "Bearer )[^"]*(")/\1***REDACTED***\2/' "$CFG"
+  echo "[dry-run] agent-llm=$ALIAS user-llm=$USER_LLM"
+  echo "[dry-run] tau2 argv:"
+  printf '  %q\n' "${CMD[@]}"
+  exit 0
+fi
+
+echo "[$(date -Is)] START endpoint=$ENDPOINT model=$SERVED domain=$DOMAIN tasks=$NUM_TASKS trials=$TRIALS noise=$NOISE_CATEGORY user_noise=$USER_NOISE conc=$CONCURRENCY user_llm=$USER_LLM"
 set +e
-"$VENV/bin/tau2" run \
-  --domain "$DOMAIN" \
-  "${TASK_ARGS[@]}" --num-trials "$TRIALS" \
-  --max-concurrency "$CONCURRENCY" \
-  --agent-llm "$ALIAS" --user-llm "$ALIAS" \
-  --noise_category "$NOISE_CATEGORY" --noise_nums 100000 --max_single_tool_noise "$MAX_STN" \
-  --user-noise "$USER_NOISE" \
-  --max-steps "$MAX_STEPS" --seed 300 \
-  --save-to "$SAVE" \
-  --log-level WARNING > "$LOG" 2>&1 < "$YES_FILE"
+"${CMD[@]}" > "$LOG" 2>&1 < "$YES_FILE"
 EC=$?
 set -e
 echo "[$(date -Is)] END tau2 exit=$EC log=$LOG result=$SAVE.json"

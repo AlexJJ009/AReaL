@@ -60,3 +60,45 @@ areal-ssh "pueue add -- env RUN_DIR=$R bash $B/launch-eval.sh qwen3-4b"
 - **A gateway key** at `$SGLANG_KEY_FILE`. The per-alias `models-<alias>.yaml` that
   NoiseBench reads is generated into `$RUN_DIR` at mode 0600 because it embeds that
   bearer token -- it is a run artifact and never belongs in the repository.
+
+## Optional: a remote user simulator
+
+Both `run-taubench.sh` and `run-noisebench.sh` can send only the **user simulator** to a
+second, remote OpenAI-compatible model (e.g. DeepSeek/GLM/Kimi on Volcano Ark) while the
+agent, the NL-assertions judge, and (for NoiseBench) the noise generator and deviation
+audit keep talking to the local endpoint. This lets an eval compare a local Qwen agent
+against a stronger or differently-biased remote user, without touching the agent's own
+endpoint.
+
+Set these env vars together (all required once you set the first one):
+
+| Var                     | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `USER_SIM_ALIAS`        | the string passed to `--user-llm`. For `run-noisebench.sh` this is an arbitrary key you choose for the generated `models-<alias>.yaml`. For `run-taubench.sh` this is a full litellm model id, e.g. `openai/deepseek-v4-1-flash-261017` (Ark's chat endpoint is OpenAI-compatible, so the `openai/` provider prefix is correct even for a non-OpenAI model).                                                                                                                                            |
+| `USER_SIM_MODEL`        | the provider's model id, e.g. `deepseek-v4-1-flash-261017`.                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `USER_SIM_BASE_URL`     | a **plain** base URL, the same shape you would put in `OPENAI_API_BASE` (no `/chat/completions` suffix) -- e.g. the Volcano Ark pay-as-you-go base `https://ark.cn-beijing.volces.com/api/v3`. `run-noisebench.sh` appends `/chat/completions` itself when writing the YAML (its NoiseBench fork POSTs to `base_url` literally); `run-taubench.sh` passes it straight through as litellm's `api_base` (the OpenAI client appends the suffix itself, same as the existing `OPENAI_API_BASE` convention). |
+| `USER_SIM_KEY_ENV_FILE` | path to a dotenv file holding the key (mode 600), e.g. a `volc-ark-*.env` file on the dev machine.                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `USER_SIM_KEY_ENV`      | the variable name to read from that file, e.g. `ARK_API_KEY`.                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| `USER_SIM_MAX_TOKENS`   | optional, default `8192`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `USER_SIM_TEMPERATURE`  | optional, default `0.0`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+
+The key is sourced from `USER_SIM_KEY_ENV_FILE` in a subshell, so only the one named
+variable escapes into the script -- never the rest of that file's environment, and never
+printed or written to a log. `run-noisebench.sh` writes it into the per-run
+`models-<alias>.yaml` (mode 0600), the same mechanism the script already used for the
+local gateway key. `run-taubench.sh` never puts it in argv at all: it exports the value
+under `USER_SIM_API_KEY` and passes `"api_key": "os.environ/USER_SIM_API_KEY"` in
+`--user-llm-args`, which is litellm's own `os.environ/<VAR>` kwarg-resolution convention
+(`litellm/utils.py`, the `client` decorator around `completion()`) -- the argv only ever
+contains the variable *name*.
+
+Leaving `USER_SIM_ALIAS` unset is a no-op: both scripts fall back to the single local
+alias/model for both agent and user, byte-identical to before this feature existed.
+Setting `USER_SIM_ALIAS` without the other `USER_SIM_*` vars fails immediately with a
+clear message (`set USER_SIM_BASE_URL ... when USER_SIM_ALIAS is set`, etc.) rather than
+silently sending the user simulator to the local endpoint.
+
+Set `DRY_RUN=1` on either script to print the generated config (NoiseBench) and the
+resolved `tau2` argv with every secret redacted, then exit without invoking `tau2` --
+useful to confirm `--agent-llm`/`--user-llm` and the two `base_url` values before
+spending a paid API call.
