@@ -19,7 +19,7 @@ AgentNoiseBench 轨迹。
 | 打分模型                | **`Qwen/Qwen3.8-27B-FP8`**（pod 上共享评测服务里唯一在跑的模型，思考模型）                               |
 | 端点                    | pod 本机 `http://127.0.0.1:23000/v1`（`$D/sglang-qwen38-serve` 的 `qwen38-27b` profile）                 |
 | worker                  | `phai-gpu` = pod `worker-hk4w9`，host `gpu-lg-cmc-h-h200-0111`；服务与另一个评测项目共用                 |
-| 并发                    | 16（profile 自己的 `max_running_requests` 就是 16）                                                      |
+| 并发                    | v4.0 用 16，v4.1 用 50（服务是 TP=1/DP=8，`--max-running-requests 16` 是**每副本**，合计 128）           |
 | `max_completion_tokens` | 16384                                                                                                    |
 | temperature             | 0.0                                                                                                      |
 | 轨迹                    | NoiseBench `20261118-qwen3-4b-bench-eval`，airline + retail × 6 条件 × 15 = **180 条，两个形态各跑一遍** |
