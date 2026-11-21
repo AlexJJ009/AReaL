@@ -103,6 +103,15 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     )
     parser.add_argument("--check-config", action="store_true")
     parser.add_argument(
+        "--policy-url",
+        default=None,
+        help="Attach to an SGLang server already listening at this URL instead of "
+        "launching one, e.g. http://127.0.0.1:30001. This must be SGLang's own "
+        "port, not an authenticated gateway in front of it. The server's "
+        "/get_model_info model_path must match --model-path, and the server is "
+        "left running afterwards.",
+    )
+    parser.add_argument(
         "--policy-port", type=int, help="Explicit single-GPU policy HTTP port."
     )
     parser.add_argument(
@@ -123,6 +132,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         parser.error(
             "Supply distinct --policy-port and --policy-nccl-port in 1024..65535"
         )
+    if args.policy_url is not None and any(p is not None for p in ports):
+        parser.error("--policy-url attaches to a running server; drop --policy-port")
     if args.task_set == "ppo" and (
         args.repeats != 4
         or args.temperature != 0
@@ -584,6 +595,36 @@ def destroy_eval_controller(
         )
 
 
+def _attached_server(url: str, model_path: str, timeout: float) -> LocalInfServerInfo:
+    """Address a server somebody else started, after proving it serves our weights.
+
+    The native launch makes "the evaluated weights are ``--model-path``" true by
+    construction. Attaching gives that up, so it is re-established here instead:
+    a server whose ``/get_model_info`` reports a different ``model_path`` would
+    otherwise produce a full, plausible, silently mislabelled evaluation.
+    """
+    import urllib.request
+    from urllib.parse import urlparse
+
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname or not parsed.port:
+        raise ValueError(f"--policy-url must be scheme://host:port, got {url!r}")
+    wait_http(f"{url.rstrip('/')}/health", None, timeout=timeout)
+    # A proxy-free opener, as wait_http uses: a loopback call must not be routed
+    # through whatever http_proxy the workspace exports for external egress.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(f"{url.rstrip('/')}/get_model_info", timeout=30) as response:
+        info = json.loads(response.read())
+    served = str(info.get("model_path", ""))
+    if Path(served).resolve() != Path(model_path).resolve():
+        raise ValueError(
+            f"--policy-url {url} serves model_path {served!r}, not {model_path!r}; "
+            "evaluating it would mislabel the result"
+        )
+    logger.info("Attached to the SGLang server at %s serving %s", url, served)
+    return LocalInfServerInfo(host=parsed.hostname, port=parsed.port, process=None)
+
+
 @contextmanager
 def policy_server(
     server_args: dict[str, Any],
@@ -591,8 +632,14 @@ def policy_server(
     port: int | None,
     nccl_port: int | None,
     timeout: float,
+    attach_url: str | None = None,
+    model_path: str | None = None,
 ):
     """Own an explicitly addressed server; ordinary evaluations keep native launch."""
+    if attach_url is not None:
+        # Somebody else owns this process: never terminate it on the way out.
+        yield [_attached_server(attach_url, str(model_path), timeout)]
+        return
     if port is None:
         yield None
         return
@@ -725,6 +772,8 @@ def run(argv: list[str]) -> dict[str, Any]:
             port=args.policy_port,
             nccl_port=args.policy_nccl_port,
             timeout=config.evaluation_rollout.setup_timeout,
+            attach_url=args.policy_url,
+            model_path=model_path,
         ) as infos,
     ):
         try:
