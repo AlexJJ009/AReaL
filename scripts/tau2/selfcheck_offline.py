@@ -340,6 +340,28 @@ def _record(
     }
 
 
+def _verify_records_file(path: Path, records: list[dict[str, Any]]) -> str | None:
+    """Return a description of how ``path`` differs from ``records``, else ``None``.
+
+    Checks what a downstream reader actually does: every line parses as JSON, and the
+    lines correspond one-to-one with the records by ``source_id``.
+    """
+    lines = [line for line in path.read_text().splitlines() if line.strip()]
+    parsed: list[dict[str, Any]] = []
+    for number, line in enumerate(lines, start=1):
+        try:
+            parsed.append(json.loads(line))
+        except json.JSONDecodeError as exc:
+            return f"line {number} of {len(lines)} does not parse ({exc})"
+    if len(parsed) != len(records):
+        return f"{len(parsed)} lines for {len(records)} records"
+    want = [r["source_id"] for r in records]
+    got = [r.get("source_id") for r in parsed]
+    if got != want:
+        return "source_id order or contents differ from the scored records"
+    return None
+
+
 def summarise(records: list[dict[str, Any]]) -> dict[str, Any]:
     """Aggregate per condition: failure rates, Q distribution, field counts."""
     by_condition: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
@@ -524,6 +546,22 @@ async def run(args: argparse.Namespace) -> int:
             handle.flush()
             if index % 25 == 0 or index == len(tasks):
                 logger.info("scored %d/%d", index, len(tasks))
+
+    # The in-memory list is authoritative; records.jsonl is a derived artifact. On
+    # 2026-11-21 a 4B run produced a file with all 394 records intact plus one extra,
+    # front-truncated line, which made a plain `for line in open(...)` reader raise
+    # halfway through an analysis. The mechanism was never identified, so verify the
+    # file against what we meant to write instead of trusting it: a torn line that
+    # nobody checks is worse than one that stops the run.
+    integrity = _verify_records_file(records_path, records)
+    if integrity is not None:
+        logger.error("records.jsonl integrity: %s -- rewriting from memory", integrity)
+        with records_path.open("w") as handle:
+            for record in records:
+                handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+        again = _verify_records_file(records_path, records)
+        if again is not None:
+            raise RuntimeError(f"records.jsonl still corrupt after rewrite: {again}")
 
     summary = summarise(records)
     summary["run"] = {

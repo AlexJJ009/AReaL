@@ -445,3 +445,49 @@ def test_retry_temperature_of_zero_is_refused(tmp_path):
         ]
     )
     assert code == 2
+
+
+def test_verify_records_file_accepts_a_faithful_file(tmp_path):
+    """Test that a file matching the scored records reports no problem."""
+    # Arrange
+    from scripts.tau2.selfcheck_offline import _verify_records_file
+
+    records = [{"source_id": "a", "q": 1.0}, {"source_id": "b", "q": 0.25}]
+    path = tmp_path / "records.jsonl"
+    path.write_text("".join(json.dumps(r) + "\n" for r in records))
+    # Act / Assert
+    assert _verify_records_file(path, records) is None
+
+
+def test_verify_records_file_catches_a_torn_line(tmp_path):
+    """Test that an unparseable extra line is reported, not ignored.
+
+    This is the 2026-11-21 failure: every record present, plus one front-truncated
+    line that made a plain line-by-line reader raise mid-analysis.
+    """
+    # Arrange
+    from scripts.tau2.selfcheck_offline import _verify_records_file
+
+    records = [{"source_id": "a", "q": 1.0}]
+    path = tmp_path / "records.jsonl"
+    path.write_text(json.dumps(records[0]) + '\n, "elapsed_s": 1.0}\n')
+    # Act
+    problem = _verify_records_file(path, records)
+    # Assert
+    assert problem is not None
+    assert "does not parse" in problem
+
+
+def test_verify_records_file_catches_a_dropped_record(tmp_path):
+    """Test that a file missing a record is reported even when every line parses."""
+    # Arrange
+    from scripts.tau2.selfcheck_offline import _verify_records_file
+
+    records = [{"source_id": "a"}, {"source_id": "b"}]
+    path = tmp_path / "records.jsonl"
+    path.write_text(json.dumps(records[0]) + "\n")
+    # Act
+    problem = _verify_records_file(path, records)
+    # Assert
+    assert problem is not None
+    assert "1 lines for 2 records" in problem
