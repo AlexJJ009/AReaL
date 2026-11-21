@@ -4,7 +4,22 @@
 
 .. math::
 
-    \\omega_i = \\operatorname{stopgrad}(Q_i),\\qquad Q_i \\in \\{1, 0.8, 0.5, 0.25\\}
+    \\omega_i = \\begin{cases}
+      1.0, & R_i = 1 \\\\
+      \\operatorname{stopgrad}(Q_i), & R_i = 0
+    \\end{cases}
+    \\qquad Q_i \\in \\{1, 0.8, 0.5, 0.25\\}
+
+The reward gate only removes an unverifiable external penalty from a trajectory
+that already failed; a successful trajectory keeps its full gradient whatever
+the self-check said. It exists because the self-check misattributes: on the
+2026-11-20 run, 27% of the trajectories the 27B scorer downweighted had
+``reward == 1``, against a 31% base rate, so downweighting was close to
+independent of task outcome, and 22-25% of the ``confirmed`` + ``disrupted``
+events -- events that assert the task *was* disrupted -- sat on trajectories the
+benchmark scored as a full success. Gating on :math:`R_i` costs nothing at
+rollout time and bounds the damage to the half of the batch where a false
+downweight cannot suppress a correct behaviour.
 
 and the weighted actor loss keeps every token term of the baseline, moving
 ``omega_i`` outside the inner sum while the denominator still counts the
@@ -45,20 +60,33 @@ __all__ = ["compute_omega_weights", "apply_omega_to_advantages"]
 
 def compute_omega_weights(
     scores: torch.Tensor,
+    rewards: torch.Tensor | None = None,
     coeff: float = 1.0,
+    success_threshold: float = 1.0 - 1e-6,
 ) -> torch.Tensor:
-    """Compute ``omega_i = coeff * clamp(Q_i, 0, 1)``, detached.
+    """Compute ``omega_i``, reward-gated and detached.
+
+    ``omega_i = coeff`` where the trajectory succeeded, and
+    ``coeff * clamp(Q_i, 0, 1)`` where it did not.
 
     Args:
         scores: Quality scores ``Q_i``, shape ``[batch_size]``.
+        rewards: Trajectory rewards ``R_i``, shape ``[batch_size]``. A
+            trajectory with ``R_i >= success_threshold`` keeps ``omega_i =
+            coeff`` regardless of its score. ``None`` disables the gate and
+            restores the ungated weighting, which is what the pre-experiments
+            measured; pass the rewards for training.
         coeff: Scalar multiplied into every weight.
+        success_threshold: What counts as success. The default matches tau2's
+            own ``is_successful`` tolerance rather than testing ``== 1.0``, so a
+            float that is one to within rounding is not treated as a failure.
 
     Returns:
         Float32 weights of shape ``[batch_size]`` on the device of *scores*,
         detached from the graph.
 
     Raises:
-        ValueError: On shape or dtype violations, or non-finite scores.
+        ValueError: On shape or dtype violations, or non-finite scores/rewards.
     """
     if scores.ndim != 1:
         raise ValueError(
@@ -77,7 +105,22 @@ def compute_omega_weights(
             "Q_i outside [0, 1] detected and clamped; check the scoring pipeline"
         )
 
-    return (coeff * scores.float().clamp(min=0.0, max=1.0)).detach()
+    weights = coeff * scores.float().clamp(min=0.0, max=1.0)
+
+    if rewards is not None:
+        if rewards.shape != scores.shape:
+            raise ValueError(
+                f"rewards must match scores {tuple(scores.shape)}, got "
+                f"{tuple(rewards.shape)}"
+            )
+        if not torch.isfinite(rewards).all():
+            raise ValueError("rewards must be finite")
+        succeeded = rewards.float() >= success_threshold
+        weights = torch.where(
+            succeeded, torch.full_like(weights, float(coeff)), weights
+        )
+
+    return weights.detach()
 
 
 def apply_omega_to_advantages(

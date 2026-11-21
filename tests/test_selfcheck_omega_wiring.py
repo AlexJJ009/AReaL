@@ -168,3 +168,89 @@ def test_padding_sequences_get_zero_omega():
     zero_filled = source.split('dummy["is_padding"]')[1].split("physical.append")[0]
     assert '"selfcheck_weight"' in zero_filled
     assert '"user_reliability_weight"' in zero_filled
+
+
+# --- reward gate -----------------------------------------------------------
+# omega_i = 1.0 when R_i = 1, stopgrad(Q_i) when R_i = 0. The gate exists because
+# the 2026-11-20 run downweighted reward-1.0 trajectories at 27% against a 31%
+# base rate, i.e. almost independently of whether the task actually failed.
+
+
+def test_compute_omega_weights_spares_successful_trajectories():
+    """Test that a successful trajectory keeps omega=1 despite a low Q."""
+    # Arrange
+    scores = torch.tensor([0.25, 0.25, 0.5, 1.0])
+    rewards = torch.tensor([1.0, 0.0, 1.0, 0.0])
+    # Act
+    omega = compute_omega_weights(scores, rewards=rewards)
+    # Assert
+    torch.testing.assert_close(
+        omega, torch.tensor([1.0, 0.25, 1.0, 1.0]), rtol=0, atol=0
+    )
+
+
+def test_compute_omega_weights_without_rewards_is_ungated():
+    """Test that omitting rewards reproduces the weighting the pre-experiments used."""
+    # Arrange
+    scores = torch.tensor([0.25, 0.5, 1.0])
+    # Act
+    omega = compute_omega_weights(scores)
+    # Assert
+    torch.testing.assert_close(omega, scores, rtol=0, atol=0)
+
+
+def test_compute_omega_weights_tolerates_float_rounding_in_the_reward():
+    """Test that a reward that is 1.0 to within rounding counts as success."""
+    # Arrange
+    scores = torch.tensor([0.25])
+    rewards = torch.tensor([1.0 - 1e-9])
+    # Act
+    omega = compute_omega_weights(scores, rewards=rewards)
+    # Assert
+    assert omega.item() == 1.0
+
+
+def test_compute_omega_weights_rejects_mismatched_rewards():
+    """Test that a reward tensor of the wrong length is refused, not broadcast."""
+    # Arrange
+    scores = torch.tensor([0.25, 0.5])
+    rewards = torch.tensor([1.0])
+    # Act / Assert
+    with pytest.raises(ValueError, match="rewards must match scores"):
+        compute_omega_weights(scores, rewards=rewards)
+
+
+def test_attach_selfcheck_weights_gates_on_reward_and_reports_the_count():
+    """Test that a successful episode is spared and counted under reward_gated."""
+    # Arrange
+    groups = [
+        {
+            "input_ids": torch.zeros(2, 4, dtype=torch.long),
+            "selfcheck_q": torch.tensor([0.25, 0.25]),
+            "rewards": torch.tensor([1.0, 0.0]),
+        }
+    ]
+    # Act
+    stats = attach_selfcheck_weights(groups)
+    # Assert
+    weights = groups[0]["selfcheck_weight"]
+    assert weights.shape == (2, 4)
+    torch.testing.assert_close(weights[:, 0], torch.tensor([1.0, 0.25]), rtol=0, atol=0)
+    assert stats["selfcheck/reward_gated"] == 1.0
+    assert stats["selfcheck/downweighted_fraction"] == 0.5
+
+
+def test_attach_selfcheck_weights_without_a_reward_column_stays_ungated():
+    """Test that a group predating the reward column is weighted by Q alone."""
+    # Arrange
+    groups = [
+        {
+            "input_ids": torch.zeros(1, 4, dtype=torch.long),
+            "selfcheck_q": torch.tensor([0.25]),
+        }
+    ]
+    # Act
+    stats = attach_selfcheck_weights(groups)
+    # Assert
+    assert groups[0]["selfcheck_weight"][0, 0].item() == 0.25
+    assert stats["selfcheck/reward_gated"] == 0.0
