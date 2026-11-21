@@ -93,6 +93,9 @@ class SelfCheckResult:
     # Human-readable reason, for the invalid-record report.
     detail: str = ""
     raw_output: str = ""
+    # Prompt rules the output broke without invalidating it. These are measured,
+    # not enforced: see the ``suspected``/``effect`` note in ``parse_self_check``.
+    compliance: tuple[str, ...] = ()
 
     @property
     def ok(self) -> bool:
@@ -204,9 +207,9 @@ def decoding_schema(variant: Variant) -> dict[str, Any]:
     Constrained decoding can only guarantee *shape*: the top level is an
     object, the fields are present, the enums hold, nothing extra appears.
     Everything xgrammar cannot compile is dropped here and stays enforced in
-    :func:`parse_self_check`, which remains the only gate on validity --
-    ``suspected`` implying ``effect=unclear``, the id range, and evidence being
-    non-empty and unique.
+    :func:`parse_self_check`, which remains the only gate on validity -- the id
+    range, and evidence being non-empty and unique. ``suspected`` implying
+    ``effect=unclear`` is asked for in the prompt but only recorded, not enforced.
 
     ``const`` becomes a one-value ``enum`` rather than being dropped, so the
     grammar still pins ``schema_version`` to this prompt's contract; a run
@@ -261,6 +264,8 @@ def parse_self_check(
 
     if variant == "full" and max_message_id is None:
         raise ValueError("max_message_id is required for the full variant")
+
+    compliance: list[str] = []
 
     text = output.strip()
     if not text:
@@ -323,12 +328,18 @@ def parse_self_check(
                 )
         if not isinstance(raw["reason"], str) or not raw["reason"].strip():
             return fail("schema", f"{where}.reason must be a non-empty string")
-        # The doc's conditional: a suspected event cannot claim a known effect.
+        # The prompt asks a suspected event to leave `effect` as "unclear", and the
+        # schema in the prompt states it. It is recorded, not enforced: `q(e)` returns
+        # 1.0 for a suspected event without consulting the table, so `effect` is inert
+        # here and rejecting the record would discard a well-formed report -- together
+        # with any confirmed event beside it, and the message ids that localise both --
+        # over a field that cannot change a single number. On 2026-11-20 this rule alone
+        # invalidated 32 of Qwen3-4B's 394 full-variant records, and rescuing them moved
+        # no Q. Compliance stays visible through `compliance`.
         if raw["certainty"] == "suspected" and raw["effect"] != "unclear":
-            return fail(
-                "schema",
-                f"{where}: certainty=suspected requires effect=unclear, "
-                f"got {raw['effect']!r}",
+            compliance.append(
+                f"{where}: certainty=suspected should pair with effect=unclear, "
+                f"got {raw['effect']!r}"
             )
 
         start = end = None
@@ -380,6 +391,7 @@ def parse_self_check(
         events=events,
         detail=detail,
         raw_output=output,
+        compliance=tuple(compliance),
     )
 
 

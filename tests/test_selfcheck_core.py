@@ -183,7 +183,14 @@ def test_parse_rejects_full_fields_under_lite():
     assert "unexpected" in result.detail
 
 
-def test_parse_enforces_suspected_implies_unclear_effect():
+def test_parse_records_suspected_with_a_known_effect_without_invalidating():
+    """Test that a suspected event keeps its record when it names a known effect.
+
+    q(e) returns 1.0 for suspected without consulting the table, so `effect` is
+    inert here; rejecting the record would throw away the event and its ids over a
+    field that cannot change a number.
+    """
+    # Arrange
     payload = {
         "schema_version": SCHEMA_VERSION_LITE,
         "events": [
@@ -195,9 +202,56 @@ def test_parse_enforces_suspected_implies_unclear_effect():
             }
         ],
     }
+    # Act
     result = parse_self_check(json.dumps(payload), variant="lite")
-    assert result.failure == "schema"
-    assert "effect=unclear" in result.detail
+    # Assert
+    assert result.failure == "ok"
+    assert len(result.events) == 1
+    assert result.events[0].effect == "disrupted", "the raw label must survive"
+    assert len(result.compliance) == 1
+    assert "effect=unclear" in result.compliance[0]
+
+
+def test_parse_leaves_compliance_empty_when_suspected_uses_unclear():
+    """Test that the compliant pairing records no compliance note."""
+    # Arrange
+    payload = {
+        "schema_version": SCHEMA_VERSION_LITE,
+        "events": [
+            {
+                "certainty": "suspected",
+                "verifiability": "unclear",
+                "effect": "unclear",
+                "reason": "hunch",
+            }
+        ],
+    }
+    # Act
+    result = parse_self_check(json.dumps(payload), variant="lite")
+    # Assert
+    assert result.failure == "ok"
+    assert result.compliance == ()
+
+
+def test_suspected_with_a_known_effect_still_scores_one():
+    """Test that rescuing the record does not change Q."""
+    # Arrange
+    payload = {
+        "schema_version": SCHEMA_VERSION_LITE,
+        "events": [
+            {
+                "certainty": "suspected",
+                "verifiability": "non_verifiable",
+                "effect": "disrupted",  # 0.25 if it were confirmed
+                "reason": "hunch",
+            }
+        ],
+    }
+    # Act
+    result = parse_self_check(json.dumps(payload), variant="lite")
+    # Assert
+    assert result.failure == "ok"
+    assert result_q(result) == 1.0
 
 
 def test_parse_rejects_out_of_range_message_id():
@@ -394,19 +448,30 @@ def test_decoding_schema_drops_only_what_xgrammar_refuses():
 
 
 def test_decoding_schema_still_rejected_by_the_parser_when_the_rule_is_broken():
-    """What the grammar cannot express is still enforced downstream."""
+    """What the grammar cannot express is still enforced downstream.
+
+    The grammar cannot require a non-empty, duplicate-free evidence list, so the
+    parser has to. Unlike the suspected/effect pairing, this one is load-bearing:
+    an event with no evidence cannot be checked against the transcript at all.
+    """
+    # Arrange
     payload = {
-        "schema_version": SCHEMA_VERSION_LITE,
+        "schema_version": SCHEMA_VERSION_FULL,
         "events": [
             {
-                "certainty": "suspected",
+                "certainty": "confirmed",
                 "verifiability": "unclear",
-                "effect": "contained",  # suspected requires unclear
+                "effect": "contained",
                 "reason": "x",
+                "start_message_id": 2,
+                "end_message_id": None,
+                "evidence_message_ids": [],  # must be non-empty
             }
         ],
     }
-    result = parse_self_check(json.dumps(payload), variant="lite")
+    # Act
+    result = parse_self_check(json.dumps(payload), variant="full", max_message_id=9)
+    # Assert
     assert result.failure == "schema"
 
 

@@ -97,6 +97,12 @@ def summarise(records: list[dict[str, Any]], key) -> dict[str, Any]:
                 else None
             ),
             "failures": dict(collections.Counter(r["failure"] for r in group)),
+            # Prompt rules broken without invalidating the record. These used to be
+            # validity failures; they are measured here so demoting them cannot hide a
+            # drift in how well the model follows the prompt.
+            "compliance_violation_rate": _rate(
+                sum(1 for r in group if r.get("compliance")), len(group)
+            ),
             "first_attempt_failures": dict(
                 collections.Counter(
                     r.get("first_attempt_failure", r["failure"]) for r in group

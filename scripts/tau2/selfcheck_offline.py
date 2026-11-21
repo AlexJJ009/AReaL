@@ -303,6 +303,7 @@ def _record(
 ) -> dict[str, Any]:
     if failure_override is not None:
         failure, events, q, parsed_detail = failure_override, [], 1.0, detail
+        compliance: tuple[str, ...] = ()
     else:
         result = parse_self_check(
             output,
@@ -313,6 +314,7 @@ def _record(
         events = [dataclasses.asdict(e) for e in result.events]
         q = result_q(result)
         parsed_detail = result.detail
+        compliance = result.compliance
 
     return {
         "source_id": trajectory.source_id,
@@ -325,6 +327,8 @@ def _record(
         "variant": variant,
         "failure": failure,
         "detail": parsed_detail,
+        # Prompt rules the output broke without being invalid; see parse_self_check.
+        "compliance": list(compliance),
         "q": q,
         "omega": q,
         "events": events,
