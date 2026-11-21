@@ -39,7 +39,27 @@ __all__ = [
     "to_openai_messages",
     "load_simulations",
     "load_areal_attempt",
+    "format_user_script",
 ]
+
+# Keys of a tau2 task that prompt 4.3 is allowed to show the judge.
+#
+# Only `user_scenario`: the instructions the user simulator itself received.
+# Two neighbouring fields are deliberately withheld, because showing them would
+# hand the judge the answer instead of the user's intent:
+#
+# `description.purpose` states the point of the test ("Testing that agent
+# refuses to proceed with a cancellation that is not allowed"), and
+# `evaluation_criteria` carries the gold actions and nl_assertions. AutoForge's
+# masking judge (arXiv 2512.22857, Appendix A.1) receives the user's intent and
+# the conversation and no gold actions; including either field here would make
+# our numbers incomparable to that design and unreachable at training time.
+_SCRIPT_SECTIONS: tuple[tuple[str, str], ...] = (
+    ("reason_for_call", "Why the user is calling"),
+    ("known_info", "What the user knows"),
+    ("unknown_info", "What the user does not know"),
+    ("task_instructions", "How the user was told to behave"),
+)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -157,8 +177,35 @@ def to_openai_messages(raw_messages: list[dict[str, Any]]) -> list[dict[str, Any
     return out
 
 
+def format_user_script(user_scenario: dict[str, Any] | None) -> str | None:
+    """Render a tau2 ``user_scenario`` as the script block of prompt 4.3.
+
+    Returns None when the scenario is absent or carries no usable section, so
+    the caller can skip or fail rather than send an empty script.
+    """
+    if not isinstance(user_scenario, dict):
+        return None
+    blocks: list[str] = []
+    persona = user_scenario.get("persona")
+    if isinstance(persona, str) and persona.strip():
+        blocks.append(f"Persona: {persona.strip()}")
+    instructions = user_scenario.get("instructions")
+    if isinstance(instructions, dict):
+        for key, label in _SCRIPT_SECTIONS:
+            value = instructions.get(key)
+            if isinstance(value, str) and value.strip():
+                blocks.append(f"{label}: {value.strip()}")
+    if not blocks:
+        return None
+    return "\n".join(blocks)
+
+
 def _simulation_to_trajectory(
-    sim: dict[str, Any], *, path: Path, extra: dict[str, Any]
+    sim: dict[str, Any],
+    *,
+    path: Path,
+    extra: dict[str, Any],
+    scenarios: dict[str, Any] | None = None,
 ) -> NormalizedTrajectory:
     raw_messages = sim.get("messages") or []
     messages, positional = normalize_messages(raw_messages)
@@ -179,6 +226,9 @@ def _simulation_to_trajectory(
             "simulation_id": sim.get("id"),
             "seed": sim.get("seed"),
             "noise_injections": sim.get("noise_injections"),
+            # None when the file has no `tasks` list or no task with this id;
+            # prompt 4.3 then has nothing to compare against and must not run.
+            "user_scenario": (scenarios or {}).get(str(task_id)),
             **extra,
         },
     )
@@ -199,11 +249,26 @@ def load_simulations(
     if not isinstance(simulations, list):
         raise ValueError(f"{path} has no 'simulations' list")
 
+    # `tasks` holds the un-noised scenario: on the 2026-11-21 AgentNoiseBench
+    # runs it is byte-identical across all 12 conditions of a domain, because the
+    # user noise is applied to the user simulator's system prompt
+    # (`info.user_info.global_simulation_guidelines`) and never written back to
+    # the task. Attaching it therefore leaks no condition label.
+    scenarios = {
+        str(task["id"]): task.get("user_scenario")
+        for task in (payload.get("tasks") or [])
+        if isinstance(task, dict) and task.get("id") is not None
+    }
+
     out: list[NormalizedTrajectory] = []
     for sim in simulations:
         if not sim.get("messages"):
             continue
-        out.append(_simulation_to_trajectory(sim, path=path, extra=extra or {}))
+        out.append(
+            _simulation_to_trajectory(
+                sim, path=path, extra=extra or {}, scenarios=scenarios
+            )
+        )
     return out
 
 

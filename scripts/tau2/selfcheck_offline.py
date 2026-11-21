@@ -57,6 +57,7 @@ from typing import Any
 
 from examples.tau2.selfcheck import (
     NormalizedTrajectory,
+    format_user_script,
     load_simulations,
     to_openai_messages,
 )
@@ -67,8 +68,13 @@ from areal.selfcheck import (
     render_transcript,
     result_q,
 )
-from areal.selfcheck.prompt import build_instruction
-from areal.selfcheck.schema import decoding_schema
+from areal.selfcheck.prompt import (
+    PROMPT_VERSIONS,
+    ROLE_TAG_VERSIONS,
+    SCRIPT_VERSIONS,
+    build_instruction,
+)
+from areal.selfcheck.schema import DEFAULT_PROMPT_VERSION, decoding_schema
 from areal.utils import logging
 
 logger = logging.getLogger("SelfCheckOffline")
@@ -147,19 +153,47 @@ def episode_context(domain: str) -> EpisodeContext:
     return context
 
 
+def user_script_for(trajectory: NormalizedTrajectory, version: str) -> str | None:
+    """The script block for a script-carrying prompt version, or None.
+
+    Raises:
+        ValueError: If the version needs a script and this trajectory has none.
+            Falling back to the script-free wording would put two different
+            prompts in one records.jsonl with nothing left to tell them apart.
+    """
+    if version not in SCRIPT_VERSIONS:
+        return None
+    script = format_user_script(trajectory.meta.get("user_scenario"))
+    if not script:
+        raise ValueError(
+            f"prompt version {version} needs the user script, but "
+            f"{trajectory.source_id} carries no usable user_scenario "
+            f"(its source file may have no 'tasks' list)"
+        )
+    return script
+
+
 def build_request(
     trajectory: NormalizedTrajectory,
     *,
     variant: str,
     language: str,
     domain: str | None,
+    version: str = DEFAULT_PROMPT_VERSION,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]] | None, int]:
     """Build ``(messages, tools, max_message_id)`` for one trajectory."""
     top_id = max_message_id(trajectory.messages)
+    script = user_script_for(trajectory, version)
 
     if variant == "full":
         instruction = build_instruction(
-            "full", language, transcript=render_transcript(trajectory.messages)
+            "full",
+            language,
+            transcript=render_transcript(
+                trajectory.messages, role_tags=version in ROLE_TAG_VERSIONS
+            ),
+            version=version,
+            user_script=script,
         )
         return [{"role": "user", "content": instruction}], None, top_id
 
@@ -173,7 +207,14 @@ def build_request(
         {"role": "system", "content": context.system_prompt}
     ]
     messages.extend(to_openai_messages(trajectory.raw_messages))
-    messages.append({"role": "user", "content": build_instruction("lite", language)})
+    messages.append(
+        {
+            "role": "user",
+            "content": build_instruction(
+                "lite", language, version=version, user_script=script
+            ),
+        }
+    )
     return messages, context.tools, top_id
 
 
@@ -185,6 +226,7 @@ async def score_one(
     language: str,
     domain: str | None,
     model: str,
+    version: str = DEFAULT_PROMPT_VERSION,
     temperature: float,
     max_tokens: int,
     semaphore: asyncio.Semaphore,
@@ -201,7 +243,11 @@ async def score_one(
     failure and the rejection loop would be a no-op.
     """
     messages, tools, top_id = build_request(
-        trajectory, variant=variant, language=language, domain=domain
+        trajectory,
+        variant=variant,
+        language=language,
+        domain=domain,
+        version=version,
     )
     base: dict[str, Any] = {
         "model": model,
@@ -215,7 +261,7 @@ async def score_one(
             "type": "json_schema",
             "json_schema": {
                 "name": f"selfcheck_{variant}",
-                "schema": decoding_schema(variant),  # type: ignore[arg-type]
+                "schema": decoding_schema(variant, version),  # type: ignore[arg-type]
             },
         }
 
@@ -239,6 +285,7 @@ async def score_one(
                 record = _record(
                     trajectory,
                     variant=variant,
+                    version=version,
                     top_id=top_id,
                     output="",
                     failure_override="request_error",
@@ -264,6 +311,7 @@ async def score_one(
         record = _record(
             trajectory,
             variant=variant,
+            version=version,
             top_id=top_id,
             output=output,
             elapsed=time.monotonic() - started,
@@ -293,6 +341,7 @@ def _record(
     *,
     variant: str,
     top_id: int,
+    version: str = DEFAULT_PROMPT_VERSION,
     output: str,
     elapsed: float,
     failure_override: str | None = None,
@@ -309,6 +358,7 @@ def _record(
             output,
             variant=variant,  # type: ignore[arg-type]
             max_message_id=top_id if variant == "full" else None,
+            version=version,
         )
         failure = result.failure
         events = [dataclasses.asdict(e) for e in result.events]
@@ -325,6 +375,7 @@ def _record(
         "max_message_id": top_id,
         "positional_ids": trajectory.positional_ids,
         "variant": variant,
+        "prompt_version": version,
         "failure": failure,
         "detail": parsed_detail,
         # Prompt rules the output broke without being invalid; see parse_self_check.
@@ -422,6 +473,7 @@ def dry_run(
             messages, tools, top_id = build_request(
                 trajectory,
                 variant=args.variant,
+                version=args.prompt_version,
                 language=args.language,
                 domain=args.domain or trajectory.meta.get("domain"),
             )
@@ -433,6 +485,7 @@ def dry_run(
                         "source_id": trajectory.source_id,
                         "meta": trajectory.meta,
                         "variant": args.variant,
+                        "prompt_version": args.prompt_version,
                         "max_message_id": top_id,
                         "n_messages": len(messages),
                         "n_tools": len(tools or []),
@@ -524,6 +577,7 @@ async def run(args: argparse.Namespace) -> int:
             client,
             trajectory,
             variant=args.variant,
+            version=args.prompt_version,
             language=args.language,
             domain=args.domain or trajectory.meta.get("domain"),
             model=args.model,
@@ -566,6 +620,7 @@ async def run(args: argparse.Namespace) -> int:
     summary = summarise(records)
     summary["run"] = {
         "variant": args.variant,
+        "prompt_version": args.prompt_version,
         "language": args.language,
         "model": args.model,
         "base_url": args.base_url,
@@ -605,6 +660,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="results.json paths or globs (tau2 or AgentNoiseBench shape)",
     )
     parser.add_argument("--variant", choices=("full", "lite"), required=True)
+    parser.add_argument(
+        "--prompt-version",
+        choices=PROMPT_VERSIONS,
+        default="4.1",
+        help=(
+            "Prompt version. 4.1 is the frozen original; 4.2 adds the "
+            "tool-error exclusion and the tightened non_verifiable rule; 4.3 "
+            "additionally shows the model the user's script, which requires the "
+            "source file to carry a 'tasks' list."
+        ),
+    )
     parser.add_argument("--language", choices=("en", "zh"), default="en")
     parser.add_argument("--model", help="required unless --dry-run")
     parser.add_argument("--base-url", help="required unless --dry-run")

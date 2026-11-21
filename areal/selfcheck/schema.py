@@ -34,6 +34,9 @@ from typing import Any, Literal
 __all__ = [
     "SCHEMA_VERSION_FULL",
     "SCHEMA_VERSION_LITE",
+    "PROMPT_VERSIONS",
+    "DEFAULT_PROMPT_VERSION",
+    "schema_version",
     "decoding_schema",
     "CERTAINTY_VALUES",
     "VERIFIABILITY_VALUES",
@@ -45,8 +48,27 @@ __all__ = [
     "parse_self_check",
 ]
 
+# Prompt versions share one field set: 4.2 and 4.3 revise the *instructions*
+# (a tool-error exclusion, a tighter non_verifiable definition, and in 4.3 the
+# user script), never the scoring dimensions, so `json_schema` differs between
+# them only in the `schema_version` const. The const still has to move, because
+# it is what pins a record to the prompt that produced it -- without it a
+# records.jsonl from two versions is unsortable after the fact.
+PROMPT_VERSIONS: tuple[str, ...] = ("4.1", "4.2", "4.3")
+DEFAULT_PROMPT_VERSION = "4.1"
+
 SCHEMA_VERSION_FULL = "4.1"
 SCHEMA_VERSION_LITE = "4.1-lite"
+
+
+def schema_version(variant: Variant, version: str = DEFAULT_PROMPT_VERSION) -> str:
+    """The ``schema_version`` string a record must carry."""
+    if version not in PROMPT_VERSIONS:
+        raise ValueError(f"version must be one of {PROMPT_VERSIONS}, got {version!r}")
+    if variant not in ("full", "lite"):
+        raise ValueError(f"variant must be 'full' or 'lite', got {variant!r}")
+    return version if variant == "full" else f"{version}-lite"
+
 
 CERTAINTY_VALUES: tuple[str, ...] = ("confirmed", "suspected")
 VERIFIABILITY_VALUES: tuple[str, ...] = ("verifiable", "non_verifiable", "unclear")
@@ -102,10 +124,13 @@ class SelfCheckResult:
         return self.failure == "ok"
 
 
-def json_schema(variant: Variant) -> dict[str, Any]:
+def json_schema(
+    variant: Variant, version: str = DEFAULT_PROMPT_VERSION
+) -> dict[str, Any]:
     """Return the JSON Schema object injected into the prompt as JSON_SCHEMA."""
     if variant not in ("full", "lite"):
         raise ValueError(f"variant must be 'full' or 'lite', got {variant!r}")
+    expected = schema_version(variant, version)
 
     properties: dict[str, Any] = {
         "certainty": {"enum": list(CERTAINTY_VALUES)},
@@ -146,11 +171,7 @@ def json_schema(variant: Variant) -> dict[str, Any]:
         "additionalProperties": False,
         "required": ["schema_version", "events"],
         "properties": {
-            "schema_version": {
-                "const": (
-                    SCHEMA_VERSION_FULL if variant == "full" else SCHEMA_VERSION_LITE
-                )
-            },
+            "schema_version": {"const": expected},
             "events": {
                 "type": "array",
                 "items": {
@@ -201,7 +222,9 @@ def _drop_unsupported(node: Any) -> Any:
     return node
 
 
-def decoding_schema(variant: Variant) -> dict[str, Any]:
+def decoding_schema(
+    variant: Variant, version: str = DEFAULT_PROMPT_VERSION
+) -> dict[str, Any]:
     """The grammar-compilable subset of :func:`json_schema`.
 
     Constrained decoding can only guarantee *shape*: the top level is an
@@ -215,9 +238,9 @@ def decoding_schema(variant: Variant) -> dict[str, Any]:
     grammar still pins ``schema_version`` to this prompt's contract; a run
     cannot silently answer with the previous version's string.
     """
-    schema = _drop_unsupported(json_schema(variant))
-    version = schema["properties"]["schema_version"].pop("const")
-    schema["properties"]["schema_version"] = {"enum": [version]}
+    schema = _drop_unsupported(json_schema(variant, version))
+    pinned = schema["properties"]["schema_version"].pop("const")
+    schema["properties"]["schema_version"] = {"enum": [pinned]}
     return schema
 
 
@@ -245,6 +268,7 @@ def parse_self_check(
     variant: Variant,
     *,
     max_message_id: int | None = None,
+    version: str = DEFAULT_PROMPT_VERSION,
 ) -> SelfCheckResult:
     """Parse and validate one self-check output.
 
@@ -253,6 +277,7 @@ def parse_self_check(
         variant: ``"full"`` or ``"lite"``.
         max_message_id: Largest valid ``[#n]``.  Required for the full variant;
             ids outside ``1..max_message_id`` are rejected as ``message_id``.
+        version: Prompt version whose ``schema_version`` the record must carry.
 
     Returns:
         A :class:`SelfCheckResult`.  ``failure`` is ``"ok"`` only when every
@@ -289,7 +314,7 @@ def parse_self_check(
             "schema", f"top level must be an object, got {type(payload).__name__}"
         )
 
-    expected_version = SCHEMA_VERSION_FULL if variant == "full" else SCHEMA_VERSION_LITE
+    expected_version = schema_version(variant, version)
     extra = set(payload) - {"schema_version", "events"}
     if extra:
         return fail("schema", f"unexpected top-level keys: {sorted(extra)}")
@@ -303,8 +328,9 @@ def parse_self_check(
     if not isinstance(raw_events, list):
         return fail("schema", "events must be an array")
 
-    allowed = set(json_schema(variant)["properties"]["events"]["items"]["properties"])
-    required = set(json_schema(variant)["properties"]["events"]["items"]["required"])
+    items = json_schema(variant, version)["properties"]["events"]["items"]
+    allowed = set(items["properties"])
+    required = set(items["required"])
 
     events: list[SelfCheckEvent] = []
     for idx, raw in enumerate(raw_events):

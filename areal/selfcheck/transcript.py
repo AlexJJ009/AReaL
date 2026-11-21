@@ -62,8 +62,19 @@ def _format_arguments(arguments: dict[str, Any] | str) -> str:
     return json.dumps(arguments, ensure_ascii=False, sort_keys=True)
 
 
-def render_transcript(messages: list[Message]) -> str:
+def render_transcript(messages: list[Message], *, role_tags: bool = False) -> str:
     """Render messages as ``[#n] role: ...`` lines.
+
+    Args:
+        messages: The transcript, with strictly increasing ids.
+        role_tags: Prompt 4.2+ rendering: upper-case role tags and ``TOOL_RESULT``
+            in place of ``tool``.  The case study of 2026-11-21 found the 4.1
+            lower-case ``tool`` tag was read correctly -- the misattribution of
+            tool failures to the user came from the prompt, not the renderer --
+            so this is margin, not a bug fix.  ``TOOL_RESULT`` carries the one
+            part that is more than cosmetic: the word says the line is a return
+            value rather than a speaker.  Default stays False so a 4.1 record
+            remains reproducible by construction.
 
     Raises:
         ValueError: If ids are not strictly increasing, which would make an id
@@ -84,13 +95,15 @@ def render_transcript(messages: list[Message]) -> str:
         if message.role == "tool":
             name = f" {message.tool_name}" if message.tool_name else ""
             ref = f" for {message.tool_call_id}" if message.tool_call_id else ""
-            lines.append(f"{tag} tool{name}{ref}: {content}")
+            head = "TOOL_RESULT" if role_tags else "tool"
+            lines.append(f"{tag} {head}{name}{ref}: {content}")
             continue
 
+        label = message.role.upper() if role_tags else message.role
         if content:
-            lines.append(f"{tag} {message.role}: {content}")
+            lines.append(f"{tag} {label}: {content}")
         else:
-            lines.append(f"{tag} {message.role}:")
+            lines.append(f"{tag} {label}:")
         for call in message.tool_calls:
             suffix = f" [id={call.call_id}]" if call.call_id else ""
             lines.append(
