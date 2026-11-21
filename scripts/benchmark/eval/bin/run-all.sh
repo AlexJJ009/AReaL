@@ -4,14 +4,17 @@
 #
 # Usage: run-all.sh <profile> [alias]
 # Env knobs (defaults in brackets):
-#   TAU2_DOMAINS [airline retail telecom:114]  TAU2_TASKS [all]  TAU2_TRIALS [4]  TAU2_CONC [64]
-#   NB_DOMAINS   [airline retail telecom]      NB_TASKS   [15]   NB_TRIALS   [1]  NB_CONC   [15]
+#   TAU2_DOMAINS [airline retail telecom]  TAU2_TASKS [all]  TAU2_TRIALS [4]  TAU2_CONC [64]
+#   NB_DOMAINS   [airline retail telecom]  NB_TASKS   [15]   NB_TRIALS   [1]  NB_CONC   [15]
 #   NB_PARALLEL [8]   the number of noise conditions in flight at once
+#   TASK_SPLIT  [base]  the split_tasks.json key each domain is restricted to; empty = whole set
 #
 # A domain may carry its own task count as <domain>:<n>, which overrides TAU2_TASKS/NB_TASKS for it.
-# telecom defaults to 114 because this data package ships the full generated telecom pool (2285
-# tasks), while the official protocol's telecom split is 114; 114 here is a size match, the first
-# 114 tasks of the pool, not the official subset.
+# TASK_SPLIT defaults to the official `base` split. It is a no-op for airline and retail, whose
+# default task sets already are their base splits (50 and 114). It matters for telecom: this data
+# package ships the full generated pool (2285 tasks), whose first 114 -- what the old
+# `telecom:114` default took -- are all [mobile_data_issue] and overlap the official 114-task base
+# by 16, so no telecom number taken that way is comparable to a published one.
 #
 # The endpoint and the served name come from the serve profile itself (serve.env + profiles/<p>.env),
 # so the evaluation cannot be pointed at a different model than the one running. Every model call --
@@ -30,7 +33,8 @@ eval "$(PROFILE=$PROFILE bash -c '. "$0/serve.env"; printf "SGLANG_MODEL=%q\nGAT
 export SGLANG_MODEL MODEL_ALIAS=$ALIAS
 export SGLANG_ENDPOINT=${SGLANG_ENDPOINT:-http://127.0.0.1:$GATEWAY_PORT}
 
-TAU2_DOMAINS=${TAU2_DOMAINS:-airline retail telecom:114}
+export TASK_SPLIT=${TASK_SPLIT-base}
+TAU2_DOMAINS=${TAU2_DOMAINS:-airline retail telecom}
 TAU2_TASKS=${TAU2_TASKS:-all} TAU2_TRIALS=${TAU2_TRIALS:-4} TAU2_CONC=${TAU2_CONC:-64}
 NB_DOMAINS=${NB_DOMAINS:-airline retail telecom}
 NB_TASKS=${NB_TASKS:-15} NB_TRIALS=${NB_TRIALS:-1} NB_CONC=${NB_CONC:-15}
