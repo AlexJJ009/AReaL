@@ -97,3 +97,114 @@ def test_exact_runner_overrides_load_synthetic_config_without_source_write(
         is False
     )
     assert loaded.econfig.nl_judge_llm == "deepseek-v4-1-flash-261017"
+
+
+def test_policy_url_and_explicit_ports_are_mutually_exclusive(tmp_path):
+    """Attaching to a running server and launching one are different modes."""
+    argv = [
+        "--config",
+        "unused",
+        "--model-path",
+        "unused",
+        "--output-root",
+        str(tmp_path),
+    ]
+    args = tau2_evaluate.parse_args([*argv, "--policy-url", "http://127.0.0.1:30001"])
+    assert args.policy_url == "http://127.0.0.1:30001"
+    assert args.policy_port is None
+    with pytest.raises(SystemExit):
+        tau2_evaluate.parse_args(
+            [
+                *argv,
+                "--policy-url",
+                "http://127.0.0.1:30001",
+                "--policy-port",
+                "21000",
+                "--policy-nccl-port",
+                "21001",
+            ]
+        )
+
+
+def _attach_model_info(monkeypatch, served: str):
+    """Stub the health wait and /get_model_info of an already-running server."""
+    import urllib.request
+
+    monkeypatch.setattr(tau2_evaluate, "wait_http", Mock())
+    response = Mock()
+    response.read.return_value = json.dumps({"model_path": served}).encode()
+    response.__enter__ = Mock(return_value=response)
+    response.__exit__ = Mock(return_value=False)
+    opener = Mock()
+    opener.open.return_value = response
+    monkeypatch.setattr(urllib.request, "build_opener", Mock(return_value=opener))
+    return opener
+
+
+def test_attached_policy_server_is_used_and_never_terminated(monkeypatch, tmp_path):
+    """A server we did not start is addressed as-is and left running."""
+    model = tmp_path / "Qwen3-4B"
+    model.mkdir()
+    _attach_model_info(monkeypatch, str(model))
+    launch = Mock()
+    monkeypatch.setattr(tau2_evaluate.SGLangBackend, "launch_server", launch)
+
+    with tau2_evaluate.policy_server(
+        {"model_path": str(model)},
+        port=None,
+        nccl_port=None,
+        timeout=10,
+        attach_url="http://127.0.0.1:30001",
+        model_path=str(model),
+    ) as infos:
+        assert [(i.host, i.port, i.process) for i in infos] == [
+            ("127.0.0.1", 30001, None)
+        ]
+    launch.assert_not_called()
+
+
+def test_attached_policy_server_serving_other_weights_is_refused(monkeypatch, tmp_path):
+    """A mislabelled evaluation is the failure attaching must not produce."""
+    asked = tmp_path / "Qwen3-4B"
+    asked.mkdir()
+    serving = tmp_path / "Qwen3.8-27B"
+    serving.mkdir()
+    _attach_model_info(monkeypatch, str(serving))
+
+    with pytest.raises(ValueError, match="mislabel"):
+        with tau2_evaluate.policy_server(
+            {"model_path": str(asked)},
+            port=None,
+            nccl_port=None,
+            timeout=10,
+            attach_url="http://127.0.0.1:30001",
+            model_path=str(asked),
+        ):
+            pass
+
+
+@pytest.mark.parametrize("url", ["127.0.0.1:30001", "http://127.0.0.1", "ftp://h:1"])
+def test_malformed_policy_url_is_rejected_before_any_request(monkeypatch, url):
+    """A URL without a scheme, host and port cannot address a server."""
+    monkeypatch.setattr(tau2_evaluate, "wait_http", Mock())
+    with pytest.raises(ValueError, match="scheme://host:port"):
+        with tau2_evaluate.policy_server(
+            {}, port=None, nccl_port=None, timeout=10, attach_url=url, model_path="m"
+        ):
+            pass
+
+
+def test_wait_http_tolerates_a_server_it_does_not_own(monkeypatch):
+    """Polling an unowned server must not dereference a missing process."""
+    opener = Mock()
+    response = Mock()
+    response.status = 200
+    response.read.return_value = b"{}"
+    response.__enter__ = Mock(return_value=response)
+    response.__exit__ = Mock(return_value=False)
+    opener.open.return_value = response
+    monkeypatch.setattr(
+        runner.urllib.request, "build_opener", Mock(return_value=opener)
+    )
+
+    runner.wait_http("http://127.0.0.1:30001/health", None, timeout=5)

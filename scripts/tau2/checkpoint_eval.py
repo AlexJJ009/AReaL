@@ -800,7 +800,7 @@ def process_env(plan: dict[str, Any], gpu: int) -> dict[str, str]:
 
 def wait_http(
     url: str,
-    process: subprocess.Popen,
+    process: subprocess.Popen | None,
     *,
     timeout: float,
     stopped: threading.Event | None = None,
@@ -809,7 +809,11 @@ def wait_http(
     deadline = time.monotonic() + timeout
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     while time.monotonic() < deadline:
-        if (stopped and stopped.is_set()) or process.poll() is not None:
+        # `process is None` means somebody else owns the server, so its liveness is
+        # not ours to read; the deadline is then the only way out of this loop.
+        if (stopped and stopped.is_set()) or (
+            process is not None and process.poll() is not None
+        ):
             raise InterruptedError("Server exited or runner canceled during startup")
         try:
             with opener.open(url, timeout=2) as response:
