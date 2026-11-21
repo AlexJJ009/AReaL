@@ -61,6 +61,23 @@ areal-ssh "pueue add -- env RUN_DIR=$R bash $B/launch-eval.sh qwen3-4b"
   NoiseBench reads is generated into `$RUN_DIR` at mode 0600 because it embeds that
   bearer token -- it is a run artifact and never belongs in the repository.
 
+## Optional: the official task split
+
+`TASK_SPLIT=<key>` on either runner restricts the run to the ids the domain's
+`data/tau2/domains/<domain>/split_tasks.json` lists under that key, passed to tau2 as
+`--task-ids`. It composes with the positional task count: tau2 filters to the split
+first and then takes the first *N*.
+
+Only telecom needs it. A domain's default task set already **is** its official `base`
+split for airline (50 tasks) and retail (114), so `TASK_SPLIT=base` is a no-op there and
+earlier runs stay comparable. Telecom's default task set is the 2285-task pool instead,
+of which the first 114 -- what `--num-tasks 114` would have taken -- are all
+`[mobile_data_issue]` and overlap the official base by 16. `TASK_SPLIT=base` is what
+makes a telecom number comparable to a published one.
+
+An unreadable split file or an unknown key exits 1 before tau2 starts, rather than
+silently running the whole pool.
+
 ## Optional: a remote user simulator
 
 Both `run-taubench.sh` and `run-noisebench.sh` can send only the **user simulator** to a

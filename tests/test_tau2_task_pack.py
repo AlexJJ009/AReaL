@@ -202,3 +202,83 @@ def test_telecom_gold_replays_user_actions_on_the_task_database(tmp_path):
         registry.get_env_constructor("telecom")().set_state(
             state.initialization_data, state.initialization_actions, []
         )
+
+
+def _write_areal_source(root, db):
+    """A two-task AReaL-tau2-data source directory, one retail task per row."""
+
+    (root / "tau2_rl_database").mkdir(parents=True)
+    rel = "tau2_rl_database/retail_0.json"
+    (root / rel).write_text(json.dumps(db), encoding="utf-8")
+    rows = [
+        {
+            "id": f"retail_{i}",
+            "db_path": rel,
+            "description": {"purpose": f"task {i}"},
+            "user_scenario": {
+                "instructions": {
+                    "domain": "retail",
+                    "reason_for_call": "ask",
+                    "task_instructions": f"Ask about order {i}.",
+                }
+            },
+            "evaluation_criteria": {"actions": []},
+        }
+        for i in (0, 1)
+    ]
+    (root / "tau2_rl_train.jsonl").write_text(
+        "".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8"
+    )
+
+
+def _build(source, decisions, out):
+    import importlib.util
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[1] / "scripts/tau2/build_areal_task_pack.py"
+    spec = importlib.util.spec_from_file_location("build_areal_task_pack", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.build(source, decisions, out)
+
+
+def test_all_keeps_every_source_task_and_records_that_it_is_unscreened(tmp_path):
+    source = tmp_path / "src"
+    source.mkdir()
+    _write_areal_source(source, _official_retail_db())
+
+    manifest = _build(source, None, tmp_path / "pack")
+
+    assert manifest["counts"] == {"retail": 2}
+    assert manifest["source"].endswith("unscreened")
+    # Nothing stands in for the decisions file: an unscreened pack must not look
+    # like a screened one whose decisions happened to keep everything.
+    assert "decisions.json" not in manifest["files"]
+    assert not (tmp_path / "pack" / "decisions.json").exists()
+    assert sorted(task_pack.task_ids(str(tmp_path / "pack"), "retail")) == [
+        "retail_0",
+        "retail_1",
+    ]
+
+
+def test_a_decisions_file_still_drops_and_is_copied_into_the_pack(tmp_path):
+    source = tmp_path / "src"
+    source.mkdir()
+    _write_areal_source(source, _official_retail_db())
+    decisions = tmp_path / "decisions.json"
+    decisions.write_text(
+        json.dumps(
+            {
+                "retail_0": {"verdict": "keep", "fixes": []},
+                "retail_1": {"verdict": "drop", "fixes": []},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    manifest = _build(source, decisions, tmp_path / "pack")
+
+    assert manifest["counts"] == {"retail": 1}
+    assert manifest["source"].endswith("screened")
+    assert "decisions.json" in manifest["files"]
+    assert task_pack.task_ids(str(tmp_path / "pack"), "retail") == ["retail_0"]
