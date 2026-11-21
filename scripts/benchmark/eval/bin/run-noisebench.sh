@@ -10,6 +10,7 @@
 #
 # Usage: run-noisebench.sh <domain> <label> <noise_category> <user_noise> [NUM_TASKS|all] [TRIALS]
 # Env: SGLANG_ENDPOINT, SGLANG_MODEL, MODEL_ALIAS, CONCURRENCY, MAX_STEPS, RUN_DIR
+#      TASK_SPLIT (optional, e.g. `base` for the domain's official split; see below)
 #      USER_SIM_ALIAS, USER_SIM_MODEL, USER_SIM_BASE_URL, USER_SIM_KEY_ENV_FILE, USER_SIM_KEY_ENV,
 #      USER_SIM_MAX_TOKENS, USER_SIM_TEMPERATURE (optional, see README.md)
 #      DRY_RUN=1 prints the generated config and the resolved tau2 argv, with secrets redacted,
@@ -129,8 +130,25 @@ export EVAL=$SERVED
 export OPENAI_API_KEY=$KEY
 export OPENAI_API_BASE=$ENDPOINT/v1
 
+# Optional official split: TASK_SPLIT=<key> restricts the run to the task ids the domain's
+# split_tasks.json lists under that key. It is a no-op for airline (default task set 50 ==
+# base 50) and retail (114 == 114), and only bites on telecom, whose default task set is the
+# 2285-task pool rather than the 114-task official base. Composes with NUM_TASKS: tau2 filters
+# to these ids first and then takes the first NUM_TASKS of them.
+TASK_SPLIT=${TASK_SPLIT:-}
 TASK_ARGS=()
-[ "$NUM_TASKS" = all ] || TASK_ARGS=(--num-tasks "$NUM_TASKS")
+if [ -n "$TASK_SPLIT" ]; then
+  SPLIT_FILE=$TAU2_DATA_DIR/tau2/domains/${DOMAIN%%_*}/split_tasks.json
+  mapfile -t SPLIT_IDS < <("$VENV/bin/python" -c 'import json,sys; print("\n".join(json.load(open(sys.argv[1]))[sys.argv[2]]))' "$SPLIT_FILE" "$TASK_SPLIT")
+  # Process substitution hides the reader'"'"'s exit status from set -e, so an unreadable file or
+  # an unknown key surfaces here as an empty array rather than as a failed command.
+  if [ "${#SPLIT_IDS[@]}" -eq 0 ]; then
+    echo "TASK_SPLIT=$TASK_SPLIT resolved to no task ids in $SPLIT_FILE" >&2
+    exit 1
+  fi
+  TASK_ARGS=(--task-ids "${SPLIT_IDS[@]}")
+fi
+[ "$NUM_TASKS" = all ] || TASK_ARGS+=(--num-tasks "$NUM_TASKS")
 
 SAVE=$OUT/${DOMAIN}_${LABEL}
 LOG=$OUT/logs/${DOMAIN}_${LABEL}.log

@@ -3,6 +3,7 @@
 
 Usage:
   python scripts/tau2/build_areal_task_pack.py <areal data dir> <decisions.json> <out dir>
+  python scripts/tau2/build_areal_task_pack.py <areal data dir> all <out dir>
 
 ``<areal data dir>`` holds ``tau2_rl_train.jsonl`` and ``tau2_rl_database/``
 from ``inclusionAI/AReaL-tau2-data``. ``<decisions.json>`` maps a task id to
@@ -15,6 +16,13 @@ user's ``task_instructions`` (``instruction_replace``, then
 screening replay (``tools/score.py``) did. The decisions file is copied into the
 pack, so every pack version records how it was made. Only domains with kept
 tasks get a directory, so a Telecom pack can be built on its own.
+
+The literal ``all`` in place of a decisions file keeps every task in the source
+unscreened and unfixed. That pack is the raw upstream distribution, which is the
+point of it: the screening both drops tasks and rewrites rewards, so a pack built
+from it cannot answer what the unscreened population looks like. Nothing is
+copied in place of the decisions file, and the manifest's ``source`` records that
+no screening was applied.
 
 The source files are parsed as data, never executed.
 """
@@ -83,16 +91,19 @@ def apply_fix(task: dict[str, Any], fix: dict[str, Any]) -> dict[str, Any]:
     return task
 
 
-def build(source: Path, decisions_path: Path, out: Path) -> dict[str, Any]:
+def build(source: Path, decisions_path: Path | None, out: Path) -> dict[str, Any]:
     from tau2.data_model.tasks import Task
 
-    decisions = json.loads(decisions_path.read_text(encoding="utf-8"))
     raw = {}
     for line in (
         (source / "tau2_rl_train.jsonl").read_text(encoding="utf-8").splitlines()
     ):
         row = json.loads(line)
         raw[row["id"]] = row
+    if decisions_path is None:
+        decisions = {tid: {"verdict": "keep", "fixes": []} for tid in raw}
+    else:
+        decisions = json.loads(decisions_path.read_text(encoding="utf-8"))
     if out.exists():
         raise FileExistsError(out)
     tasks: dict[str, list[dict[str, Any]]] = {d: [] for d in DOMAINS}
@@ -125,17 +136,21 @@ def build(source: Path, decisions_path: Path, out: Path) -> dict[str, Any]:
                 encoding="utf-8",
             )
             files[f"{domain}/{name}"] = hashlib.sha256(path.read_bytes()).hexdigest()
-    shutil.copyfile(decisions_path, out / "decisions.json")
-    files["decisions.json"] = hashlib.sha256(
-        (out / "decisions.json").read_bytes()
-    ).hexdigest()
+    if decisions_path is not None:
+        shutil.copyfile(decisions_path, out / "decisions.json")
+        files["decisions.json"] = hashlib.sha256(
+            (out / "decisions.json").read_bytes()
+        ).hexdigest()
     for rel in sorted({p for d in task_db.values() for p in d.values()}):
         (out / rel).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source / rel, out / rel)
         files[rel] = hashlib.sha256((out / rel).read_bytes()).hexdigest()
     manifest = {
         "name": out.name,
-        "source": "inclusionAI/AReaL-tau2-data tau2_rl_train.jsonl, screened",
+        "source": (
+            "inclusionAI/AReaL-tau2-data tau2_rl_train.jsonl, "
+            + ("unscreened" if decisions_path is None else "screened")
+        ),
         "counts": {d: len(tasks[d]) for d in present},
         "task_splits": splits,
         "files": files,
@@ -147,8 +162,9 @@ def build(source: Path, decisions_path: Path, out: Path) -> dict[str, Any]:
 
 
 def main(argv: list[str]) -> None:
-    source, decisions, out = (Path(a) for a in argv)
-    manifest = build(source, decisions, out)
+    source_arg, decisions_arg, out_arg = argv
+    decisions = None if decisions_arg == "all" else Path(decisions_arg)
+    manifest = build(Path(source_arg), decisions, Path(out_arg))
     print(json.dumps({"name": manifest["name"], "counts": manifest["counts"]}))
 
 
