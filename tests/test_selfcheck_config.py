@@ -195,15 +195,14 @@ def test_selfcheck_recipe_refuses_group_level_whitening(monkeypatch, tmp_path):
         validate_ppo_contract(config)
 
 
-def test_ppo_without_selfcheck_still_requires_batch_whitening(monkeypatch, tmp_path):
-    """Test that the D1 exception is opened only for the self-check."""
+def test_ppo_accepts_null_whitening_for_the_selfcheck_baseline(monkeypatch, tmp_path):
+    """D1: both selfcheck on and the selfcheck-off baseline use adv_norm=null."""
     from examples.tau2.train import validate_ppo_contract
 
     config = _recipe(monkeypatch, tmp_path, "config_ppo.yaml")
     validate_ppo_contract(config)
     config.actor.adv_norm = None
-    with pytest.raises(ValueError, match="batch action-token advantage whitening"):
-        validate_ppo_contract(config)
+    validate_ppo_contract(config)
 
 
 def test_selfcheck_recipe_needs_the_scorer_endpoint(monkeypatch, tmp_path):
