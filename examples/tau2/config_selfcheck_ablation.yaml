@@ -129,16 +129,18 @@ critic:
 recover:
   no_save_optim: true
 
-# The rollout replica owns its card outright, so give it more of the memory
-# than the 6-GPU layout's 0.75 and raise the admission ceiling to match: at
-# 0.85 the KV pool is ~114 GiB, and Qwen3-4B costs 144 KiB per token of
-# context (36 layers x 8 KV heads x 128 dim x 2 x 2 B), i.e. ~770k tokens.
+# The rollout replica owns its card outright, but CUDA graph capture during
+# SGLang startup needs ~20 GB of temporary GPU memory beyond the model and KV
+# cache. At 0.85 only 13 GB remained and the server was SIGKILL'd before
+# becoming healthy (measured 2026-11-23, three consecutive failures). 0.75
+# leaves ~30 GB: KV pool ~100 GiB ≈ 680k tokens, still an order of magnitude
+# above the max_running_requests × 32k ceiling.
 # Deliberately unchanged: `kv_cache_dtype` stays bf16 and `disable_radix_cache`
 # stays true. Both are generation-numerics changes in an ablation whose arms
 # are compared against each other and against the committed PPO baseline, and
 # neither has been measured on this recipe.
 sglang:
-  mem_fraction_static: 0.85
+  mem_fraction_static: 0.75
   max_running_requests: 96
 
 # User simulator and NL judge (2026-11-22). The study runs them on the local
