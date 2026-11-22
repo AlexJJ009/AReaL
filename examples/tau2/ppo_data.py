@@ -14,11 +14,19 @@ from examples.tau2 import benchmark_variant, task_pack
 from examples.tau2.contracts import build_sampling_schedule
 from examples.tau2.utils import Tau2PPOConfig
 
+from areal.utils import logging
+
+logger = logging.getLogger("Tau2Train")
+
 
 def build_ppo_train_dataset(
     config: Tau2PPOConfig, dataset_kwargs: dict[str, Any]
 ) -> Dataset:
-    """Use official fixed A/R train plus packs; budgets cannot bias task coverage."""
+    """Use official fixed A/R train plus packs; budgets cannot bias task coverage.
+
+    A pack domain outside ``config.domains`` is skipped rather than refused, so one
+    multi-domain pack serves runs that train on a subset of its domains.
+    """
     from examples.tau2.train import get_tau2_dataset
 
     selected = set(config.domains)
@@ -36,10 +44,26 @@ def build_ppo_train_dataset(
         for r in get_tau2_dataset(**official_kwargs, split="train")
     ]
     for pack in packs:
-        domains = tuple(task_pack.domains(pack))
-        if not domains or not set(domains) <= selected:
+        pack_domains = tuple(task_pack.domains(pack))
+        if not pack_domains:
+            raise ValueError(f"Pack declares no domains: {pack}")
+        # A pack may carry domains this run does not train on (the self-check
+        # ablation pins `domains: [airline, retail]` and uses a pack that also
+        # carries Telecom), so an unselected domain is filtered out here. A pack
+        # with no selected domain at all is still a configuration mistake: it
+        # would contribute nothing to the pool.
+        domains = tuple(d for d in pack_domains if d in selected)
+        if not domains:
             raise ValueError(
-                f"Pack domains {domains} must be nonempty and selected in domains"
+                f"Pack domains {pack_domains} are all outside the selected "
+                f"domains {tuple(sorted(selected))}: {pack}"
+            )
+        if domains != pack_domains:
+            logger.info(
+                "Pack %s: training on %s, skipping %s (not in `domains`)",
+                pack,
+                domains,
+                tuple(d for d in pack_domains if d not in selected),
             )
         pack_rows = task_pack._task_pack_rows(
             pack, domains, provenance=dataset_kwargs["provenance"], seed=config.seed

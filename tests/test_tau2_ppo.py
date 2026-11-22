@@ -284,6 +284,44 @@ def test_ppo_nonuniform_budget_and_truncation_refuse(pools):
         ppo_data.build_ppo_train_dataset(config, kwargs)
 
 
+def test_ppo_pack_domain_outside_selection_is_skipped(pools, monkeypatch):
+    """Test that a pack domain absent from `domains` leaves the pool when the run
+    trains on a subset of the pack's domains."""
+    # Arrange: one pack carrying all three domains, a run training on A/R only.
+    config, kwargs, packs = pools
+    config.train_task_packs = [str(packs[0])]
+    config.domains = ["airline", "retail"]
+    config.samples_per_task_per_epoch = 1
+    monkeypatch.setattr(
+        task_pack, "domains", lambda p: ["airline", "retail", "telecom"]
+    )
+    kwargs = {**kwargs, "domain": ("airline", "retail")}
+    # Act
+    rows = list(ppo_data.build_ppo_train_dataset(config, kwargs))
+    # Assert: Telecom is gone, both selected domains keep official and pack tasks.
+    assert {r["domain"] for r in rows} == {"airline", "retail"}
+    identities = {(r["domain"], r["task_id"], r["task_pack"]) for r in rows}
+    assert identities == {
+        ("airline", "same-id", None),
+        ("airline", "same-id", str(packs[0])),
+        ("airline", "p1", str(packs[0])),
+        ("retail", "same-id", None),
+        ("retail", "same-id", str(packs[0])),
+    }
+    assert set(config.domain_effective_episodes) == {"airline", "retail"}
+
+
+def test_ppo_pack_with_no_selected_domain_refuses(pools):
+    """Test that a pack contributing no task at all refuses instead of being ignored."""
+    # Arrange: pack-b is Telecom-only, and this run does not train on Telecom.
+    config, kwargs, _ = pools
+    config.domains = ["airline", "retail"]
+    kwargs = {**kwargs, "domain": ("airline", "retail")}
+    # Act / Assert
+    with pytest.raises(ValueError, match="all outside the selected"):
+        ppo_data.build_ppo_train_dataset(config, kwargs)
+
+
 def test_ppo_check_config_uses_runtime_guards_without_workers(pools, monkeypatch):
     """The command path itself catches cadence and truncated formal coverage."""
     _, _, packs = pools
