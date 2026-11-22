@@ -110,20 +110,30 @@ def build_ppo_train_dataset(
     return Dataset.from_list(scheduled)
 
 
+_OFFICIAL_TEST_COUNTS: dict[str, int] = {
+    "airline": 20,
+    "retail": 40,
+    "telecom": 40,
+}
+
+
 def build_ppo_eval_dataset(
     config: Tau2PPOConfig, dataset_kwargs: dict[str, Any]
 ) -> Dataset:
-    """Fixed-v3 Airline/Retail test and unmodified official Telecom test."""
+    """Official test tasks, filtered to ``config.domains`` when set."""
     from examples.tau2.train import get_tau2_dataset
 
-    domains = ("airline", "retail", "telecom")
-    benchmark_variant.validate_task_files("fixed", domains)
-    kwargs = {**dataset_kwargs, "domain": domains, "experiment_mode": "formal"}
+    eval_domains = (
+        tuple(config.domains) if config.domains else tuple(_OFFICIAL_TEST_COUNTS)
+    )
+    benchmark_variant.validate_task_files("fixed", eval_domains)
+    kwargs = {**dataset_kwargs, "domain": eval_domains, "experiment_mode": "formal"}
     rows = list(get_tau2_dataset(**kwargs, split="test"))
     counts = Counter(r["domain"] for r in rows)
-    if counts != {"airline": 20, "retail": 40, "telecom": 40}:
-        raise ValueError(f"PPO evaluation requires 20/40/40 test tasks, got {counts}")
-    if len({(r["domain"], r["task_id"]) for r in rows}) != 100:
+    expected = {d: _OFFICIAL_TEST_COUNTS[d] for d in eval_domains}
+    if counts != expected:
+        raise ValueError(f"PPO evaluation requires {expected} test tasks, got {counts}")
+    if len({(r["domain"], r["task_id"]) for r in rows}) != sum(expected.values()):
         raise ValueError("Duplicate PPO evaluation tasks")
     return Dataset.from_list(rows)
 
