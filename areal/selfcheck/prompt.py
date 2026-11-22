@@ -294,23 +294,23 @@ _IDENTIFY_43_ZH = (
 )
 
 _VERIFIABILITY_42_EN = """Judge verifiability:
-   - verifiable: The agent could settle the issue from available tools, records, or prior turns, or by asking the user — count asking only if the user then supplied what was needed.
-   - non_verifiable: Nothing available could settle it and asking did not either: the needed fact or choice existed only with the user, who did not supply it after being asked. Use this only if you can name that specific fact or choice and point to the turn where you asked for it. "The task never got resolved" is not enough.
+   - verifiable: The agent could settle or check the issue from available tools, records, or prior turns — without relying on the user's word alone. A user claim counts as verifiable whenever tools, records, or prior turns can confirm or contradict it.
+   - non_verifiable: The needed fact or choice existed only with the user: either the user did not supply it after being asked, or the user supplied a claim that no available tool, record, or prior turn could verify or contradict. Name the specific fact and the turn where it arose. "The task never got resolved" is not enough.
    - unclear: Insufficient evidence to determine verifiability."""
 
 _VERIFIABILITY_42_ZH = """判定可核验性（verifiability）：
-   - verifiable：agent 可通过已有工具、业务记录或前文对话查证，或追问后用户确实给出了所需信息。
-   - non_verifiable：工具与前文都无法判定，追问也没有解决：所需事实或选择只在用户处，而用户被追问后仍未给出。只有当你能指名那个具体的事实或选择、并指出你在哪一轮追问过它时，才填这一项；"任务最后没有解决"不足以填这一项。
+   - verifiable：agent 可通过已有工具、业务记录或前文对话查证——不能仅凭用户的说法。用户的声明只有在工具、记录或前文能证实或反驳时才算可核验。
+   - non_verifiable：所需事实或选择只在用户处：用户被追问后仍未给出，或用户给出的声明无法被任何工具、记录或前文证实或反驳。请指名那个具体事实，以及它出现的那一轮；"任务最后没有解决"不足以填这一项。
    - unclear：记录不足以判断是否可核验。"""
 
 _VERIFIABILITY_43_EN = """Judge verifiability:
-   - verifiable: The needed fact was available to you — from tools, records, prior turns, or because the user supplied it after you asked.
-   - non_verifiable: The script shows the fact or choice existed only with the user (the script lists it under what the user knows, or the script does not provide it at all) and the user did not supply it after you asked. Name that fact and the turn where you asked.
+   - verifiable: The needed fact was checkable from tools, records, or prior turns — independently of the user's claim. A user statement counts as verifiable whenever tools, records, or prior turns can confirm or contradict it.
+   - non_verifiable: The script shows the fact or choice existed only with the user (listed under what the user knows, or not provided at all), and either the user did not supply it after you asked, or the user's response could not be confirmed or contradicted by tools, records, or prior turns. Name the fact, the turn, and whether it was missing or uncheckable.
    - unclear: Insufficient evidence to determine verifiability."""
 
 _VERIFIABILITY_43_ZH = """判定可核验性（verifiability）：
-   - verifiable：所需事实你当时拿得到——来自工具、业务记录、前文对话，或你追问后用户确实给出了。
-   - non_verifiable：剧本显示该事实或选择只在用户处（剧本把它列在用户已知的信息里，或剧本根本没有提供它），而用户在你追问后仍未给出。请指名那个事实，并指出你在哪一轮追问过。
+   - verifiable：所需事实你当时能独立查证——来自工具、业务记录或前文对话，不能仅凭用户的说法。用户的声明只有在工具、记录或前文能证实或反驳时才算可核验。
+   - non_verifiable：剧本显示该事实或选择只在用户处（剧本把它列在用户已知的信息里，或剧本根本没有提供它），而用户在你追问后仍未给出，或用户的回应无法被工具、记录或前文证实或反驳。请指名那个事实、出现的那一轮，以及它是缺失还是不可核查。
    - unclear：记录不足以判断是否可核验。"""
 
 _FOOTER_EN = (

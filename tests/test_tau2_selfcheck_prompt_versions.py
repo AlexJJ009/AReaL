@@ -157,8 +157,8 @@ TOOL_ERROR_MARKERS = {
     "zh": "都属于工具错误",
 }
 NON_VERIFIABLE_MARKERS = {
-    "en": 'point to the turn where you asked for it. "The task never got resolved"',
-    "zh": "才填这一项",
+    "en": "no available tool, record, or prior turn could verify or contradict",
+    "zh": "无法被任何工具、记录或前文证实或反驳",
 }
 
 
