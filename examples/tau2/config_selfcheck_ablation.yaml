@@ -6,17 +6,35 @@
 # The baseline carries the same `actor.adv_norm: null`, so the arms differ only
 # in whether omega_i scales the surrogate loss.
 #
-# Resource layout: 8 H200 on the pod, 2 held by the self-check scorer service
-# (see scripts/tau2/launch_selfcheck_scorer.sh), 6 left for training. The
-# scorer is an external OpenAI-compatible endpoint, not an AReaL worker, so it
-# is outside `cluster.n_gpus_per_node`.
+# Resource layout (2026-11-22 pod gpu-l-lg-cmc-h-h200-0111: 8 H200, 128 CPU,
+# 1024 GiB). The study owns every card on this pod, so both endpoints it needs
+# are served here. They are not AReaL workers and sit outside
+# `cluster.n_gpus_per_node`:
 #
-#   rollout (sglang:d2p1t1)      2 GPUs, one replica each
-#   actor + critic (fsdp:d4p1t1) 4 GPUs, colocated, offloaded between phases
+#   GPU 0-1  Qwen3.8-27B-FP8 self-check scorer, the `qwen38-27b` profile of
+#            $D/sglang-qwen38-serve on :23000; SELFCHECK_BASE_URL points at it.
+#            DP=2 rather than the 4 replicas the previous pod ran.
+#   GPU 2    user simulator and NL judge, the `qwen3-4b` profile serving
+#            Qwen3-4B-Instruct-2507 (bf16 weights and KV) on :23001, DP=1.
+#            Measured on the 2026-11-22 smoke, not guessed from utilisation:
+#            across 8598 logged batches the service never queued once
+#            (`#queue-req: 0` throughout), `#running-req` peaked at 7 with a
+#            mode of 1, and generation ran at 34-592 tok/s against a measured
+#            ~6750 tok/s per card. One episode holds at most one in-flight
+#            request and spends nearly all of its time in the policy's turn
+#            (up to 4096 output tokens) rather than the user's (tens), so one
+#            replica is still an order of magnitude more than this needs.
 #
-# config_ppo spends a seventh GPU on the dedicated in-training eval server.
-# This study evaluates saved checkpoints offline (scripts/tau2/checkpoint_eval.py),
-# so `offline_eval_only: true` skips that engine and frees the card.
+# Five cards are left for training and in-training evaluation:
+#
+#   rollout (sglang:d2p1t1)           2 GPUs, two replicas
+#   actor + critic (fsdp:d2p1t1)      2 GPUs, colocated, both resident
+#   evaluation_rollout (sglang:d1p1t1) 1 GPU, the dedicated async eval server
+#
+# The eval server is config_ppo's own dedicated engine, re-enabled here (see
+# `offline_eval_only` below). `scripts/tau2/checkpoint_eval.py` stays available
+# for a one-off offline pass over a retained checkpoint, but it is no longer how
+# this study produces its curves.
 defaults:
   - config_ppo
   - _self_
@@ -24,10 +42,40 @@ defaults:
 # Every arm overrides this; an unoverridden name is visible in the run root.
 experiment_name: tau2-selfcheck-ablation
 
-# Checkpoints are the deliverable; evaluation happens after the run.
-offline_eval_only: true
-evaluator:
-  eval_before_train: false
+# Evaluation runs *during* training, on its own card. The alternative -- save
+# every checkpoint and evaluate them offline afterwards -- does not fit on disk:
+# one save is 8.3 GB of actor plus 7.6 GB of critic weights, a running arm also
+# holds a 92 GB recover_checkpoint, and the shared GPFS fileset had 254 GB free
+# on 2026-11-22 (measured: one 2-step smoke arm wrote 108 GB). With in-training
+# evaluation a checkpoint no longer has to survive until a later offline pass
+# reads it, so `scripts/tau2/run_selfcheck_ablation.sh` keeps only the newest
+# TAU2_CHECKPOINT_KEEP saves per engine.
+#
+# `AsyncEvalPPOTrainer._validate_save_eval_sync` requires saver and evaluator
+# cadences to be equal, so the launcher passes one value to both.
+offline_eval_only: false
+
+# `evaluator.eval_before_train` is NOT set here. `validate_ppo_contract`
+# (examples/tau2/train.py:468) requires it to equal
+# `experiment_mode == "formal"`, so the launcher sets it alongside the mode
+# rather than this file pinning one value for both. A hardcoded `false` passed
+# the smoke and failed the formal check-config on 2026-11-22.
+#
+# The contract's reason is that a formal run anchors its own curve at step 0.
+# That does mean all seven arms re-evaluate the same pinned actor, which is
+# redundant across arms but is the recipe's decision, not this file's.
+
+# This counts prompt *groups*, not episodes: eval_gconfig.n_samples is 4, so
+# config_grpo's default of 8 already keeps 32 episodes in flight and 32 keeps
+# 128. The dedicated eval server owns a whole H200 (96 admitted generations at
+# sglang.max_running_requests) and the pod has 128 cores, so 128 in-flight
+# episodes oversubscribe it about 1.3x rather than leaving it idle. What this
+# has to buy: at 100 validation prompts x 4 repeats = 400 episodes, an eval
+# round must finish inside one save interval (10 steps, ~35 min at the
+# 2026-11-22 step time) or evaluation becomes the critical path. Unmeasured on
+# one card -- the next smoke is what measures it.
+evaluation_rollout:
+  max_concurrent_rollouts: 32
 
 # Telecom is excluded from the training pool: its success rate is too high to
 # produce contrast and it consumes ~42% of the rollout budget (config_grpo).
@@ -36,18 +84,86 @@ domains: [airline, retail]
 train_task_packs: []
 
 cluster:
-  n_gpus_per_node: 6
+  n_gpus_per_node: 5
 
 rollout:
   backend: sglang:d2p1t1
-  # 2 replicas x sglang.max_running_requests 64 = 128 in-flight requests, which
-  # is exactly one training batch of episodes.
-  max_concurrent_rollouts: 128
+  # A τ² episode holds at most one in-flight request at a time, so this is the
+  # episode concurrency. Two replicas admit 2 x sglang.max_running_requests =
+  # 192 generations at once; the rest queue. 256 keeps both servers' queues
+  # full. The old pod's 128 was bounded by its 12 cores -- τ² episodes are
+  # CPU-bound Python (LiteLLM, the orchestrator, JSON) between generations --
+  # and this pod has 128 cores and 1 TiB of host RAM.
+  max_concurrent_rollouts: 256
 
 actor:
+  backend: fsdp:d2p1t1
   # Self-check (and its baseline) scale raw GAE advantages; batch whitening
   # would recentre the batch across weighted and clean trajectories.
   adv_norm: null
+
+# config_ppo colocates the critic on the actor's cards and parks it on the host
+# between phases. At this scale that trade only costs: a 4B actor and a 4B
+# critic together reserved 36 GiB of a 140 GiB H200, so the GPU memory offload
+# buys is memory we already have, while every step pays two host<->device
+# transfers of the whole critic. Keeping both engines resident changes no
+# arithmetic -- offload moves bytes, not values. Restore `offload: true` if a
+# larger actor or critic ever makes the colocated GPU peak the real constraint.
+#
+# The 2026-11-22 smoke run is what exposed it: torch_memory_saver parks the
+# paused allocation in shared memory, 12 GiB of RssShmem per training process
+# (log line "Memory-Usage after offload model", 21:11:24), which overran that
+# pod's 64 GiB cgroup. The kernel killed one actor rank mid-rollout and the run
+# only failed 13 minutes later, when the controller next called into it.
+# This pod has 1 TiB, so host RAM is no longer the binding constraint; the
+# setting stays because the trade it avoids (two whole-model host<->device
+# transfers per step for GPU memory that is not scarce) is unchanged.
+critic:
+  offload: false
+
+# The GPFS fileset has 128 GB free (2026-11-22). A full recover_checkpoint
+# with optimizer state costs 92 GB per arm; seven arms cannot fit. Dropping
+# the optimizer state shrinks it to model weights only (~8 GB). The trade-off:
+# a crash resumes with reset Adam moments, which is acceptable for a short
+# ablation study (8 epochs, ~80 steps per arm).
+recover:
+  no_save_optim: true
+
+# The rollout replica owns its card outright, so give it more of the memory
+# than the 6-GPU layout's 0.75 and raise the admission ceiling to match: at
+# 0.85 the KV pool is ~114 GiB, and Qwen3-4B costs 144 KiB per token of
+# context (36 layers x 8 KV heads x 128 dim x 2 x 2 B), i.e. ~770k tokens.
+# Deliberately unchanged: `kv_cache_dtype` stays bf16 and `disable_radix_cache`
+# stays true. Both are generation-numerics changes in an ablation whose arms
+# are compared against each other and against the committed PPO baseline, and
+# neither has been measured on this recipe.
+sglang:
+  mem_fraction_static: 0.85
+  max_running_requests: 96
+
+# User simulator and NL judge (2026-11-22). The study runs them on the local
+# Qwen3-4B-Instruct-2507 service instead of the official DeepSeek API, so no
+# arm spends paid credit and no external endpoint can rate-limit a run. Both
+# roles share one endpoint and one bearer key; `openai/` routes the slashed
+# served name through LiteLLM's OpenAI adapter (examples/tau2/agent.py:181).
+# This replaces the `deepseek-flash` route in config_grpo for every arm, so the
+# simulator is weaker than the recorded PPO runs' and results are not
+# comparable with them -- only across the seven arms, which all share it.
+econfig:
+  user_llm: openai/Qwen/Qwen3-4B-Instruct-2507
+  user_llm_base_url: ${oc.env:TAU2_USER_LLM_BASE_URL,http://127.0.0.1:23001/v1}
+  user_llm_api_key_env: TAU2_LOCAL_USER_API_KEY
+  user_llm_args:
+    temperature: 0.0
+    top_p: 1.0
+    max_tokens: 4096
+  nl_judge_llm: openai/Qwen/Qwen3-4B-Instruct-2507
+  nl_judge_llm_base_url: ${oc.env:TAU2_USER_LLM_BASE_URL,http://127.0.0.1:23001/v1}
+  nl_judge_llm_api_key_env: TAU2_LOCAL_USER_API_KEY
+  nl_judge_llm_args:
+    temperature: 0.0
+    top_p: 1.0
+    max_tokens: 4096
 
 stats_logger:
   wandb:
