@@ -2,7 +2,7 @@
 # Usage: areal-codex [--on gpu|dev] <branch> <task> <brief-file> [resume-session-id]
 # Starts bin/dispatch.sh detached on the AReaL workspace machine (default: the GPU worker). The branch's worktree must exist there
 # (areal-ssh 'new-worktree.sh <branch>'). <brief-file> is a WSL path: it is uploaded to
-# <artifacts>/<task>/BRIEF.md first. Codex runs gpt-6.1-sol through the CPA endpoint declared in
+# <artifacts>/<task>/BRIEF.md first. Codex runs gpt-6.2-sol through the CPA endpoint declared in
 # $CODEX_HOME/config.toml, WITHOUT a sandbox; the guard hook is the seatbelt.
 # The CPA client key lives only on WSL ($AREAL_CODEX_KEY_FILE, default ~/.config/phai-codex/cpa.key) and goes
 # over SSH stdin, never to disk there.

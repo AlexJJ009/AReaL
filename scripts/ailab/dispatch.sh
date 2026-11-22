@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # Usage: dispatch.sh <branch> <task> <brief-file> [resume-session-id]
-# Runs Codex (gpt-6.1-sol, through the CPA endpoint in $CODEX_HOME/config.toml) in the branch's worktree,
+# Runs Codex (gpt-6.2-sol, through the CPA endpoint in $CODEX_HOME/config.toml) in the branch's worktree,
 # so it reads the
 # repository AGENTS.md. The task directory <artifacts>/<task>/ holds BRIEF.md and logs/. WSL `areal-codex` starts
 # this script detached and `areal-wait codex` polls bin/check.sh, which is why nothing here backgrounds itself.
@@ -30,7 +30,7 @@ CONTINUE="The previous turn stopped on a model connection error; nothing is wron
 
 resume() {  # resume <session-id> <prompt-file>
   rm -f "$LOG-last.txt"
-  codex exec resume -m gpt-6.1-sol "${SANDBOX[@]}" --json -o "$LOG-last.txt" "$1" - < "$2" \
+  codex exec resume -m gpt-6.2-sol "${SANDBOX[@]}" --json -o "$LOG-last.txt" "$1" - < "$2" \
     >> "$LOG-events.jsonl" 2>> "$LOG-stderr.txt"
 }
 
@@ -45,7 +45,7 @@ if [ -n "${4:-}" ]; then
 else
   # The workspace AGENTS.md is prepended because Codex only discovers AGENTS.md files inside the worktree.
   { cat "$D/AGENTS.md"; printf '\n---\nArtifact directory for this task: %s\n---\n\n' "$TD"; cat "$PROMPT"; } |
-    codex exec -m gpt-6.1-sol "${SANDBOX[@]}" --json -o "$LOG-last.txt" -C "$WT" - \
+    codex exec -m gpt-6.2-sol "${SANDBOX[@]}" --json -o "$LOG-last.txt" -C "$WT" - \
       > "$LOG-events.jsonl" 2> "$LOG-stderr.txt" || status=$?
   SESSION=$(head -n 1 "$LOG-events.jsonl" | sed -n 's/.*"thread_id":"\([^"]*\)".*/\1/p')
 fi
