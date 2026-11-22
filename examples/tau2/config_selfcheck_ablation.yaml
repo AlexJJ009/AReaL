@@ -1,0 +1,55 @@
+# Shared layer for the seven-arm self-check ablation. Self-check is OFF here:
+# this file is the baseline arm's parent and the self-check arms' grandparent,
+# so the only variable between arms is omega.
+#
+# Decision D1 (2026-11-21): no advantage whitening while the self-check is on.
+# The baseline carries the same `actor.adv_norm: null`, so the arms differ only
+# in whether omega_i scales the surrogate loss.
+#
+# Resource layout: 8 H200 on the pod, 2 held by the self-check scorer service
+# (see scripts/tau2/launch_selfcheck_scorer.sh), 6 left for training. The
+# scorer is an external OpenAI-compatible endpoint, not an AReaL worker, so it
+# is outside `cluster.n_gpus_per_node`.
+#
+#   rollout (sglang:d2p1t1)      2 GPUs, one replica each
+#   actor + critic (fsdp:d4p1t1) 4 GPUs, colocated, offloaded between phases
+#
+# config_ppo spends a seventh GPU on the dedicated in-training eval server.
+# This study evaluates saved checkpoints offline (scripts/tau2/checkpoint_eval.py),
+# so `offline_eval_only: true` skips that engine and frees the card.
+defaults:
+  - config_ppo
+  - _self_
+
+# Every arm overrides this; an unoverridden name is visible in the run root.
+experiment_name: tau2-selfcheck-ablation
+
+# Checkpoints are the deliverable; evaluation happens after the run.
+offline_eval_only: true
+evaluator:
+  eval_before_train: false
+
+# Telecom is excluded from the training pool: its success rate is too high to
+# produce contrast and it consumes ~42% of the rollout budget (config_grpo).
+# The fixed 20/40/40 test set still carries Telecom; it is only scored offline.
+domains: [airline, retail]
+train_task_packs: []
+
+cluster:
+  n_gpus_per_node: 6
+
+rollout:
+  backend: sglang:d2p1t1
+  # 2 replicas x sglang.max_running_requests 64 = 128 in-flight requests, which
+  # is exactly one training batch of episodes.
+  max_concurrent_rollouts: 128
+
+actor:
+  # Self-check (and its baseline) scale raw GAE advantages; batch whitening
+  # would recentre the batch across weighted and clean trajectories.
+  adv_norm: null
+
+stats_logger:
+  wandb:
+    project: ${oc.env:TAU2_WANDB_PROJECT,areal-tau2-selfcheck}
+    tags: [tau2, ppo, qwen3-4b-instruct, selfcheck-ablation]

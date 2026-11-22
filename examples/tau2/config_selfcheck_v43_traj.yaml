@@ -1,0 +1,11 @@
+# Ablation arm 2/7: prompt 4.3, full transcript, one omega_i per trajectory.
+# The reference arm; 27B + v4.3 full scored Q<1 on 2.12% of clean trajectories
+# offline (docs/research/tau2/selfcheck-prompt-pre-experiment.md).
+defaults:
+  - config_ppo_selfcheck
+  - _self_
+
+experiment_name: tau2-selfcheck-v43-traj
+selfcheck_prompt_version: "4.3"
+selfcheck_variant: full
+selfcheck_weighting: trajectory

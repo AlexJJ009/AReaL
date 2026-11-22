@@ -1,0 +1,9 @@
+# Ablation arm 6/7: prompt 4.2, full transcript, turn-level omega_it.
+defaults:
+  - config_ppo_selfcheck
+  - _self_
+
+experiment_name: tau2-selfcheck-v42-turn
+selfcheck_prompt_version: "4.2"
+selfcheck_variant: full
+selfcheck_weighting: turn

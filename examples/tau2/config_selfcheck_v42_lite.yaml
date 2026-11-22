@@ -1,0 +1,9 @@
+# Ablation arm 7/7: prompt 4.2, lite transcript, trajectory-level omega_i.
+defaults:
+  - config_ppo_selfcheck
+  - _self_
+
+experiment_name: tau2-selfcheck-v42-lite
+selfcheck_prompt_version: "4.2"
+selfcheck_variant: lite
+selfcheck_weighting: trajectory

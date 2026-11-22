@@ -50,6 +50,11 @@
 - [ppo-training-budget-survey.md](ppo-training-budget-survey.md)：相关工作的训练步数、batch、lr
   与我们的对比。
 - [infra-issues.md](infra-issues.md)：proxy 容量泄漏、Qwen3 加速配置、SAO 推权重崩溃。
+- [eval-throughput-baseline.md](eval-throughput-baseline.md)：经验卡，4 卡 H200 上 Qwen3-4B
+  纯评测的吞吐基线、serving 配置与一轮 τ²+NoiseBench 的墙钟（2026-11-18）。
+- [selfcheck-prompt-pre-experiment.md](selfcheck-prompt-pre-experiment.md)：self-check
+  提示词的 离线预实验（2026-11-19，27B 打分）：`full` 对 `clean` 有 +18.1pp 区分度而 `lite` 没有；107 个事件 全被判
+  `verifiable`，于是 Q 恒为 1.0、ω 不动——方法层面的冲突，不是实现 bug。
 - [issues/](issues/)：给 Codex 的 issue 记录。
   - [issues/2026-10-19-volcano-deepseek-model-switch.md](issues/2026-10-19-volcano-deepseek-model-switch.md)：火山
     plan 上 260910 在 10-19 03:26 被静默换成 261017，636 作废，训练用户改为豆包 Turbo（642）。

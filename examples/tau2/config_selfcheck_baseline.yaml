@@ -1,0 +1,8 @@
+# Ablation arm 1/7: no self-check. Same `adv_norm: null` as every weighted arm,
+# so the comparison isolates omega_i and nothing else.
+defaults:
+  - config_selfcheck_ablation
+  - _self_
+
+experiment_name: tau2-selfcheck-baseline
+selfcheck: false

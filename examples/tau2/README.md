@@ -15,6 +15,8 @@ required.
 | `scripts/tau2/train_critic.sh`                                         | Online mixed critic training with fresh episodes each epoch |
 | `scripts/tau2/run.sh qualification mixed`                              | Historical three-episode SAO integration recipe             |
 | `scripts/tau2/run.sh policy {mixed,airline,retail} sao`                | Formal SAO recipe using the native async evaluator          |
+| `scripts/tau2/run_selfcheck_ablation.sh`                               | Seven-arm online self-check ablation (see below)            |
+| `scripts/tau2/launch_selfcheck_scorer.sh`                              | Dedicated two-GPU SGLang server for the self-check scorer   |
 
 GRPO uses 4 training GPUs, 3 rollout GPUs, and 1 dedicated checkpoint-evaluation GPU. A
 full training batch is 8 prompts x 8 trajectories = 64 episodes. The last epoch batch
@@ -130,6 +132,69 @@ checkpoints are historical evidence, not inputs to the current training loop. Re
 candidate:4training GPUs with actor/critic colocation and phase offload, plus4rollout
 GPUs. Validation reuses the training critic. This candidate still needs native32K, tail,
 save and recovery verification before capacity claims.
+
+### Online self-check ablation
+
+Seven PPO arms measure what the post-task self-check weight omega does to training.
+Every arm carries `actor.adv_norm: null` (decision D1, 2026-11-21), so the baseline
+differs from a weighted arm only in whether omega scales the surrogate loss; batch
+whitening would recentre the batch across weighted and clean trajectories, which is the
+comparison these runs are for.
+
+| Arm        | Config                           | `selfcheck` | Prompt | Variant | Weighting  |
+| ---------- | -------------------------------- | ----------- | ------ | ------- | ---------- |
+| `baseline` | `config_selfcheck_baseline.yaml` | false       | --     | --      | --         |
+| `v43-traj` | `config_selfcheck_v43_traj.yaml` | true        | 4.3    | full    | trajectory |
+| `v43-turn` | `config_selfcheck_v43_turn.yaml` | true        | 4.3    | full    | turn       |
+| `v43-lite` | `config_selfcheck_v43_lite.yaml` | true        | 4.3    | lite    | trajectory |
+| `v42-traj` | `config_selfcheck_v42_traj.yaml` | true        | 4.2    | full    | trajectory |
+| `v42-turn` | `config_selfcheck_v42_turn.yaml` | true        | 4.2    | full    | turn       |
+| `v42-lite` | `config_selfcheck_v42_lite.yaml` | true        | 4.2    | lite    | trajectory |
+
+Prompt 4.3 shows the scorer the user simulator's script and therefore needs every
+training task to carry a `user_scenario`; `train.py` refuses to start otherwise. `full`
+re-serialises the transcript with `[#n]` ids, which is what turn-level omega needs to
+map an event onto a token range; `lite` sends the episode's own system, tools and turns,
+has no id mapping, and so supports trajectory weighting only. All seven inherit
+`config_selfcheck_ablation.yaml`, which inherits `config_ppo.yaml`.
+
+The arms train on the AReaL pack plus the official fixed Airline/Retail train tasks and
+exclude Telecom from training (the fixed 20/40/40 test set still carries it, scored
+offline). Evaluation is offline: `offline_eval_only: true` skips the in-training
+evaluation server, so the saved checkpoints are the deliverable and
+`scripts/tau2/evaluate.py --task-set ppo` scores them afterwards.
+
+On an 8xH200 pod the layout is two cards for the scorer service and six for AReaL:
+rollout `sglang:d2p1t1` (two replicas) and colocated actor plus critic `fsdp:d4p1t1`,
+with `cluster.n_gpus_per_node: 6`. The launcher exports
+`CUDA_VISIBLE_DEVICES=0,1,2,3,4,5` so AReaL cannot claim the scorer's cards.
+
+The scorer is an external OpenAI-compatible endpoint, not an AReaL worker. Decision D2
+is to reuse the shared Qwen3.8-27B-FP8 service the pod already runs; point
+`SELFCHECK_BASE_URL` at it and leave its cards alone. `launch_selfcheck_scorer.sh` is
+for the case where no shared scorer is running and the study owns all eight cards.
+
+```bash
+export TAU2_PPO_ARTIFACT_ROOT=$D/ppo-runs TAU2_AREAL_PACK=/abs/path/pack-v2.json
+export SELFCHECK_BASE_URL=http://127.0.0.1:23000/v1   # the shared scorer
+export TAU2_SELFCHECK_ENV_FILE=/path/to/selfcheck.env  # mode 0600, SELFCHECK_API_KEY
+
+scripts/tau2/run_selfcheck_ablation.sh v43-traj formal --check-config  # CPU only
+scripts/tau2/run_selfcheck_ablation.sh v43-traj smoke                  # 2 steps
+scripts/tau2/run_selfcheck_ablation.sh all formal                      # the study
+```
+
+`all` runs the arms in sequence and stops at the first failure; `--keep-going` runs the
+rest anyway and the summary reports each arm's exit status. Each arm keeps one run root
+under `$TAU2_PPO_ARTIFACT_ROOT/selfcheck-ablation/<arm>`, so `recover.mode=auto` resumes
+it. Size the budget before launching the study: steps are `ceil(tasks x epochs / 128)`
+and the whole matrix costs seven arms, so set `TAU2_TRAIN_EPOCHS` against the pack
+actually mounted rather than inheriting the 747-task default of eight epochs.
+
+Expected magnitude, from the offline measurements: 27B with prompt 4.3 full scored Q\<1
+on 2.12% of clean trajectories, which is roughly two or three weighted episodes per
+128-episode step. A smoke run's job is the end-to-end path and the real trigger rate
+under the training distribution, not whether omega helps.
 
 ## Runtime and configuration
 

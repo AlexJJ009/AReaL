@@ -1,0 +1,10 @@
+# Ablation arm 5/7: prompt 4.2 (the scorer does not see the user script),
+# full transcript, one omega_i per trajectory.
+defaults:
+  - config_ppo_selfcheck
+  - _self_
+
+experiment_name: tau2-selfcheck-v42-traj
+selfcheck_prompt_version: "4.2"
+selfcheck_variant: full
+selfcheck_weighting: trajectory

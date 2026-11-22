@@ -1,17 +1,23 @@
-# Standard PPO plus the online post-task self-check (omega_i, trajectory level).
-# Decision D1 (2026-11-21): no advantage whitening while the self-check is on.
-# The scorer is an external OpenAI-compatible endpoint; set SELFCHECK_BASE_URL
-# (required) and SELFCHECK_API_KEY, and optionally SELFCHECK_MODEL.
+# Standard PPO plus the online post-task self-check: the parent of every
+# self-check arm of the ablation, and a usable standalone self-check recipe.
+#
+# The scorer is an external OpenAI-compatible endpoint (Qwen3.8-27B-FP8), not
+# an AReaL worker: set SELFCHECK_BASE_URL (required), SELFCHECK_API_KEY when
+# the endpoint has bearer auth, and SELFCHECK_MODEL to override the served name.
+#
+# Defaults here are the recorded offline v4.3 settings: prompt 4.3 (the scorer
+# sees the user simulator's script), the `full` transcript with [#n] ids, and
+# one trajectory-level omega_i per episode. The arms below override them.
 defaults:
-  - config_ppo
+  - config_selfcheck_ablation
   - _self_
 
 experiment_name: tau2-ppo-selfcheck
 
 selfcheck: true
+selfcheck_prompt_version: "4.3"
+selfcheck_variant: full
+selfcheck_weighting: trajectory
 selfcheck_model: ${oc.env:SELFCHECK_MODEL,Qwen/Qwen3.8-27B-FP8}
 selfcheck_base_url: ${oc.env:SELFCHECK_BASE_URL}
 selfcheck_api_key_env: SELFCHECK_API_KEY
-
-actor:
-  adv_norm: null

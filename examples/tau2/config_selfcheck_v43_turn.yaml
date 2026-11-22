@@ -1,0 +1,11 @@
+# Ablation arm 3/7: prompt 4.3, full transcript, turn-level omega_it over each
+# event's [start_message_id, end_message_id] span (decision D4). Turn weighting
+# needs the [#n] ids, so it requires `selfcheck_variant: full`.
+defaults:
+  - config_ppo_selfcheck
+  - _self_
+
+experiment_name: tau2-selfcheck-v43-turn
+selfcheck_prompt_version: "4.3"
+selfcheck_variant: full
+selfcheck_weighting: turn

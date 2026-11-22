@@ -1,0 +1,13 @@
+# Ablation arm 4/7: prompt 4.3, lite transcript (the episode's own system +
+# tools + turns, no [#n] ids), trajectory-level omega_i. Lite has no id mapping,
+# so turn weighting is not available for it.
+# Offline, 27B + v4.3 lite was the only cell above chance (lift 1.04,
+# precision 61.9%, n=42).
+defaults:
+  - config_ppo_selfcheck
+  - _self_
+
+experiment_name: tau2-selfcheck-v43-lite
+selfcheck_prompt_version: "4.3"
+selfcheck_variant: lite
+selfcheck_weighting: trajectory

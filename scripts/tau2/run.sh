@@ -259,8 +259,17 @@ case "${SELECTOR}:${MODE}" in
       load_deepseek_key
     fi
     if [[ "${ALGORITHM}" == "ppo" ]]; then
+      # TAU2_PPO_CONFIG selects a PPO variant recipe (the self-check ablation
+      # arms). It must be one of this directory's configs, so a run cannot be
+      # pointed at an unreviewed file outside the repository.
+      PPO_CONFIG="${REPO_ROOT}/examples/tau2/${TAU2_PPO_CONFIG:-config_ppo.yaml}"
+      if [[ "${TAU2_PPO_CONFIG:-}" == */* || ! -f "${PPO_CONFIG}" ]]; then
+        printf 'TAU2_PPO_CONFIG must name a file in examples/tau2: %s\n' \
+          "${TAU2_PPO_CONFIG:-}" >&2
+        exit 2
+      fi
       exec "${PYTHON_BIN}" "${POLICY_ENTRY}" \
-        --config "${REPO_ROOT}/examples/tau2/config_ppo.yaml" \
+        --config "${PPO_CONFIG}" \
         "$@"
     fi
     if [[ "${ALGORITHM}" == "sao" ]]; then
