@@ -211,6 +211,14 @@ class Tau2AsyncEvalTrainer(Tau2ApiStatsMixin, AsyncEvalPPOTrainer):
         groups = prepare(*args, **kwargs)
         if getattr(self.config, "user_reliability_weight", False):
             self._prepare_reliability(groups, prepare.epoch + 1)
+        if getattr(self.config, "selfcheck", False):
+            from examples.tau2.selfcheck_weights import attach_selfcheck_weights
+
+            # On the real groups, before DP padding, so the statistics count
+            # episodes; padding rows get omega=0 in pad_groups_for_dispatch.
+            self._selfcheck_stats = attach_selfcheck_weights(
+                groups, require_column=True
+            )
         physical, padding = pad_groups_for_dispatch(
             groups, self.actor.parallel_strategy.dp_size
         )
@@ -232,6 +240,8 @@ class Tau2AsyncEvalTrainer(Tau2ApiStatsMixin, AsyncEvalPPOTrainer):
         stats.update(self._batch_counts)
         if getattr(self.config, "user_reliability_weight", False):
             stats.update(self._reliability_stats)
+        if getattr(self.config, "selfcheck", False):
+            stats.update(self._selfcheck_stats)
         return stats
 
     def _dedicated_eval_sglang_config(self) -> SGLangConfig:

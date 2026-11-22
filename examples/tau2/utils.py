@@ -17,6 +17,7 @@ from tau2.data_model.simulation import RewardInfo
 from tau2.data_model.tasks import Task
 
 from areal.api.cli_args import PPOActorConfig, PPOCriticConfig
+from areal.selfcheck.schema import PROMPT_VERSIONS
 from areal.trainer.async_eval import AsyncEvalPPOConfig
 from areal.trainer.rollout_batch import FiniteEpochBatcher  # noqa: F401
 
@@ -304,22 +305,54 @@ class Tau2PPOConfig(AsyncEvalPPOConfig):
     user_reliability_weight: bool = False
     user_reliability_shrink_k: float = 2.0
     user_reliability_warmup_epochs: int = 2
-    # Post-task self-check. After an episode ends and its reward is fixed, the
-    # same actor reports user-side events as JSON; a lookup turns them into
+    # Post-task self-check. After an episode ends and its reward is fixed, an
+    # external scorer model (an OpenAI-compatible endpoint, like the user
+    # simulator) reports user-side events as JSON; a lookup turns them into
     # Q_i and omega_i = stopgrad(Q_i) scales only that trajectory's policy
-    # surrogate loss. The self-check turn never enters the actor loss, the GAE
-    # or the token count.
+    # surrogate loss. The scorer request never passes through the policy proxy
+    # session, so its tokens never enter the actor loss, the GAE or the token
+    # count.
     selfcheck: bool = False
     # "full" re-serialises the transcript with [#n] ids so events can be
-    # located; "lite" appends the instruction to the episode's own context, so
-    # the shared system+tools prefix stays cached but no ids are visible.
+    # located; "lite" sends the episode's own system+tools+turns with the
+    # instruction appended, so the scorer sees no ids.
     selfcheck_variant: str = "full"
     # "trajectory" applies one omega_i to the whole episode. "turn" applies
-    # omega_it over message ranges, needs variant="full", and is deferred.
+    # omega_it over message ranges and needs variant="full".
     selfcheck_weighting: str = "trajectory"
     # The model reads English; the Chinese templates exist for review only.
     selfcheck_language: str = "en"
-    selfcheck_max_tokens: int = 1024
+    # Completion cap. The scorer is a thinking model: at 4096, 46% of replies
+    # were invalid, and an invalid reply falls back to Q=1.0. Every 27B
+    # measurement used 16384.
+    selfcheck_max_tokens: int = 16384
+    # One of areal.selfcheck.schema.PROMPT_VERSIONS; 4.3 shows the scorer the
+    # user simulator's script and needs every task to carry a user_scenario.
+    selfcheck_prompt_version: str = "4.3"
+    # Scorer endpoint; both required when selfcheck is on. The model name is
+    # not pinned: the returned name is logged instead.
+    selfcheck_model: str | None = None
+    selfcheck_base_url: str | None = None
+    # Name of the environment variable holding the scorer key, never the key.
+    selfcheck_api_key_env: str = "SELFCHECK_API_KEY"
+    # Decoding, as in the offline v4.3 runs: greedy first attempt under the
+    # grammar-compilable JSON schema, then resample while the reply does not
+    # parse. Retries need a temperature above 0: at 0 the server reproduces
+    # the same reply, so a retry would be a replay.
+    selfcheck_temperature: float = 0.0
+    selfcheck_json_schema: bool = True
+    selfcheck_max_attempts: int = 3
+    selfcheck_retry_temperature: float = 0.7
+    # Seconds for one scorer request, and for the whole retry loop; the latter
+    # bounds how long one episode can hold a rollout slot after it ends.
+    selfcheck_request_timeout: float = 600.0
+    selfcheck_deadline_seconds: float = 600.0
+    # Concurrent scorer requests per rollout process.
+    selfcheck_concurrency: int = 32
+    # Skip episodes with reward 1. Off by default: every episode is scored so
+    # the records can judge the prompt; the reward gate still keeps omega=1
+    # for R>=1, so scoring them does not change the training signal.
+    selfcheck_skip_success: bool = False
     critic_head_lr: float | None = None
     # Episode attempts after the first, as `tau2 run --max-retries` (default 3).
     infra_retries: int = 3
@@ -369,24 +402,74 @@ class Tau2PPOConfig(AsyncEvalPPOConfig):
             raise ValueError("selfcheck_weighting must be 'trajectory' or 'turn'")
         if self.selfcheck_language not in ("en", "zh"):
             raise ValueError("selfcheck_language must be 'en' or 'zh'")
-        if (
-            isinstance(self.selfcheck_max_tokens, bool)
-            or not isinstance(self.selfcheck_max_tokens, int)
-            or self.selfcheck_max_tokens < 1
+        for name in (
+            "selfcheck_max_tokens",
+            "selfcheck_max_attempts",
+            "selfcheck_concurrency",
         ):
-            raise ValueError("selfcheck_max_tokens must be a positive integer")
-        if self.selfcheck_weighting == "turn":
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise ValueError(f"{name} must be a positive integer")
+        for name in ("selfcheck_json_schema", "selfcheck_skip_success"):
+            if not isinstance(getattr(self, name), bool):
+                raise ValueError(f"{name} must be a bool")
+        if self.selfcheck_prompt_version not in PROMPT_VERSIONS:
+            raise ValueError(
+                f"selfcheck_prompt_version must be one of {PROMPT_VERSIONS}"
+            )
+        for name in ("selfcheck_temperature", "selfcheck_retry_temperature"):
+            value = getattr(self, name)
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+                or value < 0
+            ):
+                raise ValueError(f"{name} must be finite and non-negative")
+        if self.selfcheck_max_attempts > 1 and self.selfcheck_retry_temperature <= 0:
+            raise ValueError(
+                "selfcheck_retry_temperature must exceed 0 when "
+                "selfcheck_max_attempts > 1: at 0 a retry replays the same reply"
+            )
+        for name in ("selfcheck_request_timeout", "selfcheck_deadline_seconds"):
+            value = getattr(self, name)
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+                or value <= 0
+            ):
+                raise ValueError(f"{name} must be finite and positive")
+        if (
+            not isinstance(self.selfcheck_api_key_env, str)
+            or not self.selfcheck_api_key_env
+        ):
+            raise ValueError("selfcheck_api_key_env must be a non-empty string")
+        if self.selfcheck_api_key_env in _POLICY_SESSION_KEY_ENV_NAMES:
+            raise ValueError(
+                "selfcheck_api_key_env must not alias a policy proxy session key"
+            )
+        if self.selfcheck_weighting == "turn" and self.selfcheck_variant != "full":
             # omega_it needs the [#n] ids to map an event onto a token range.
-            if self.selfcheck_variant != "full":
-                raise ValueError(
-                    "selfcheck_weighting='turn' requires selfcheck_variant='full'"
-                )
-            raise NotImplementedError(
-                "turn-level omega_it is not implemented yet; use "
-                "selfcheck_weighting='trajectory'"
+            raise ValueError(
+                "selfcheck_weighting='turn' requires selfcheck_variant='full'"
             )
         if not self.selfcheck:
             return
+        # Only Tau2PPOTrainer attaches omega; under any other algorithm the
+        # switch would train an unweighted baseline while the config says not.
+        if self.algorithm != "ppo":
+            raise ValueError("selfcheck requires algorithm='ppo'")
+        # Solo mode has no user, so there is no user-side event to report.
+        if self.econfig.solo_mode:
+            raise ValueError("selfcheck requires econfig.solo_mode=False")
+        if not isinstance(self.selfcheck_model, str) or not self.selfcheck_model:
+            raise ValueError("selfcheck requires selfcheck_model")
+        if not isinstance(self.selfcheck_base_url, str):
+            raise ValueError("selfcheck requires selfcheck_base_url")
+        parts = urlsplit(self.selfcheck_base_url)
+        if parts.scheme not in ("http", "https") or not parts.netloc:
+            raise ValueError("selfcheck_base_url must be an http(s) URL with a host")
         # omega_i scales one trajectory's surrogate loss. Batch-level whitening
         # recentres the batch across clean and polluted trajectories, which is
         # the comparison this version is meant to make; it stays off here.

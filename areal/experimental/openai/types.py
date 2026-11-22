@@ -2,6 +2,7 @@
 
 from __future__ import annotations  # noqa
 
+import math
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
@@ -14,6 +15,15 @@ from openai.types.responses.response_input_param import ResponseInputParam
 from areal.api import ModelResponse
 
 CONTEXT_LENGTH_EXCEEDED_MARKER = "areal_context_limit"
+
+
+def _is_unit_interval(value: Any) -> bool:
+    return (
+        not isinstance(value, bool)
+        and isinstance(value, int | float)
+        and math.isfinite(value)
+        and 0 <= value <= 1
+    )
 
 
 class ContextLengthExceededError(ValueError):
@@ -340,6 +350,9 @@ class InteractionWithTokenLogpReward:
             result["critic_prefix_lengths"] = torch.tensor(
                 [len(prefix)], dtype=torch.long
             )
+        # Self-check sits before the user-boundary block: its flagged branch
+        # returns early and would otherwise skip these keys.
+        self._add_selfcheck_tensors(result)
         if "user_boundary_types" in self.episode_metadata:
             kinds = self.episode_metadata["user_boundary_types"]
             origin = result["action_origin_mask"][0].bool()
@@ -441,6 +454,70 @@ class InteractionWithTokenLogpReward:
             ):
                 raise ValueError("user_td_beta must be finite and in [0, 1]")
             result["user_td_beta"] = torch.tensor([beta], dtype=torch.float32)
+
+    def _add_selfcheck_tensors(self, result: dict[str, torch.Tensor]) -> None:
+        """Materialize the post-task self-check outcome, when the workflow sent one.
+
+        The scorer runs outside the policy session, so only these scalar and
+        per-token weight columns are added; no existing key changes.
+        """
+        metadata = self.episode_metadata
+        scalar_keys = ("selfcheck_q", "selfcheck_status", "selfcheck_elapsed_s")
+        present = [key for key in scalar_keys if key in metadata]
+        if not present and "selfcheck_turn_q" not in metadata:
+            return
+        if len(present) != len(scalar_keys):
+            raise ValueError("Incomplete self-check metadata")
+        q = metadata["selfcheck_q"]
+        if not _is_unit_interval(q):
+            raise ValueError("selfcheck_q must be finite and in [0, 1]")
+        status = metadata["selfcheck_status"]
+        if isinstance(status, bool) or not isinstance(status, int):
+            raise ValueError("selfcheck_status must be an int")
+        if not 0 <= status <= torch.iinfo(torch.int8).max:
+            raise ValueError("selfcheck_status out of int8 range")
+        elapsed = metadata["selfcheck_elapsed_s"]
+        if (
+            isinstance(elapsed, bool)
+            or not isinstance(elapsed, int | float)
+            or not math.isfinite(elapsed)
+            or elapsed < 0
+        ):
+            raise ValueError("selfcheck_elapsed_s must be finite and non-negative")
+        result["selfcheck_q"] = torch.tensor([float(q)], dtype=torch.float32)
+        result["selfcheck_status"] = torch.tensor([status], dtype=torch.int8)
+        result["selfcheck_elapsed_s"] = torch.tensor(
+            [float(elapsed)], dtype=torch.float32
+        )
+        if "selfcheck_turn_q" not in metadata:
+            return
+        turn_q = metadata["selfcheck_turn_q"]
+        if not isinstance(turn_q, list) or not all(
+            _is_unit_interval(value) for value in turn_q
+        ):
+            raise ValueError("selfcheck_turn_q must be a list of values in [0, 1]")
+        origin = result["action_origin_mask"][0].bool()
+        turns = result["turn_ids"][0]
+        # Last token of each generated segment, one per policy completion.
+        ends = torch.nonzero(
+            origin & ~torch.cat((origin[1:], origin.new_zeros(1))),
+            as_tuple=False,
+        ).flatten()
+        if len(turn_q) != ends.numel():
+            raise ValueError(
+                f"selfcheck_turn_q has {len(turn_q)} entries for "
+                f"{ends.numel()} generated segments"
+            )
+        if not torch.equal(
+            turns[ends],
+            torch.arange(len(turn_q), device=turns.device, dtype=turns.dtype),
+        ):
+            raise ValueError("selfcheck_turn_q order does not match generated turn_ids")
+        table = torch.tensor(turn_q, dtype=torch.float32, device=turns.device)
+        weights = torch.ones(turns.shape, dtype=torch.float32, device=turns.device)
+        generated = turns >= 0
+        weights[generated] = table[turns[generated].long()]
+        result["selfcheck_turn_q"] = weights.unsqueeze(0)
 
     def apply_episode_result(
         self,

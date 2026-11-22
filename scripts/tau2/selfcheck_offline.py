@@ -46,7 +46,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import collections
-import dataclasses
 import glob
 import json
 import os
@@ -55,26 +54,19 @@ import time
 from pathlib import Path
 from typing import Any
 
-from examples.tau2.selfcheck import (
-    NormalizedTrajectory,
-    format_user_script,
-    load_simulations,
-    to_openai_messages,
-)
+from examples.tau2.selfcheck import NormalizedTrajectory, load_simulations
 
-from areal.selfcheck import (
-    max_message_id,
-    parse_self_check,
-    render_transcript,
-    result_q,
+# EpisodeContext and user_script_for are re-exported: callers and tests import
+# them from the offline script.
+from examples.tau2.selfcheck_scorer import (  # noqa: F401
+    EpisodeContext,
+    user_script_for,
 )
-from areal.selfcheck.prompt import (
-    PROMPT_VERSIONS,
-    ROLE_TAG_VERSIONS,
-    SCRIPT_VERSIONS,
-    build_instruction,
-)
-from areal.selfcheck.schema import DEFAULT_PROMPT_VERSION, decoding_schema
+from examples.tau2.selfcheck_scorer import build_request as _build_request
+from examples.tau2.selfcheck_scorer import score_one as _score_one
+
+from areal.selfcheck.prompt import PROMPT_VERSIONS
+from areal.selfcheck.schema import DEFAULT_PROMPT_VERSION
 from areal.utils import logging
 
 logger = logging.getLogger("SelfCheckOffline")
@@ -101,14 +93,6 @@ def infer_condition(path: str) -> str:
         if stem.lower().startswith(domain + "_"):
             return stem[len(domain) + 1 :]
     return stem
-
-
-@dataclasses.dataclass
-class EpisodeContext:
-    """The system prompt and tool schemas the policy ran with."""
-
-    system_prompt: str
-    tools: list[dict[str, Any]]
 
 
 _CONTEXT_CACHE: dict[str, EpisodeContext] = {}
@@ -153,24 +137,16 @@ def episode_context(domain: str) -> EpisodeContext:
     return context
 
 
-def user_script_for(trajectory: NormalizedTrajectory, version: str) -> str | None:
-    """The script block for a script-carrying prompt version, or None.
-
-    Raises:
-        ValueError: If the version needs a script and this trajectory has none.
-            Falling back to the script-free wording would put two different
-            prompts in one records.jsonl with nothing left to tell them apart.
-    """
-    if version not in SCRIPT_VERSIONS:
+def _lite_context(variant: str, domain: str | None) -> EpisodeContext | None:
+    """The offline source of the lite variant's context: the per-domain registry."""
+    if variant != "lite":
         return None
-    script = format_user_script(trajectory.meta.get("user_scenario"))
-    if not script:
+    if domain is None:
         raise ValueError(
-            f"prompt version {version} needs the user script, but "
-            f"{trajectory.source_id} carries no usable user_scenario "
-            f"(its source file may have no 'tasks' list)"
+            "the lite variant needs the domain to rebuild the system prompt "
+            "and tool schemas; pass --domain or name files <domain>_*.json"
         )
-    return script
+    return episode_context(domain)
 
 
 def build_request(
@@ -181,41 +157,17 @@ def build_request(
     domain: str | None,
     version: str = DEFAULT_PROMPT_VERSION,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]] | None, int]:
-    """Build ``(messages, tools, max_message_id)`` for one trajectory."""
-    top_id = max_message_id(trajectory.messages)
-    script = user_script_for(trajectory, version)
+    """Build ``(messages, tools, max_message_id)`` for one trajectory.
 
-    if variant == "full":
-        instruction = build_instruction(
-            "full",
-            language,
-            transcript=render_transcript(
-                trajectory.messages, role_tags=version in ROLE_TAG_VERSIONS
-            ),
-            version=version,
-            user_script=script,
-        )
-        return [{"role": "user", "content": instruction}], None, top_id
-
-    if domain is None:
-        raise ValueError(
-            "the lite variant needs the domain to rebuild the system prompt "
-            "and tool schemas; pass --domain or name files <domain>_*.json"
-        )
-    context = episode_context(domain)
-    messages: list[dict[str, Any]] = [
-        {"role": "system", "content": context.system_prompt}
-    ]
-    messages.extend(to_openai_messages(trajectory.raw_messages))
-    messages.append(
-        {
-            "role": "user",
-            "content": build_instruction(
-                "lite", language, version=version, user_script=script
-            ),
-        }
+    Resolves the lite context from *domain*, then defers to the shared builder.
+    """
+    return _build_request(
+        trajectory,
+        variant=variant,
+        language=language,
+        context=_lite_context(variant, domain),
+        version=version,
     )
-    return messages, context.tools, top_id
 
 
 async def score_one(
@@ -234,161 +186,22 @@ async def score_one(
     max_attempts: int = 1,
     retry_temperature: float = 0.7,
 ) -> dict[str, Any]:
-    """Send the self-check request, retrying while the reply does not parse.
-
-    The first attempt runs at *temperature*; retries run at
-    *retry_temperature*, which must be above zero.  On this server
-    ``temperature=0`` is bit-reproducible (four sequential identical requests
-    returned the identical string), so retrying at zero would resample the same
-    failure and the rejection loop would be a no-op.
-    """
-    messages, tools, top_id = build_request(
+    """Score one trajectory; see ``examples.tau2.selfcheck_scorer.score_one``."""
+    return await _score_one(
+        client,
         trajectory,
         variant=variant,
         language=language,
-        domain=domain,
+        context=_lite_context(variant, domain),
+        model=model,
         version=version,
+        temperature=temperature,
+        max_tokens=max_tokens,
+        semaphore=semaphore,
+        json_schema_decoding=json_schema_decoding,
+        max_attempts=max_attempts,
+        retry_temperature=retry_temperature,
     )
-    base: dict[str, Any] = {
-        "model": model,
-        "messages": messages,
-        "max_completion_tokens": max_tokens,
-    }
-    if tools:
-        base["tools"] = tools
-    if json_schema_decoding:
-        base["response_format"] = {
-            "type": "json_schema",
-            "json_schema": {
-                "name": f"selfcheck_{variant}",
-                "schema": decoding_schema(variant, version),  # type: ignore[arg-type]
-            },
-        }
-
-    started = time.monotonic()
-    record: dict[str, Any] | None = None
-    for attempt in range(1, max_attempts + 1):
-        kwargs = dict(
-            base,
-            temperature=temperature if attempt == 1 else retry_temperature,
-        )
-        async with semaphore:
-            try:
-                response = await client.chat.completions.create(**kwargs)
-            except Exception as exc:  # noqa: BLE001 - recorded, not swallowed
-                logger.warning(
-                    "request failed for %s (attempt %d): %s",
-                    trajectory.source_id,
-                    attempt,
-                    exc,
-                )
-                record = _record(
-                    trajectory,
-                    variant=variant,
-                    version=version,
-                    top_id=top_id,
-                    output="",
-                    failure_override="request_error",
-                    detail=str(exc),
-                    elapsed=time.monotonic() - started,
-                    attempts=attempt,
-                )
-                continue
-
-        choice = response.choices[0]
-        output = choice.message.content or ""
-        # A tools-enabled request can come back as a structured tool call rather
-        # than text; surface it so it lands in the `tool_call` failure class.
-        if not output and getattr(choice.message, "tool_calls", None):
-            output = "<tool_call>" + json.dumps(
-                [
-                    {"name": c.function.name, "arguments": c.function.arguments}
-                    for c in choice.message.tool_calls
-                ],
-                ensure_ascii=False,
-            )
-        usage = getattr(response, "usage", None)
-        record = _record(
-            trajectory,
-            variant=variant,
-            version=version,
-            top_id=top_id,
-            output=output,
-            elapsed=time.monotonic() - started,
-            usage={
-                "prompt_tokens": getattr(usage, "prompt_tokens", None),
-                "completion_tokens": getattr(usage, "completion_tokens", None),
-            }
-            if usage
-            else None,
-            finish_reason=choice.finish_reason,
-            attempts=attempt,
-        )
-        if attempt == 1:
-            # The honest "does this prompt work" number, before any retry.
-            first = record["failure"]
-        record["first_attempt_failure"] = first
-        if record["failure"] == "ok":
-            break
-
-    assert record is not None
-    record.setdefault("first_attempt_failure", record["failure"])
-    return record
-
-
-def _record(
-    trajectory: NormalizedTrajectory,
-    *,
-    variant: str,
-    top_id: int,
-    version: str = DEFAULT_PROMPT_VERSION,
-    output: str,
-    elapsed: float,
-    failure_override: str | None = None,
-    detail: str = "",
-    usage: dict[str, Any] | None = None,
-    finish_reason: str | None = None,
-    attempts: int = 1,
-) -> dict[str, Any]:
-    if failure_override is not None:
-        failure, events, q, parsed_detail = failure_override, [], 1.0, detail
-        compliance: tuple[str, ...] = ()
-    else:
-        result = parse_self_check(
-            output,
-            variant=variant,  # type: ignore[arg-type]
-            max_message_id=top_id if variant == "full" else None,
-            version=version,
-        )
-        failure = result.failure
-        events = [dataclasses.asdict(e) for e in result.events]
-        q = result_q(result)
-        parsed_detail = result.detail
-        compliance = result.compliance
-
-    return {
-        "source_id": trajectory.source_id,
-        "meta": trajectory.meta,
-        "reward": trajectory.reward,
-        "termination_reason": trajectory.termination_reason,
-        "n_messages": len(trajectory.messages),
-        "max_message_id": top_id,
-        "positional_ids": trajectory.positional_ids,
-        "variant": variant,
-        "prompt_version": version,
-        "failure": failure,
-        "detail": parsed_detail,
-        # Prompt rules the output broke without being invalid; see parse_self_check.
-        "compliance": list(compliance),
-        "q": q,
-        "omega": q,
-        "events": events,
-        "raw_output": output,
-        "finish_reason": finish_reason,
-        "attempts": attempts,
-        "usage": usage,
-        "elapsed_s": round(elapsed, 3),
-    }
 
 
 def _verify_records_file(path: Path, records: list[dict[str, Any]]) -> str | None:

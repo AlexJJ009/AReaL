@@ -85,8 +85,12 @@ def test_omega_scales_the_gradient_by_exactly_omega():
 # -- expansion onto training groups ---------------------------------------
 
 
-def _group(n: int, seq: int, q: list[float] | None):
-    group = {"input_ids": torch.zeros(n, seq, dtype=torch.long)}
+def _group(n: int, seq: int, q: list[float] | None, rewards: list[float] | None = None):
+    # Failed episodes by default, so the reward gate leaves omega = Q.
+    group = {
+        "input_ids": torch.zeros(n, seq, dtype=torch.long),
+        "original_rewards": torch.tensor(rewards or [0.0] * n),
+    }
     if q is not None:
         group["selfcheck_q"] = torch.tensor(q, dtype=torch.float32)
     return group
@@ -227,7 +231,7 @@ def test_attach_selfcheck_weights_gates_on_reward_and_reports_the_count():
         {
             "input_ids": torch.zeros(2, 4, dtype=torch.long),
             "selfcheck_q": torch.tensor([0.25, 0.25]),
-            "rewards": torch.tensor([1.0, 0.0]),
+            "original_rewards": torch.tensor([1.0, 0.0]),
         }
     ]
     # Act
@@ -240,17 +244,286 @@ def test_attach_selfcheck_weights_gates_on_reward_and_reports_the_count():
     assert stats["selfcheck/downweighted_fraction"] == 0.5
 
 
-def test_attach_selfcheck_weights_without_a_reward_column_stays_ungated():
-    """Test that a group predating the reward column is weighted by Q alone."""
+def test_attach_selfcheck_weights_with_reward_key_none_is_ungated():
+    """Test that the gate is switched off only by an explicit reward_key=None."""
     # Arrange
-    groups = [
-        {
-            "input_ids": torch.zeros(1, 4, dtype=torch.long),
-            "selfcheck_q": torch.tensor([0.25]),
-        }
-    ]
+    groups = [_group(1, 4, [0.25], rewards=[1.0])]
     # Act
-    stats = attach_selfcheck_weights(groups)
+    stats = attach_selfcheck_weights(groups, reward_key=None)
     # Assert
     assert groups[0]["selfcheck_weight"][0, 0].item() == 0.25
     assert stats["selfcheck/reward_gated"] == 0.0
+
+
+def test_attach_selfcheck_weights_without_a_reward_column_raises():
+    """Test that a missing reward column fails instead of silently ungating."""
+    # Arrange
+    group = _group(1, 4, [0.25])
+    del group["original_rewards"]
+    # Act / Assert
+    with pytest.raises(ValueError, match="no original_rewards column"):
+        attach_selfcheck_weights([group])
+
+
+def test_attach_selfcheck_weights_gates_on_original_not_normalised_rewards():
+    """I9: the gate reads the raw reward, not the group-normalised one."""
+
+    # Arrange: a success whose normalised reward is 0.3.
+    def groups():
+        group = _group(1, 4, [0.25], rewards=[1.0])
+        group["rewards"] = torch.tensor([0.3])
+        return [group]
+
+    on_original = groups()
+    on_normalised = groups()
+    # Act
+    attach_selfcheck_weights(on_original)
+    attach_selfcheck_weights(on_normalised, reward_key="rewards")
+    # Assert
+    assert on_original[0]["selfcheck_weight"][0, 0].item() == 1.0
+    # Control: gating on the normalised column misreads the success as failure.
+    assert on_normalised[0]["selfcheck_weight"][0, 0].item() == 0.25
+
+
+# --- require_column (training) ---------------------------------------------
+
+
+def test_attach_with_require_column_refuses_a_group_without_q():
+    """I4 control: self-check on but unscored groups must not train as baseline."""
+    # Arrange
+    groups = [_group(1, 3, [0.5]), _group(2, 3, None)]
+    # Act / Assert
+    with pytest.raises(ValueError, match="group 1 has no selfcheck_q"):
+        attach_selfcheck_weights(groups, require_column=True)
+
+
+def test_attach_with_require_column_accepts_scored_groups():
+    """Test that require_column changes nothing when every group is scored."""
+    # Arrange
+    strict, lenient = [_group(2, 3, [1.0, 0.25])], [_group(2, 3, [1.0, 0.25])]
+    # Act
+    strict_stats = attach_selfcheck_weights(strict, require_column=True)
+    lenient_stats = attach_selfcheck_weights(lenient)
+    # Assert
+    torch.testing.assert_close(
+        strict[0]["selfcheck_weight"], lenient[0]["selfcheck_weight"], rtol=0, atol=0
+    )
+    assert strict_stats == lenient_stats
+
+
+# --- outcome statistics ----------------------------------------------------
+
+
+def test_attach_reports_scorer_outcomes_and_latency_of_requests():
+    """Test that status fractions count episodes and elapsed skips no-request ones."""
+    from examples.tau2.selfcheck_scorer import SELFCHECK_STATUS
+
+    # Arrange: ok, invalid, request_error, skipped_success, two more ok.
+    codes = ["ok", "invalid", "request_error", "skipped_success", "ok", "ok"]
+    group = _group(6, 3, [1.0] * 6)
+    group["selfcheck_status"] = torch.tensor(
+        [SELFCHECK_STATUS[c] for c in codes], dtype=torch.int8
+    )
+    # The skipped episode's 0.0 must not drag the median down.
+    group["selfcheck_elapsed_s"] = torch.tensor([10.0, 30.0, 50.0, 0.0, 20.0, 40.0])
+    # Act
+    stats = attach_selfcheck_weights([group])
+    # Assert
+    assert stats["selfcheck/invalid"] == pytest.approx(1 / 6)
+    assert stats["selfcheck/request_error"] == pytest.approx(1 / 6)
+    assert stats["selfcheck/skipped_success"] == pytest.approx(1 / 6)
+    assert stats["selfcheck/deadline"] == 0.0
+    assert stats["selfcheck/no_script"] == 0.0
+    assert stats["selfcheck/elapsed_p50"] == 30.0
+    assert stats["selfcheck/elapsed_max"] == 50.0
+
+
+def test_attach_logs_outcome_keys_as_zero_without_status_columns():
+    """Test that the outcome curves exist even when no episode reported one."""
+    # Act
+    stats = attach_selfcheck_weights([_group(1, 3, [1.0])])
+    # Assert
+    for name in (
+        "invalid",
+        "request_error",
+        "skipped_success",
+        "elapsed_p50",
+        "elapsed_max",
+    ):
+        assert stats[f"selfcheck/{name}"] == 0.0
+
+
+# --- actor: omega never reaches the critic (I5) and follows the roll --------
+
+
+def _actor_and_batch():
+    from tests.test_user_td_split import actor, batch
+
+    return actor(1.0), batch
+
+
+def test_selfcheck_weight_changes_advantages_but_not_returns():
+    """I5: two omegas on the same data give identical returns, different advantages."""
+    # Arrange
+    policy, batch = _actor_and_batch()
+    low, high = batch(), batch()
+    low["selfcheck_weight"] = torch.full_like(low["values"], 0.25)
+    high["selfcheck_weight"] = torch.full_like(high["values"], 0.8)
+    # Act
+    low_out = policy._compute_advantages(low)
+    high_out = policy._compute_advantages(high)
+    # Assert
+    torch.testing.assert_close(low_out["returns"], high_out["returns"], rtol=0, atol=0)
+    assert not torch.equal(low_out["advantages"], high_out["advantages"])
+    torch.testing.assert_close(
+        low_out["advantages"] * 0.8, high_out["advantages"] * 0.25, rtol=1e-6, atol=0
+    )
+
+
+def test_selfcheck_weight_of_ones_matches_the_unweighted_actor():
+    """I5 control: omega = 1 everywhere reproduces the no-selfcheck advantages."""
+    # Arrange
+    policy, batch = _actor_and_batch()
+    weighted = batch()
+    weighted["selfcheck_weight"] = torch.ones_like(weighted["values"])
+    # Act
+    plain = policy._compute_advantages(batch())
+    result = policy._compute_advantages(weighted)
+    # Assert
+    for key in ("advantages", "returns", "loss_mask"):
+        torch.testing.assert_close(result[key], plain[key], rtol=0, atol=0)
+
+
+def test_selfcheck_weight_is_rolled_like_the_loss_mask():
+    """A weight on input token t scales the advantage at rolled position t-1.
+
+    ``loss_mask`` and ``turn_ids`` are rolled by -1 to the next-token convention;
+    omega is input-aligned, so it must be rolled too. Constant rows pass under
+    any convention, so only token 1 (the first action token of ``batch()``)
+    carries a weight below one.
+    """
+    # Arrange
+    policy, batch = _actor_and_batch()
+    weighted = batch()
+    omega = torch.ones_like(weighted["values"])
+    omega[0, 1] = 0.25
+    weighted["selfcheck_weight"] = omega
+    # Act
+    plain = policy._compute_advantages(batch())
+    result = policy._compute_advantages(weighted)
+    # Assert
+    expected = plain["advantages"].clone()
+    expected[0, 0] *= 0.25
+    assert plain["advantages"][0, 0] != 0
+    torch.testing.assert_close(result["advantages"], expected, rtol=0, atol=0)
+
+
+# --- trainer: the switch decides whether omega is attached (I4) --------------
+
+
+def _batch_trainer(monkeypatch, tmp_path, *, selfcheck):
+    from types import SimpleNamespace
+
+    from examples.tau2.api_reliability import Tau2ApiStatsMixin
+    from examples.tau2.evaluation import Tau2PPOTrainer
+
+    # The API-failure counters need a full econfig; only the batch stats matter.
+    monkeypatch.setattr(Tau2ApiStatsMixin, "_additional_stats", lambda self: {})
+
+    trainer = object.__new__(Tau2PPOTrainer)
+    trainer.config = SimpleNamespace(
+        selfcheck=selfcheck,
+        user_reliability_weight=False,
+        resolve_min_usable_group_size=lambda: 1,
+        max_skipped_tasks_per_epoch=0,
+        experiment_name="selfcheck",
+        trial_name="test",
+        cluster=SimpleNamespace(fileroot=str(tmp_path)),
+    )
+    trainer.rollout = SimpleNamespace()
+    trainer.actor = SimpleNamespace(parallel_strategy=SimpleNamespace(dp_size=2))
+    return trainer
+
+
+def _prepare(groups):
+    from unittest.mock import Mock
+
+    prepare = Mock(return_value=groups)
+    prepare.epoch = 0
+    return prepare
+
+
+def _rollout_group():
+    from tests.test_user_td_split import batch
+
+    group = batch()
+    group["original_rewards"] = group["rewards"].clone()
+    return group
+
+
+def test_trainer_with_selfcheck_off_never_attaches_omega(monkeypatch, tmp_path):
+    """I4 (trainer): self-check off adds no selfcheck_* key to the batch."""
+    pytest.importorskip("tau2")
+    import examples.tau2.selfcheck_weights as weights
+
+    # Arrange
+    def forbidden(*args, **kwargs):
+        pytest.fail("attach_selfcheck_weights ran with the self-check off")
+
+    monkeypatch.setattr(weights, "attach_selfcheck_weights", forbidden)
+    trainer = _batch_trainer(monkeypatch, tmp_path, selfcheck=False)
+    # Act
+    physical = trainer._prepare_training_batch(_prepare([_rollout_group()]))
+    stats = trainer._additional_stats()
+    # Assert
+    assert len(physical) == 2  # one real group plus DP padding
+    for group in physical:
+        assert not [key for key in group if key.startswith("selfcheck")]
+    assert not [key for key in stats if key.startswith("selfcheck")]
+
+
+def test_trainer_with_selfcheck_on_attaches_omega_and_reports_it(monkeypatch, tmp_path):
+    """I4 contrast: self-check on attaches omega, zeroes padding, logs stats."""
+    pytest.importorskip("tau2")
+    # Arrange
+    group = _rollout_group()
+    group["selfcheck_q"] = torch.tensor([0.5])
+    group["original_rewards"] = torch.tensor([0.0])
+    trainer = _batch_trainer(monkeypatch, tmp_path, selfcheck=True)
+    # Act
+    physical = trainer._prepare_training_batch(_prepare([group]))
+    stats = trainer._additional_stats()
+    # Assert
+    torch.testing.assert_close(
+        physical[0]["selfcheck_weight"],
+        torch.full_like(group["values"], 0.5),
+        rtol=0,
+        atol=0,
+    )
+    assert not physical[1]["selfcheck_weight"].count_nonzero()
+    assert stats["selfcheck/episodes"] == 1.0
+    assert stats["selfcheck/omega_min"] == 0.5
+
+
+def test_trainer_with_selfcheck_on_refuses_unscored_groups(monkeypatch, tmp_path):
+    """I4 control: self-check on with no selfcheck_q column fails the step."""
+    pytest.importorskip("tau2")
+    trainer = _batch_trainer(monkeypatch, tmp_path, selfcheck=True)
+    with pytest.raises(ValueError, match="no selfcheck_q column"):
+        trainer._prepare_training_batch(_prepare([_rollout_group()]))
+
+
+def test_compute_omega_weights_gates_token_aligned_scores_per_row():
+    """Turn-level [B, T] scores: the reward gate lifts the whole successful row."""
+    # Arrange
+    scores = torch.tensor([[1.0, 0.25, 0.5], [0.8, 0.25, 1.0]])
+    rewards = torch.tensor([0.0, 1.0])
+    # Act
+    omega = compute_omega_weights(scores, rewards=rewards)
+    # Assert
+    expected = torch.tensor([[1.0, 0.25, 0.5], [1.0, 1.0, 1.0]])
+    torch.testing.assert_close(omega, expected, rtol=0, atol=0)
+    with pytest.raises(ValueError, match="rewards must match scores"):
+        compute_omega_weights(scores, rewards=torch.tensor([0.0, 1.0, 0.0]))
+    with pytest.raises(ValueError, match="batch_size"):
+        compute_omega_weights(torch.ones(2, 3, 1))

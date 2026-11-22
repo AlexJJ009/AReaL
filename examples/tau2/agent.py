@@ -10,7 +10,7 @@ import os
 import time
 from collections.abc import Awaitable, Iterator
 from contextlib import contextmanager
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from threading import RLock
 from typing import Any, TypeVar
@@ -21,7 +21,13 @@ import litellm
 import tau2.evaluator.evaluator_nl_assertions as tau2_nl_evaluator
 from litellm import register_model
 from tau2.agent.base_agent import HalfDuplexAgent
-from tau2.agent.llm_agent import LLMAgent, LLMAgentState, LLMSoloAgent
+from tau2.agent.llm_agent import (
+    AGENT_INSTRUCTION,
+    SYSTEM_PROMPT,
+    LLMAgent,
+    LLMAgentState,
+    LLMSoloAgent,
+)
 from tau2.config import DEFAULT_RETRY_ATTEMPTS as OFFICIAL_RETRY_ATTEMPTS
 from tau2.config import DEFAULT_RETRY_MIN_WAIT as OFFICIAL_RETRY_DELAY
 from tau2.data_model.message import AssistantMessage, Message, UserMessage
@@ -43,6 +49,11 @@ from examples.tau2.api_reliability import (
 )
 from examples.tau2.contracts import bind_policy_request, strip_policy_reasoning
 from examples.tau2.critic_scenario import critic_scenario_metadata
+from examples.tau2.selfcheck_scorer import (
+    EpisodeContext,
+    SelfCheckSettings,
+    run_selfcheck,
+)
 from examples.tau2.user_boundary import (
     RuleUserBoundaryDetector,
     UserBoundaryDetector,
@@ -318,6 +329,8 @@ class Tau2Runner:
         self.messages: list[Message] = []
         self.nl_judge_calls: list[dict[str, Any]] = []
         self.user_llm_requests: list[dict[str, Any]] = []
+        # What the policy saw, for the lite self-check; set per episode.
+        self.agent_context: EpisodeContext | None = None
 
     def _get_environment(self) -> Environment:
         benchmark_variant.activate(self.econfig.benchmark_variant, [self.domain])
@@ -469,6 +482,15 @@ class Tau2Runner:
                 domain_policy=agent_policy_doc,
                 llm="openai/dummy",
                 llm_args=self._agent_llm_args(),
+            )
+            # The same expression as the offline episode_context(), but from
+            # this episode's env: a task-pack task's policy comes from its db.
+            self.agent_context = EpisodeContext(
+                system_prompt=SYSTEM_PROMPT.format(
+                    domain_policy=agent_policy_doc,
+                    agent_instruction=AGENT_INSTRUCTION,
+                ),
+                tools=[t.openai_schema for t in tools],
             )
             user = RecordingUserSimulator(
                 debug_dir=Path(os.environ.get("TAU2_RUN_ROOT", "."))
@@ -655,6 +677,7 @@ class Tau2AgentWorkflow:
         critic_user_scenario: bool = False,
         critic_tokenizer_path: str | None = None,
         user_reliability_weight: bool = False,
+        selfcheck: dict | SelfCheckSettings | None = None,
     ):
         if econfig is None:
             econfig = Tau2EnvConfig()
@@ -701,6 +724,15 @@ class Tau2AgentWorkflow:
             else user_boundary_detector
         )
         self.user_td_beta_flagged = user_td_beta_flagged
+        if selfcheck is not None and evaluation:
+            raise ValueError("self-check runs on training rollouts only")
+        # Rebuilt here, not in run(), so bad settings fail before an episode
+        # is paid for.  None means off: no request and no selfcheck_* keys.
+        self.selfcheck = (
+            SelfCheckSettings.from_dict(selfcheck)
+            if isinstance(selfcheck, dict)
+            else selfcheck
+        )
         from areal.utils.runtime_audit import write_runtime_audit
 
         write_runtime_audit(
@@ -713,6 +745,11 @@ class Tau2AgentWorkflow:
                 "retry_delay": self.retry_delay,
                 "evaluation": self.evaluation,
                 "trajectory_dir": self.trajectory_dir,
+                **(
+                    {"selfcheck": asdict(self.selfcheck)}
+                    if self.selfcheck is not None
+                    else {}
+                ),
             },
         )
 
@@ -959,6 +996,22 @@ class Tau2AgentWorkflow:
                 },
             )
 
+        selfcheck_metadata = {}
+        if self.selfcheck is not None:
+            # After the completed record and usage line are on disk, so a
+            # cancelled self-check loses neither. The scorer is an external
+            # endpoint, never the policy proxy session.
+            selfcheck_metadata = await run_selfcheck(
+                self.selfcheck,
+                run_info,
+                getattr(runner, "agent_context", None),
+                source_id=record["source_id"],
+                attempt=record["attempt"],
+                sidecar_path=trajectory_record_dir(trajectory_root, record["source_id"])
+                / f"{record['attempt']}.selfcheck.json"
+                if trajectory_root
+                else None,
+            )
         reward_info = (
             run_info.reward_info.model_dump()
             if run_info.reward_info is not None
@@ -987,5 +1040,6 @@ class Tau2AgentWorkflow:
                 **boundary_metadata,
                 **scenario_metadata,
                 **reliability_metadata,
+                **selfcheck_metadata,
             },
         )

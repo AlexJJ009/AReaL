@@ -36,6 +36,7 @@ from areal.selfcheck.transcript import Message, ToolCall
 __all__ = [
     "NormalizedTrajectory",
     "normalize_messages",
+    "policy_turn_by_message_id",
     "to_openai_messages",
     "load_simulations",
     "load_areal_attempt",
@@ -91,15 +92,9 @@ def _tool_calls(raw: dict[str, Any]) -> tuple[ToolCall, ...]:
     return tuple(out)
 
 
-def normalize_messages(
-    raw_messages: list[dict[str, Any]],
-) -> tuple[list[Message], bool]:
-    """Convert tau2 message dicts to :class:`Message`, numbering from 1.
-
-    Returns:
-        ``(messages, positional_ids)``.  ``positional_ids`` is True when
-        ``turn_idx`` was absent on at least one message and positional
-        numbering was used for the whole transcript.
+def _message_ids(raw_messages: list[dict[str, Any]]) -> tuple[list[int], bool]:
+    """The transcript id of each raw message, in input order, and whether the
+    ids are positional.  The single numbering rule for every self-check input.
     """
     if not raw_messages:
         raise ValueError("trajectory has no messages")
@@ -113,10 +108,41 @@ def normalize_messages(
     positional = len(present) != len(turn_indices) or sorted(present) != list(
         range(len(turn_indices))
     )
+    if positional:
+        return list(range(1, len(raw_messages) + 1)), True
+    return [int(raw["turn_idx"]) + 1 for raw in raw_messages], False
 
+
+def policy_turn_by_message_id(raw_messages: list[dict[str, Any]]) -> dict[int, int]:
+    """Map the transcript id of each policy completion to its turn index k.
+
+    A policy completion is an assistant message with ``raw_data``, the rule of
+    ``classify_user_boundaries`` and ``agent.policy_turns``: the orchestrator's
+    fixed greeting has none.  The k-th completion in trajectory order is the
+    exported ``turn_ids == k``.  Ids follow :func:`normalize_messages`, so they
+    are the ``[#n]`` numbers the judge saw.  Other messages are absent.
+    """
+    ids, _ = _message_ids(raw_messages)
+    out: dict[int, int] = {}
+    for message_id, raw in zip(ids, raw_messages):
+        if raw.get("role") == "assistant" and raw.get("raw_data") is not None:
+            out[message_id] = len(out)
+    return out
+
+
+def normalize_messages(
+    raw_messages: list[dict[str, Any]],
+) -> tuple[list[Message], bool]:
+    """Convert tau2 message dicts to :class:`Message`, numbering from 1.
+
+    Returns:
+        ``(messages, positional_ids)``.  ``positional_ids`` is True when
+        ``turn_idx`` was absent on at least one message and positional
+        numbering was used for the whole transcript.
+    """
+    ids, positional = _message_ids(raw_messages)
     messages: list[Message] = []
-    for position, raw in enumerate(raw_messages, start=1):
-        idx = position if positional else int(raw["turn_idx"]) + 1
+    for idx, raw in zip(ids, raw_messages):
         role = raw.get("role", "")
         messages.append(
             Message(
@@ -180,24 +206,31 @@ def to_openai_messages(raw_messages: list[dict[str, Any]]) -> list[dict[str, Any
 def format_user_script(user_scenario: dict[str, Any] | None) -> str | None:
     """Render a tau2 ``user_scenario`` as the script block of prompt 4.3.
 
-    Returns None when the scenario is absent or carries no usable section, so
-    the caller can skip or fail rather than send an empty script.
+    tau2's ``UserScenario.instructions`` is either the structured sections or a
+    plain string; a plain string renders as one ``Instructions:`` block.
+
+    Returns None when the scenario is absent or carries no instruction with
+    content, so the caller can skip or fail rather than send an empty script.
+    A persona alone is not a script: it says who the user is, not what they
+    were told to do, which is what the judge compares the transcript against.
     """
     if not isinstance(user_scenario, dict):
         return None
-    blocks: list[str] = []
-    persona = user_scenario.get("persona")
-    if isinstance(persona, str) and persona.strip():
-        blocks.append(f"Persona: {persona.strip()}")
+    sections: list[str] = []
     instructions = user_scenario.get("instructions")
     if isinstance(instructions, dict):
         for key, label in _SCRIPT_SECTIONS:
             value = instructions.get(key)
             if isinstance(value, str) and value.strip():
-                blocks.append(f"{label}: {value.strip()}")
-    if not blocks:
+                sections.append(f"{label}: {value.strip()}")
+    elif isinstance(instructions, str) and instructions.strip():
+        sections.append(f"Instructions: {instructions.strip()}")
+    if not sections:
         return None
-    return "\n".join(blocks)
+    persona = user_scenario.get("persona")
+    if isinstance(persona, str) and persona.strip():
+        sections.insert(0, f"Persona: {persona.strip()}")
+    return "\n".join(sections)
 
 
 def _simulation_to_trajectory(

@@ -83,6 +83,12 @@ LOGGER_COLORS_EXACT = {
     "Geometry3KReward": "purple",
     "RewardUtils": "purple",
     "RewardAPI": "purple",
+    # Self-check scoring and omega weights - purple (RL-specific)
+    "SelfCheckScorer": "purple",
+    "SelfCheckOffline": "purple",
+    "SelfCheckReport": "purple",
+    "SelfCheckWeights": "purple",
+    "OmegaAggregator": "purple",
     # Tree attention - cyan
     "TreeAttentionWrapper": "light_cyan",
     "TreeAttentionFSDP": "light_cyan",

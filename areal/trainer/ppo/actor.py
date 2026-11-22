@@ -450,8 +450,12 @@ class PPOActor:
         # omega_i = stopgrad(Q_i) from the post-task self-check. Like the
         # reliability weight above it is an actor-only multiplier applied after
         # whitening; `returns` is already detached, so the critic cannot see it.
-        # The tensor is token-aligned so that turn-level omega_it needs no
-        # further change here.
+        # The column is aligned with input tokens; advantages follow the rolled
+        # loss_mask (next-token convention), so it is rolled the same way as
+        # loss_mask and turn_ids. A trajectory-level row is constant and the
+        # roll changes nothing; turn-level omega_it needs it so that a turn's
+        # first action token takes that turn's weight. The wrapped last column
+        # sits where the rolled loss_mask is 0.
         if "selfcheck_weight" in data:
             omega = data["selfcheck_weight"]
             if omega.shape != advantages.shape or not torch.is_floating_point(omega):
@@ -459,6 +463,7 @@ class PPOActor:
                     "selfcheck_weight must be token-aligned floating, got "
                     f"{tuple(omega.shape)} vs advantages {tuple(advantages.shape)}"
                 )
+            omega = torch.roll(omega, shifts=-1, dims=-1)
             torch._assert_async(
                 torch.all(torch.isfinite(omega) & (omega >= 0) & (omega <= 1)),
                 "selfcheck_weight must be finite and in [0, 1]",

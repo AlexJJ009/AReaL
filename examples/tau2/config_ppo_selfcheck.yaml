@@ -1,0 +1,17 @@
+# Standard PPO plus the online post-task self-check (omega_i, trajectory level).
+# Decision D1 (2026-11-21): no advantage whitening while the self-check is on.
+# The scorer is an external OpenAI-compatible endpoint; set SELFCHECK_BASE_URL
+# (required) and SELFCHECK_API_KEY, and optionally SELFCHECK_MODEL.
+defaults:
+  - config_ppo
+  - _self_
+
+experiment_name: tau2-ppo-selfcheck
+
+selfcheck: true
+selfcheck_model: ${oc.env:SELFCHECK_MODEL,Qwen/Qwen3.8-27B-FP8}
+selfcheck_base_url: ${oc.env:SELFCHECK_BASE_URL}
+selfcheck_api_key_env: SELFCHECK_API_KEY
+
+actor:
+  adv_norm: null

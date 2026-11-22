@@ -70,10 +70,13 @@ def compute_omega_weights(
     ``coeff * clamp(Q_i, 0, 1)`` where it did not.
 
     Args:
-        scores: Quality scores ``Q_i``, shape ``[batch_size]``.
+        scores: Quality scores ``Q_i``, shape ``[batch_size]``, or
+            token-aligned turn-level scores ``Q_it``, shape ``[batch_size,
+            seq_len]``.
         rewards: Trajectory rewards ``R_i``, shape ``[batch_size]``. A
             trajectory with ``R_i >= success_threshold`` keeps ``omega_i =
-            coeff`` regardless of its score. ``None`` disables the gate and
+            coeff`` regardless of its score; for 2-D scores the gate covers
+            the whole row. ``None`` disables the gate and
             restores the ungated weighting, which is what the pre-experiments
             measured; pass the rewards for training.
         coeff: Scalar multiplied into every weight.
@@ -82,15 +85,16 @@ def compute_omega_weights(
             float that is one to within rounding is not treated as a failure.
 
     Returns:
-        Float32 weights of shape ``[batch_size]`` on the device of *scores*,
-        detached from the graph.
+        Float32 weights shaped like *scores* on its device, detached from the
+        graph.
 
     Raises:
         ValueError: On shape or dtype violations, or non-finite scores/rewards.
     """
-    if scores.ndim != 1:
+    if scores.ndim not in (1, 2):
         raise ValueError(
-            f"scores must be a 1-D tensor [batch_size], got shape {tuple(scores.shape)}"
+            "scores must be [batch_size] or [batch_size, seq_len], got shape "
+            f"{tuple(scores.shape)}"
         )
     if not torch.is_floating_point(scores):
         raise ValueError(f"scores must be floating-point, got dtype {scores.dtype}")
@@ -108,14 +112,16 @@ def compute_omega_weights(
     weights = coeff * scores.float().clamp(min=0.0, max=1.0)
 
     if rewards is not None:
-        if rewards.shape != scores.shape:
+        if rewards.shape != scores.shape[:1]:
             raise ValueError(
-                f"rewards must match scores {tuple(scores.shape)}, got "
+                f"rewards must match scores {tuple(scores.shape[:1])}, got "
                 f"{tuple(rewards.shape)}"
             )
         if not torch.isfinite(rewards).all():
             raise ValueError("rewards must be finite")
         succeeded = rewards.float() >= success_threshold
+        if scores.ndim == 2:
+            succeeded = succeeded.unsqueeze(1)
         weights = torch.where(
             succeeded, torch.full_like(weights, float(coeff)), weights
         )

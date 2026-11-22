@@ -47,6 +47,10 @@ NON_MODEL_FORWARD_METADATA_KEYS = frozenset(
         "user_reliability_id",
         "user_reliability_weight",
         "selfcheck_weight",
+        "selfcheck_q",
+        "selfcheck_status",
+        "selfcheck_elapsed_s",
+        "selfcheck_turn_q",
         *CRITIC_PREFIX_KEYS,
     }
 )

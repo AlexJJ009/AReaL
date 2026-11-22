@@ -396,14 +396,26 @@ def validate_ppo_contract(config: Tau2PPOConfig, *, evaluation: bool = False) ->
             "with value clip=0.5"
         )
     normalization = actor.adv_norm
-    if normalization is None or (
+    if config.selfcheck:
+        # Decision D1 (2026-11-21): omega_i scales raw GAE advantages. Batch
+        # whitening would recentre the batch across down-weighted and clean
+        # trajectories, so a self-check run trains without it.
+        # validate_selfcheck also refuses batch-level whitening on its own.
+        if normalization is not None:
+            raise ValueError(
+                "PPO with selfcheck requires actor.adv_norm=null "
+                "(no advantage whitening)"
+            )
+    elif normalization is not None and (
         normalization.mean_level,
         normalization.std_level,
         normalization.mean_leave1out,
         normalization.std_unbiased,
         normalization.eps,
     ) != ("batch", "batch", False, True, 1e-8):
-        raise ValueError("PPO requires batch action-token advantage whitening")
+        raise ValueError(
+            "PPO requires batch action-token advantage whitening or adv_norm=null"
+        )
     if critic.path == actor.path:
         from scripts.tau2.train_critic_head import validate_head_config
 
@@ -455,6 +467,41 @@ def validate_ppo_contract(config: Tau2PPOConfig, *, evaluation: bool = False) ->
     ):
         raise ValueError(
             "PPO requires fixed test + official Telecom, 4 repeats at temperature 0, positive step cadence, step-0 eval only in formal"
+        )
+
+
+def _tasks_by_id(domain: str, pack: str | None, split: str) -> dict[str, Any]:
+    """Every task of one source, loaded the way the rollout workflow loads it."""
+    if pack:
+        from examples.tau2 import task_pack
+
+        # One parse per pack domain; task_pack.get_task re-reads the file.
+        return task_pack._domain(pack, domain)[0]
+    return {str(task.id): task for task in registry.get_tasks_loader(domain)(split)}
+
+
+def check_selfcheck_script_coverage(
+    config: Tau2PPOConfig,
+    rows: Iterable[Mapping[str, Any]],
+    tasks_for: Callable[[str, str | None, str], Mapping[str, Any]] = _tasks_by_id,
+) -> None:
+    """Refuse to start when a script-carrying prompt meets a task with no script.
+
+    At runtime such an episode would fall back to ``no_script`` and Q=1.0, so
+    part of the training pool would be a silent baseline.
+    """
+    if not config.selfcheck:
+        return
+    from examples.tau2.selfcheck_scorer import tasks_missing_user_script
+
+    missing = tasks_missing_user_script(
+        rows, config.selfcheck_prompt_version, tasks_for
+    )
+    if missing:
+        raise ValueError(
+            f"selfcheck prompt {config.selfcheck_prompt_version} shows the "
+            f"scorer the user script, but {len(missing)} training tasks have "
+            f"no user_scenario instructions: {', '.join(missing)}"
         )
 
 
@@ -599,6 +646,7 @@ def main(
         train_dataset = train_dataset.select(
             range(min(config.task_limit, len(train_dataset)))
         )
+    check_selfcheck_script_coverage(config, train_dataset)
     per_epoch = (
         len(train_dataset) // config.train_dataset.batch_size
         if config.train_dataset.drop_last
@@ -733,6 +781,11 @@ def main(
             critic_user_scenario=True,
             critic_tokenizer_path=config.tokenizer_path,
         )
+    if config.selfcheck:
+        from examples.tau2.selfcheck_scorer import SelfCheckSettings
+
+        # A plain dict, like econfig; the workflow rebuilds the settings.
+        workflow_kwargs["selfcheck"] = asdict(SelfCheckSettings.from_config(config))
     from areal.utils.stats_logger import StatsLogger
 
     log_path = StatsLogger.get_log_path(
@@ -754,6 +807,8 @@ def main(
     eval_workflow_kwargs.pop("user_td_beta", None)
     eval_workflow_kwargs.pop("user_boundary_detector", None)
     eval_workflow_kwargs.pop("user_td_beta_flagged", None)
+    # Evaluation measures the policy; it is never scored or weighted.
+    eval_workflow_kwargs.pop("selfcheck", None)
     eval_workflow_kwargs["timeout"] = config.eval_episode_timeout_seconds
     # The evaluator binds evaluation=True and a per-run attempt-record directory.
     eval_workflow_kwargs.pop("trajectory_dir")

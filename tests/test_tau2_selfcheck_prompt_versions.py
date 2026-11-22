@@ -238,6 +238,40 @@ def test_format_user_script_returns_none_when_there_is_nothing_to_show():
     assert format_user_script({"instructions": {"domain": "airline"}}) is None
 
 
+def test_format_user_script_persona_alone_is_not_a_script():
+    """Test that a persona without instructions yields no script."""
+    persona = "You are a patient traveller."
+    assert format_user_script({"persona": persona, "instructions": {}}) is None
+    assert format_user_script({"persona": persona, "instructions": "  "}) is None
+    assert format_user_script({"persona": persona, "instructions": None}) is None
+
+
+def test_format_user_script_renders_string_instructions():
+    """Test that tau2's plain-string instructions form become one block."""
+    script = format_user_script(
+        {"persona": "Calm.", "instructions": "  Cancel reservation EHGLP3.  "}
+    )
+    assert script == "Persona: Calm.\nInstructions: Cancel reservation EHGLP3."
+    assert format_user_script({"instructions": "Ask for a refund."}) == (
+        "Instructions: Ask for a refund."
+    )
+
+
+def test_format_user_script_keeps_persona_ahead_of_structured_sections():
+    """Test that a structured scenario with a persona renders persona first."""
+    script = format_user_script(
+        {
+            "persona": "Calm.",
+            "instructions": {"reason_for_call": "Cancel.", "task_instructions": "Go."},
+        }
+    )
+    assert script == (
+        "Persona: Calm.\n"
+        "Why the user is calling: Cancel.\n"
+        "How the user was told to behave: Go."
+    )
+
+
 def test_4_3_puts_the_script_in_the_prompt():
     text = build_instruction(
         "full",
