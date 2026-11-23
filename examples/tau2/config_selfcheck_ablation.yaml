@@ -55,6 +55,17 @@ experiment_name: tau2-selfcheck-ablation
 # cadences to be equal, so the launcher passes one value to both.
 offline_eval_only: false
 
+# Disable TMS offload for both actor and critic: 4B model on 2× H200 (280 GB)
+# leaves 51–59 GB free per card, and offload adds two whole-model host↔device
+# transfers per step for memory that is not scarce.
+enable_offload: false
+
+# Eval episode timeout. The default 1800 s lets a single straggler episode hold
+# up the eval round for 30 min. Training episodes time out at 600 s; eval
+# episodes are the same task set and do not need 3× more. Measured 2026-11-23:
+# the baseline arm's eval rounds averaged 22 min with ~20 min of idle tail.
+eval_episode_timeout_seconds: 600.0
+
 # `evaluator.eval_before_train` is NOT set here. `validate_ppo_contract`
 # (examples/tau2/train.py:468) requires it to equal
 # `experiment_mode == "formal"`, so the launcher sets it alongside the mode
@@ -101,6 +112,13 @@ actor:
   # Self-check (and its baseline) scale raw GAE advantages; batch whitening
   # would recentre the batch across weighted and clean trajectories.
   adv_norm: null
+  # H200 has 51–59 GB free after model+optimizer; gradient checkpointing
+  # re-computes ~25% of train FLOPs to save memory we don't need.
+  gradient_checkpointing: false
+  # per_episode_microbatching forces 1 episode per forward pass, ignoring the
+  # 32768-token budget. Baseline measured 64 microbatches/step at 24% utilization.
+  # Turning it off lets FFD packing cut to ~17 passes (3.8× fewer).
+  per_episode_microbatching: false
 
 # config_ppo colocates the critic on the actor's cards and parks it on the host
 # between phases. At this scale that trade only costs: a 4B actor and a 4B
@@ -120,6 +138,8 @@ actor:
 # transfers per step for GPU memory that is not scarce) is unchanged.
 critic:
   offload: false
+  gradient_checkpointing: false
+  per_episode_microbatching: false
 
 # The GPFS fileset has 128 GB free (2026-11-22). A full recover_checkpoint
 # with optimizer state costs 92 GB per arm; seven arms cannot fit. Dropping
