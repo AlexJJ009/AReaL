@@ -112,9 +112,10 @@ actor:
   # Self-check (and its baseline) scale raw GAE advantages; batch whitening
   # would recentre the batch across weighted and clean trajectories.
   adv_norm: null
-  # H200 has 51–59 GB free after model+optimizer; gradient checkpointing
-  # re-computes ~25% of train FLOPs to save memory we don't need.
-  gradient_checkpointing: false
+  # gradient_checkpointing must stay on: without it, a ~29K-token packed
+  # microbatch OOMs at 119.69/140 GiB (measured 2026-11-23 v43-traj step 1).
+  # The packing optimization (64→17 passes) is the larger win anyway.
+  gradient_checkpointing: true
   # per_episode_microbatching forces 1 episode per forward pass, ignoring the
   # 32768-token budget. Baseline measured 64 microbatches/step at 24% utilization.
   # Turning it off lets FFD packing cut to ~17 passes (3.8× fewer).
@@ -138,7 +139,7 @@ actor:
 # transfers per step for GPU memory that is not scarce) is unchanged.
 critic:
   offload: false
-  gradient_checkpointing: false
+  gradient_checkpointing: true
   per_episode_microbatching: false
 
 # The GPFS fileset has 128 GB free (2026-11-22). A full recover_checkpoint
