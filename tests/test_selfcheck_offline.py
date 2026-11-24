@@ -721,3 +721,31 @@ def test_summarise_omits_the_v5_block_for_4x_records():
         }
     ]
     assert "v5" not in offline.summarise(records)["overall"]
+
+
+def test_areal_run_recovers_user_scenario_from_task_pack_manifest(
+    tmp_path, monkeypatch
+):
+    """Task-pack evaluation runs read user_scenario from <pack>/<domain>/tasks.json."""
+    pack = tmp_path / "areal-all-1982"
+    (pack / "airline").mkdir(parents=True)
+    (pack / "airline" / "tasks.json").write_text(
+        json.dumps([{"id": "airline_1", "user_scenario": SCENARIO}])
+    )
+    root = _areal_run(tmp_path, task_id="airline_1")
+    (root / "manifest.json").write_text(
+        json.dumps({"task_pack": {"name": "areal-all-1982", "path": str(pack)}})
+    )
+
+    def _forbid_registry(*_args, **_kwargs):
+        raise AssertionError("official registry should not be called for a task pack")
+
+    monkeypatch.setattr(offline, "_user_scenarios", _forbid_registry)
+    offline._PACK_SCENARIO_CACHE.clear()
+
+    trajectories = offline.load_areal_run(root)
+    assert len(trajectories) == 1
+    meta = trajectories[0].meta
+    assert meta["condition"] == "areal-all-1982"
+    assert meta["task_pack"] == "areal-all-1982"
+    assert meta["user_scenario"] == SCENARIO

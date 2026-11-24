@@ -122,6 +122,7 @@ def infer_condition(path: str) -> str:
 
 
 _SCENARIO_CACHE: dict[tuple[str, str], dict[str, dict[str, Any] | None]] = {}
+_PACK_SCENARIO_CACHE: dict[tuple[str, str], dict[str, dict[str, Any] | None]] = {}
 
 
 def _user_scenarios(domain: str, split: str) -> dict[str, dict[str, Any] | None]:
@@ -144,6 +145,44 @@ def _user_scenarios(domain: str, split: str) -> dict[str, dict[str, Any] | None]
     return _SCENARIO_CACHE[key]
 
 
+def _pack_user_scenarios(
+    pack_path: str, domain: str
+) -> dict[str, dict[str, Any] | None]:
+    """``{task_id: user_scenario}`` for one domain of a task pack.
+
+    Reads ``<pack_path>/<domain>/tasks.json`` directly so scoring a task-pack
+    evaluation run recovers each task's user script without touching the
+    official registry or needing tau2 installed.
+    """
+    key = (pack_path, domain)
+    if key not in _PACK_SCENARIO_CACHE:
+        tasks_file = Path(pack_path) / domain / "tasks.json"
+        tasks = json.loads(tasks_file.read_text(encoding="utf-8"))
+        _PACK_SCENARIO_CACHE[key] = {
+            str(task["id"]): task.get("user_scenario")
+            for task in tasks
+            if isinstance(task, dict) and "id" in task
+        }
+    return _PACK_SCENARIO_CACHE[key]
+
+
+def _run_task_pack(root: Path) -> tuple[str | None, str | None]:
+    """Return ``(pack_name, pack_path)`` from ``manifest.json`` if present."""
+    manifest_path = root / "manifest.json"
+    if not manifest_path.is_file():
+        return None, None
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    pack = manifest.get("task_pack")
+    if not isinstance(pack, dict):
+        return None, None
+    path = pack.get("path")
+    name = pack.get("name")
+    return (
+        str(name) if name else None,
+        str(path) if path else None,
+    )
+
+
 def load_areal_run(
     root: str | Path, *, statuses: tuple[str, ...] = ("completed",)
 ) -> list[NormalizedTrajectory]:
@@ -164,7 +203,7 @@ def load_areal_run(
     Returns:
         Trajectories with ``domain``, ``task_id``, ``trial``, ``split``,
         ``status`` and ``user_scenario`` in ``meta``, and ``condition`` set to
-        ``official`` so the per-condition summary has one bucket.
+        the task pack name (for ``--task-pack`` runs) or ``official``.
 
     Raises:
         FileNotFoundError: If ``root`` has no ``trajectories`` directory, which
@@ -174,6 +213,7 @@ def load_areal_run(
     trajectory_root = root / "trajectories"
     if not trajectory_root.is_dir():
         raise FileNotFoundError(f"{root} holds no trajectories/ directory")
+    pack_name, pack_path = _run_task_pack(root)
     out: list[NormalizedTrajectory] = []
     for path in sorted(trajectory_root.glob("*/*.json")):
         record = json.loads(path.read_text())
@@ -185,17 +225,22 @@ def load_areal_run(
         domain = record.get("domain")
         task_id = str(record.get("task_id"))
         split = record.get("split") or "test"
+        if not domain:
+            scenario = None
+        elif pack_path:
+            scenario = _pack_user_scenarios(pack_path, domain).get(task_id)
+        else:
+            scenario = _user_scenarios(domain, split).get(task_id)
         trajectory.meta.update(
             run_root=str(root),
             domain=domain,
             task_id=task_id,
             trial=record.get("trial"),
             split=split,
-            condition="official",
+            condition=pack_name or "official",
+            task_pack=pack_name,
             user_llm=record.get("user_llm"),
-            user_scenario=(
-                _user_scenarios(domain, split).get(task_id) if domain else None
-            ),
+            user_scenario=scenario,
         )
         out.append(trajectory)
     return out
