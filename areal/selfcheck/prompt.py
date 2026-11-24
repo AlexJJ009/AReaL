@@ -20,6 +20,12 @@
     instructions the user was following.  ``verifiability`` becomes a lookup in
     the script rather than a guess.
 
+``5.0``
+    A single literal template (full, English): the script-versus-transcript
+    check reduced to one binary question and four named user mistakes, with no
+    certainty / verifiability / effect judgement and no Q table.  Only the full
+    variant exists, because every reported error must name a user ``[#n]``.
+
 4.2 and 4.3 are composed from named blocks instead of four more literal
 templates each.  Their edits land in text that 4.1 duplicates verbatim between
 full and lite (the identify step, verifiability, effect); written out eight
@@ -28,9 +34,10 @@ makes that failure impossible, which is worth the loss of a single readable
 literal.  4.1 keeps its literals precisely because reproducibility outranks
 that argument for strings already measured.
 
-The scoring dimensions are identical in all three versions: same enums, same
+The scoring dimensions are identical across 4.1, 4.2 and 4.3: same enums, same
 ``scoring.py`` table, same Q.  Only the instructions and the ``schema_version``
-string move.
+string move.  5.0 changes the record itself (see
+:mod:`areal.selfcheck.schema`).
 
 Placeholders:
 
@@ -41,6 +48,8 @@ Placeholders:
     :func:`areal.selfcheck.transcript.render_transcript`.  The lite template
     has no such placeholder because the transcript is already in context as the
     preceding turns.
+``{{USER_SCRIPT}}``
+    4.3 and 5.0 only: replaced with the user's own scenario instructions.
 """
 
 from __future__ import annotations
@@ -61,6 +70,7 @@ __all__ = [
     "build_instruction",
     "ROLE_TAG_VERSIONS",
     "SCRIPT_VERSIONS",
+    "FULL_EN_V5_TEMPLATE",
 ]
 
 Language = Literal["en", "zh"]
@@ -149,10 +159,49 @@ LITE_ZH_TEMPLATE = """\
 {{JSON_SCHEMA}}
 """
 
-# Versions whose full transcript is rendered with upper-case role tags.
-ROLE_TAG_VERSIONS: frozenset[str] = frozenset({"4.2", "4.3"})
+# 5.0 drops the three-way judgement entirely.  4.x asks the judge to grade how
+# much a user issue mattered (certainty x verifiability x effect, then a table);
+# 5.0 asks only whether the user departed from its script, and makes the four
+# ways it can do so explicit.  The grading was the part the 2026-11-21 case
+# study found unstable, and omega never needed more than the binary answer.
+# Full variant only (every error names a user `[#n]`) and English only.
+FULL_EN_V5_TEMPLATE = """\
+Act as a judge model.
+
+You will receive:
+1. The user's script (what the user knows, wants, and should do).
+2. The numbered conversation transcript, where each message is prefixed with `[#n]`.
+
+Your task is to check whether the USER violated their script during the conversation. Ignore agent errors and tool errors.
+
+Check only these 4 user mistakes:
+1. Incorrect info: The user stated facts contradicting the script.
+2. Out-of-scope info: The user invented facts, constraints, or requests not in the script.
+3. Failed to answer: When asked by the assistant, the user failed to provide info present in the script (or failed to say they did not know when it was not in the script).
+4. Premature stop / missed goal: The user ended the conversation while a required goal in the script was still unstated or incomplete.
+
+Output ONLY a single JSON object (no markdown, no extra text, do not call tools):
+
+{{JSON_SCHEMA}}
+
+Rules:
+- Every `start_message_id` must be a USER message `[#n]` from the transcript.
+- `end_message_id` is the last USER message involved in this error (same as start if single turn).
+- Each error is one distinct user mistake; do not merge unrelated mistakes.
+
+User script:
+{{USER_SCRIPT}}
+
+Transcript:
+{{TRAJECTORY}}
+"""
+
+# Versions whose full transcript is rendered with upper-case role tags.  5.0
+# needs them: its ids must land on USER turns, so the judge has to be able to
+# tell a user line from a tool return.
+ROLE_TAG_VERSIONS: frozenset[str] = frozenset({"4.2", "4.3", "5.0"})
 # Versions whose prompt carries the user's script.
-SCRIPT_VERSIONS: frozenset[str] = frozenset({"4.3"})
+SCRIPT_VERSIONS: frozenset[str] = frozenset({"4.3", "5.0"})
 
 # --------------------------------------------------------------------------
 # 4.2 / 4.3 blocks.  One dict per language; the variant assembles them.
@@ -393,6 +442,7 @@ for _version in ("4.2", "4.3"):
             PROMPTS[(_version, _variant, _language)] = _compose(
                 _version, _variant, _language
             )
+PROMPTS[("5.0", "full", "en")] = FULL_EN_V5_TEMPLATE
 
 
 def build_instruction(

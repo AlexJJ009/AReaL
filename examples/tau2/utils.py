@@ -17,7 +17,7 @@ from tau2.data_model.simulation import RewardInfo
 from tau2.data_model.tasks import Task
 
 from areal.api.cli_args import PPOActorConfig, PPOCriticConfig
-from areal.selfcheck.schema import PROMPT_VERSIONS
+from areal.selfcheck.schema import PROMPT_VERSIONS, V5_VERSIONS
 from areal.trainer.async_eval import AsyncEvalPPOConfig
 from areal.trainer.rollout_batch import FiniteEpochBatcher  # noqa: F401
 
@@ -416,6 +416,14 @@ class Tau2PPOConfig(AsyncEvalPPOConfig):
         if self.selfcheck_prompt_version not in PROMPT_VERSIONS:
             raise ValueError(
                 f"selfcheck_prompt_version must be one of {PROMPT_VERSIONS}"
+            )
+        # 5.0 exists in areal.selfcheck but the scorer still parses and scores
+        # the 4.x record shape, so selecting it here would fail at parse time
+        # mid-run.  Refuse at config time until the scorer is wired for it.
+        if self.selfcheck_prompt_version in V5_VERSIONS:
+            raise ValueError(
+                f"selfcheck_prompt_version {self.selfcheck_prompt_version} is not "
+                "wired into the tau2 scorer yet"
             )
         for name in ("selfcheck_temperature", "selfcheck_retry_temperature"):
             value = getattr(self, name)

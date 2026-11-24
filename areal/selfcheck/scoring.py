@@ -36,6 +36,10 @@ Trajectory aggregation takes the lowest applicable tier:
 
 The lookup reads only ``verifiability`` and ``effect``, and never a message id,
 so the ``4.0`` (full) and ``4.0-lite`` outputs yield the same ``q(e)``.
+
+Prompt version ``5.0`` does not use this table or :data:`Q_CANDIDATES` at all:
+its record carries one boolean, and :func:`compute_omega_v5` maps it to
+``omega_i in {0.0, 1.0}``.
 """
 
 from __future__ import annotations
@@ -46,6 +50,7 @@ from areal.selfcheck.schema import (
     VERIFIABILITY_VALUES,
     SelfCheckEvent,
     SelfCheckResult,
+    SelfCheckResultV5,
 )
 
 __all__ = [
@@ -54,6 +59,7 @@ __all__ = [
     "event_weight",
     "trajectory_q",
     "result_q",
+    "compute_omega_v5",
 ]
 
 # The four admissible tiers.  Any lookup result outside this set is a bug.
@@ -122,3 +128,20 @@ def result_q(result: SelfCheckResult) -> float:
     if not result.ok:
         return INVALID_FALLBACK_Q
     return trajectory_q(result.events)
+
+
+def compute_omega_v5(result: SelfCheckResultV5) -> float:
+    """``omega_i`` for a ``5.0`` record: ``0.0`` on a user error, else ``1.0``.
+
+    5.0 has no tiers.  The judge answers one question, so the weight is the
+    answer: a trajectory whose user departed from the script carries no learning
+    signal for the policy and is removed from the update entirely, while a
+    trajectory with a compliant user keeps its full weight.
+
+    An invalid record falls back to :data:`INVALID_FALLBACK_Q` for the same
+    reason as in :func:`result_q`: a parse failure is a measurement of the judge,
+    not evidence about the user, and must not silently drop training data.
+    """
+    if not result.ok:
+        return INVALID_FALLBACK_Q
+    return 0.0 if result.user_error else 1.0

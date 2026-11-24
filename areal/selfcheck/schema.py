@@ -19,6 +19,14 @@ The trajectory weight needs only the enum fields (see
 :mod:`areal.selfcheck.scoring`), so *lite* is sufficient for ``omega_i``; the
 ids are required for turn-level ``omega_it`` and for evidence auditing.
 
+Prompt version ``5.0`` replaces that report rather than extending it: one
+top-level ``user_error`` boolean plus typed ``errors``, each located at the user
+turns it spans.  It has its own schema, dataclasses
+(:class:`SelfCheckErrorV5`, :class:`SelfCheckResultV5`) and parser
+(:func:`parse_self_check_v5`); the 4.x path above is untouched so records
+already measured stay reproducible.  ``5.0`` is full-variant only, because every
+error has to name a user message id.
+
 Validation is hand-written rather than delegated to ``jsonschema`` to avoid a
 new dependency.  It is deliberately strict: every rejection is a measurement we
 want (the invalid rate is a reported metric), so the parser classifies *why* a
@@ -41,11 +49,16 @@ __all__ = [
     "CERTAINTY_VALUES",
     "VERIFIABILITY_VALUES",
     "EFFECT_VALUES",
+    "ERROR_TYPE_VALUES",
+    "V5_VERSIONS",
     "FailureClass",
     "SelfCheckEvent",
     "SelfCheckResult",
+    "SelfCheckErrorV5",
+    "SelfCheckResultV5",
     "json_schema",
     "parse_self_check",
+    "parse_self_check_v5",
 ]
 
 # Prompt versions share one field set: 4.2 and 4.3 revise the *instructions*
@@ -54,11 +67,22 @@ __all__ = [
 # them only in the `schema_version` const. The const still has to move, because
 # it is what pins a record to the prompt that produced it -- without it a
 # records.jsonl from two versions is unsortable after the fact.
-PROMPT_VERSIONS: tuple[str, ...] = ("4.1", "4.2", "4.3")
+#
+# 5.0 is not a revision of that field set but a replacement: the triplet and the
+# Q table are gone, and the record answers one binary question -- did the user
+# depart from their script -- plus the typed, turn-located errors that justify
+# the answer.  It therefore has its own schema, dataclasses and parser rather
+# than another branch inside the 4.x ones; the 4.x path stays byte-identical so
+# the 2026-11-19/20/21 records remain reproducible.
+PROMPT_VERSIONS: tuple[str, ...] = ("4.1", "4.2", "4.3", "5.0")
 DEFAULT_PROMPT_VERSION = "4.1"
 
 SCHEMA_VERSION_FULL = "4.1"
 SCHEMA_VERSION_LITE = "4.1-lite"
+
+# Versions using the 5.0 record shape (``user_error`` + ``errors``).  Kept as a
+# set so a caller can branch on the shape without matching a version literal.
+V5_VERSIONS: frozenset[str] = frozenset({"5.0"})
 
 
 def schema_version(variant: Variant, version: str = DEFAULT_PROMPT_VERSION) -> str:
@@ -67,12 +91,27 @@ def schema_version(variant: Variant, version: str = DEFAULT_PROMPT_VERSION) -> s
         raise ValueError(f"version must be one of {PROMPT_VERSIONS}, got {version!r}")
     if variant not in ("full", "lite"):
         raise ValueError(f"variant must be 'full' or 'lite', got {variant!r}")
+    # 5.0 locates every error at a user message id, which only the numbered
+    # transcript provides, so there is no lite form to name.
+    if version in V5_VERSIONS and variant != "full":
+        raise ValueError(f"prompt version {version} has no {variant!r} variant")
     return version if variant == "full" else f"{version}-lite"
 
 
 CERTAINTY_VALUES: tuple[str, ...] = ("confirmed", "suspected")
 VERIFIABILITY_VALUES: tuple[str, ...] = ("verifiable", "non_verifiable", "unclear")
 EFFECT_VALUES: tuple[str, ...] = ("contained", "repaired", "disrupted", "unclear")
+
+# 5.0: the four ways a simulated user can depart from its script.  The first
+# three are things the user said (or failed to say) in a turn; the fourth is a
+# property of the conversation's end, and is still located at the last user
+# message so every error has a turn.
+ERROR_TYPE_VALUES: tuple[str, ...] = (
+    "incorrect_info",
+    "out_of_scope",
+    "failed_to_answer",
+    "premature_stop",
+)
 
 Variant = Literal["full", "lite"]
 
@@ -124,6 +163,65 @@ class SelfCheckResult:
         return self.failure == "ok"
 
 
+@dataclasses.dataclass(frozen=True)
+class SelfCheckErrorV5:
+    """One 5.0 user error: a type and the user turns it spans."""
+
+    type: str
+    start_message_id: int
+    end_message_id: int
+    reason: str
+
+
+@dataclasses.dataclass(frozen=True)
+class SelfCheckResultV5:
+    """Parse outcome for one trajectory under prompt version 5.0."""
+
+    failure: FailureClass
+    user_error: bool = False
+    errors: list[SelfCheckErrorV5] = dataclasses.field(default_factory=list)
+    # Human-readable reason, for the invalid-record report.
+    detail: str = ""
+    raw_output: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return self.failure == "ok"
+
+
+def _json_schema_v5(expected: str) -> dict[str, Any]:
+    """The 5.0 record schema: one verdict plus the errors that justify it."""
+    return {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["schema_version", "user_error", "errors"],
+        "properties": {
+            "schema_version": {"const": expected},
+            "user_error": {"type": "boolean"},
+            "errors": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": [
+                        "type",
+                        "start_message_id",
+                        "end_message_id",
+                        "reason",
+                    ],
+                    "properties": {
+                        "type": {"enum": list(ERROR_TYPE_VALUES)},
+                        "start_message_id": {"type": "integer", "minimum": 1},
+                        "end_message_id": {"type": "integer", "minimum": 1},
+                        "reason": {"type": "string", "minLength": 1},
+                    },
+                },
+            },
+        },
+    }
+
+
 def json_schema(
     variant: Variant, version: str = DEFAULT_PROMPT_VERSION
 ) -> dict[str, Any]:
@@ -131,6 +229,9 @@ def json_schema(
     if variant not in ("full", "lite"):
         raise ValueError(f"variant must be 'full' or 'lite', got {variant!r}")
     expected = schema_version(variant, version)
+
+    if version in V5_VERSIONS:
+        return _json_schema_v5(expected)
 
     properties: dict[str, Any] = {
         "certainty": {"enum": list(CERTAINTY_VALUES)},
@@ -287,6 +388,11 @@ def parse_self_check(
         variant=variant, failure=cls, detail=detail, raw_output=output
     )
 
+    if version in V5_VERSIONS:
+        raise ValueError(
+            f"prompt version {version} uses the 5.0 record shape; "
+            "call parse_self_check_v5"
+        )
     if variant == "full" and max_message_id is None:
         raise ValueError("max_message_id is required for the full variant")
 
@@ -418,6 +524,146 @@ def parse_self_check(
         detail=detail,
         raw_output=output,
         compliance=tuple(compliance),
+    )
+
+
+def parse_self_check_v5(
+    output: str,
+    *,
+    max_message_id: int,
+    version: str = "5.0",
+    user_message_ids: frozenset[int] | set[int] | None = None,
+) -> SelfCheckResultV5:
+    """Parse and validate one ``5.0`` self-check output.
+
+    Args:
+        output: Raw text the model produced.
+        max_message_id: Largest valid ``[#n]``; ids outside ``1..max_message_id``
+            are rejected as ``message_id``.
+        version: Prompt version whose ``schema_version`` the record must carry.
+        user_message_ids: The transcript's user-message ids.  When given, the
+            prompt's rule that an error is located at a USER turn is enforced
+            and a violation is a ``message_id`` failure; when omitted the rule
+            is not checked, so a caller that only kept ``max_message_id`` still
+            works.
+
+    Returns:
+        A :class:`SelfCheckResultV5`.  ``failure`` is ``"ok"`` only when the
+        verdict and every error validated.
+    """
+    if version not in V5_VERSIONS:
+        raise ValueError(
+            f"version must be one of {sorted(V5_VERSIONS)}, got {version!r}"
+        )
+
+    fail = lambda cls, detail: SelfCheckResultV5(  # noqa: E731
+        failure=cls, detail=detail, raw_output=output
+    )
+
+    text = output.strip()
+    if not text:
+        return fail("empty_output", "model returned nothing")
+    if "<tool_call>" in text:
+        return fail("tool_call", "model emitted <tool_call> instead of JSON")
+
+    stripped = _strip_fences(text)
+    detail = "" if stripped == text else "output was wrapped in a code fence"
+
+    try:
+        payload = json.loads(stripped)
+    except json.JSONDecodeError as exc:
+        return fail("not_json", f"json decode failed: {exc}")
+
+    if not isinstance(payload, dict):
+        return fail(
+            "schema", f"top level must be an object, got {type(payload).__name__}"
+        )
+
+    expected_version = schema_version("full", version)
+    allowed_top = {"schema_version", "user_error", "errors"}
+    if extra := set(payload) - allowed_top:
+        return fail("schema", f"unexpected top-level keys: {sorted(extra)}")
+    if missing := allowed_top - set(payload):
+        return fail("schema", f"missing top-level keys: {sorted(missing)}")
+    if payload["schema_version"] != expected_version:
+        return fail(
+            "schema",
+            f"schema_version must be {expected_version!r}, "
+            f"got {payload['schema_version']!r}",
+        )
+    user_error = payload["user_error"]
+    if not isinstance(user_error, bool):
+        return fail("schema", f"user_error must be a boolean, got {user_error!r}")
+    raw_errors = payload["errors"]
+    if not isinstance(raw_errors, list):
+        return fail("schema", "errors must be an array")
+
+    items = _json_schema_v5(expected_version)["properties"]["errors"]["items"]
+    allowed = set(items["properties"])
+    required = set(items["required"])
+
+    errors: list[SelfCheckErrorV5] = []
+    for idx, raw in enumerate(raw_errors):
+        where = f"errors[{idx}]"
+        if not isinstance(raw, dict):
+            return fail("schema", f"{where} must be an object")
+        keys = set(raw)
+        if missing_keys := required - keys:
+            return fail("schema", f"{where} missing {sorted(missing_keys)}")
+        if unexpected := keys - allowed:
+            return fail("schema", f"{where} has unexpected {sorted(unexpected)}")
+
+        if raw["type"] not in ERROR_TYPE_VALUES:
+            return fail(
+                "schema",
+                f"{where}.type={raw['type']!r} not in {list(ERROR_TYPE_VALUES)}",
+            )
+        if not isinstance(raw["reason"], str) or not raw["reason"].strip():
+            return fail("schema", f"{where}.reason must be a non-empty string")
+
+        start, end = raw["start_message_id"], raw["end_message_id"]
+        if not _is_id(start, max_message_id):
+            return fail("message_id", f"{where}.start_message_id={start!r}")
+        if not _is_id(end, max_message_id):
+            return fail("message_id", f"{where}.end_message_id={end!r}")
+        if end < start:
+            return fail("message_id", f"{where}: end_message_id {end} < start {start}")
+        if user_message_ids is not None:
+            for field in ("start_message_id", "end_message_id"):
+                if raw[field] not in user_message_ids:
+                    return fail(
+                        "message_id",
+                        f"{where}.{field}={raw[field]!r} is not a user message",
+                    )
+
+        errors.append(
+            SelfCheckErrorV5(
+                type=raw["type"],
+                start_message_id=int(start),
+                end_message_id=int(end),
+                reason=raw["reason"],
+            )
+        )
+
+    # The verdict and the error list have to agree.  Unlike the 4.x
+    # suspected/effect rule -- which is inert, because `q(e)` never reads
+    # `effect` for a suspected event -- a mismatch here changes omega with
+    # nothing to support it: `user_error=true` with no error zeroes a trajectory
+    # the report does not justify, and `user_error=false` beside a listed error
+    # keeps full weight while naming the violation that should remove it.
+    # Neither can be repaired without choosing which half to believe, so the
+    # record is invalid and counted in the invalid rate.
+    if user_error and not errors:
+        return fail("schema", "user_error=true requires at least one error")
+    if not user_error and errors:
+        return fail("schema", f"user_error=false but {len(errors)} error(s) listed")
+
+    return SelfCheckResultV5(
+        failure="ok",
+        user_error=user_error,
+        errors=errors,
+        detail=detail,
+        raw_output=output,
     )
 
 
