@@ -55,6 +55,9 @@
 - [selfcheck-prompt-pre-experiment.md](selfcheck-prompt-pre-experiment.md)：self-check
   提示词的 离线预实验（2026-11-19，27B 打分）：`full` 对 `clean` 有 +18.1pp 区分度而 `lite` 没有；107 个事件 全被判
   `verifiable`，于是 Q 恒为 1.0、ω 不动——方法层面的冲突，不是实现 bug。
+- [selfcheck-v5-pre-experiment.md](selfcheck-v5-pre-experiment.md)：5.0 提示词的离线预实验
+  （2026-11-24，进行中）：自变量是用户模拟器强弱（Qwen3-4B / Qwen3.5-4B / deepseek-flash），官方 100 题 × 20
+  trial × T=1.0，两个打分模型。现在只有设置和启动踩到的四个环境问题；deepseek 那档缺 key 没跑。
 - [issues/](issues/)：给 Codex 的 issue 记录。
   - [issues/2026-10-19-volcano-deepseek-model-switch.md](issues/2026-10-19-volcano-deepseek-model-switch.md)：火山
     plan 上 260910 在 10-19 03:26 被静默换成 261017，636 作废，训练用户改为豆包 Turbo（642）。
