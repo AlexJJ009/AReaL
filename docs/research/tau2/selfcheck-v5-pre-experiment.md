@@ -30,7 +30,8 @@
 | 任务集                   | `--task-set test`，`domains=[airline,retail,telecom]` = 官方 20/40/40 = 100 题               |
 | trial 数                 | 20，即每档 2000 episode                                                                      |
 | 采样温度                 | **1.0**，不是 `evaluate.py` 的默认 0（见下）                                                 |
-| episode 并发             | `evaluation_rollout.max_concurrent_rollouts=256`                                             |
+| episode 并发             | `evaluation_rollout.max_concurrent_rollouts=96`（第一次 256，见 2.5）                        |
+| episode 预算             | `eval_episode_timeout_seconds=600`（第一次留了 config_grpo 的 1800，见 2.5）                 |
 | 产物                     | `$D/selfcheck-v5-runs/{user-3-4b,user-3.5-4b}/`，打分结果在 `scored/<corpus>-by-<scorer>/`   |
 | 启动脚本                 | `$D/.scratch/v5-eval-run.sh`、`v5-user-3-4b.sh`、`v5-user-35-4b.sh`、`v5-selfcheck-score.sh` |
 
@@ -75,19 +76,85 @@ resolved config：`econfig.*`、`eval_gconfig.*`、`*.agent.*` 里只剩温度�
    `areal/infra/utils/http.py:96` 对非 loopback 绑定 + 内置 admin key 直接 `RuntimeError`。
    `run.sh:49` 和 `checkpoint_eval.py:794` 都设了这个确认位，这个 pod 上的每次运行都是这么起的。
 
-## 3 deepseek-flash 这一档没跑
+## 2.5 第一次 2000 episode 整批超时作废（13:53）
 
-两个独立的缺口，第二个要用户给：
+**现象**：`summary.json` 写着 `status: complete`，但 2000 条里 1837 条是 infra error——其中 1646 条
+`attempts: 0`，即**从来没跑过**。真正跑完的只有 283 条，而且全是 airline（行按 domain 排，还没轮到 retail 和 telecom）。
 
-- **网络**：GPU worker 到不了公网，只能走开发机的 egress relay（`bin/lib.sh:28`）。实测
-  `curl --proxy http://100.103.221.233:23787 https://api.deepseek.com/v1/models` 返回
-  **401**—— 路由是通的，缺的只是凭据。
-- **凭据**：`$D` 下任何 env 文件里都没有 `DEEPSEEK_API_KEY`
-  （`selfcheck-ablation-env.sh`、`selfcheck-local-llm.env` 只有本地 SGLang 的 key），两台机器的环境变量
-  里也没有。
+**机制**：controller 对每个 rollout task 的上限是
+`evaluation_rollout.request_timeout = 3600 s`，`infra_retries` 是 3。config_grpo 把 episode
+预算留在 1800 s，于是一条 straggler 最多要 3 × 1800 = 5400 s，controller 先一步把它杀了。13:53:54 所有在飞的 task
+一起报 `RolloutController ERROR: Rollout timed out after 3600.0s`，剩下的行被
+`record_from_unexported` 记成 infra error。`config_selfcheck_ablation.yaml` 把这个值设成 600 就是为了
+这个；3 × 600 = 1800 装得进 3600。
 
-补上 key（`run.sh` 期望的形式是 `TAU2_DEEPSEEK_ENV_FILE` 指向一个 0600 的 env 文件）之后，这一档的命令 与另两档只差
-`econfig.user_llm` 三项和一个 `--proxy`。注意它花真钱：2000 episode × 每局约 20 轮用户回复。
+这条是判断错的，不是没看见：启动时注意到 1800 和 ablation 的 600 不一致，但判断成"只在 straggler 上浪费 slot"，没去算它和
+`request_timeout` × `infra_retries` 的乘积关系。
+
+**顺带测出来的第二件事：并发 256 买不到吞吐，只买到排队。** 283 条完成记录铺在 22.5 分钟里 = 12.6 episode/min，即平均每条 episode
+20 分钟墙钟——而这批语料的 `policy_turns` 中位数只有 10（p90 是 47，上限 100）。actor 的四张卡当时已经 54–100%
+利用率，服务本身就是瓶颈，再加并发只是把每条 episode 的 墙钟推进上面那个超时里。2026-11-18 的吞吐基线在并发 64 上拿到的是 24
+episode/min。现在改成 96。
+
+## 2.6 DeepSeek 一档的真实 token 成本（4 条 airline 探针）
+
+| 项                 | 每 episode 均值 |
+| ------------------ | --------------- |
+| 用户模拟器调用次数 | 12.0            |
+| prompt token       | 13,982          |
+| completion token   | 2,157           |
+
+按 2000 条外推：**prompt 28.0M、completion 4.3M**。airline 是三个 domain 里最短的，retail 和 telecom
+更长，所以这是下界。单价按火山按量付费的实际价目算，本文件不猜。
+
+## 2.7 283 条残缺语料上的 v5 打分（不是本轮结论，但信号很强）
+
+作废那一批的 283 条 airline 轨迹，两个打分模型都打了一遍。**这不是本轮的结论**——只有一个 domain、
+只有弱用户一档、样本量小——但有两件事值得先记下来：
+
+| 打分模型        | invalid rate                                         | 判 user_error       | mean ω | 错误类型分布                                                                 |
+| --------------- | ---------------------------------------------------- | ------------------- | ------ | ---------------------------------------------------------------------------- |
+| Qwen3.8-27B-FP8 | **0.35%**（1/283 empty_output）                      | 239/282 = **84.8%** | 0.153  | out_of_scope 689、failed_to_answer 114、premature_stop 55、incorrect_info 48 |
+| Qwen3.5-4B      | 11.0%（23 request_error、5 message_id、2 tool_call） | 97/252 = 38.5%      | 0.615  | out_of_scope 68、premature_stop 40、incorrect_info 28、failed_to_answer 12   |
+
+1. **4.x 那轮 27B 43% 的 `empty_output` 问题消失了**：0.35%。三件事一起变了（5.0 的 schema 更小、 xgrammar
+   约束解码、`max_tokens` 16384），没有拆开归因。
+
+1. **27B 判 85% 的轨迹有用户错误**，`out_of_scope` 占 689/906。若直接按 ω 用，85% 的轨迹权重归零，batch
+   里几乎不剩学习信号。而且**被判错的那批 reward 反而更高**（27B：0.082 对 0.023；3.5-4B：0.144 对
+   0.039），和方法前提反着——方法假设的是"用户乱了导致 agent 失败，所以不该罚 agent"。两个打分模型方向 一致。绝对值都很低（0.02–0.14），283
+   条上的差值不能当定论。
+
+   一个没排除的解释：27B 可能把 agent 的轮次误判成用户的。smoke 里见过一条判词是"用户提供了预订详情、 basic-economy
+   状态、政策解释"——这些都是 agent 说的。区分"弱用户真的一直即兴发挥"和"打分模型读错 角色"，正是三档用户模拟器对比要回答的。
+
+产物留在 `$D/selfcheck-v5-runs/scored-partial-283ep-20261124/`。
+
+## 3 deepseek-flash 这一档：路由和凭据都已解决，还没排队
+
+原本两个缺口，现在都没了。**用户 2026-11-24 指定走 CPA 上火山的按量付费，不走 DeepSeek 官方 API。**
+
+- **网络**：GPU worker 到不了公网，只能走开发机的 egress relay / CPA（`bin/lib.sh:28`）。 CPA 在
+  `100.103.221.233:8317`，worker 直连可达（`NO_PROXY='*'` 下不经 pod 的 egress proxy）。
+- **凭据**：CPA 的 client key，抄进 `$D/.scratch/tau2-cpa.env`（0600）作 `TAU2_CPA_API_KEY`。 `$D`
+  下原本没有任何 `DEEPSEEK_API_KEY`，两台机器的环境变量里也没有。
+- **模型名**：请求 `deepseek-v4.1-flash`，provider 返回的 `model` 是
+  **`deepseek-v4-1-flash-261017`**——正是 `AReaL/AGENTS.md` 列为已批准的火山 plan 模型。 每个 episode 的
+  `raw_data.model` 都会记下来，provider 换模型就停。
+
+所以这一档的命令与另两档只差三项：
+
+```
+econfig.user_llm=openai/deepseek-v4.1-flash
+econfig.user_llm_base_url=http://100.103.221.233:8317/v1
+econfig.user_llm_api_key_env=TAU2_CPA_API_KEY
+```
+
+NL judge **不跟着换**，三档都用本机 Qwen3-4B-Instruct-2507。本轮的自变量只有用户模拟器；judge 跟着 用户模型变，官方 reward
+的测量方式就每档不同，而 2.7 那张表正是在比"被判错 / 没被判错"两组的 reward。 这也让 judge 不花钱。
+
+启动脚本是 `$D/.scratch/v5-user-deepseek.sh`，`check-config` 已过。**还没排队**：先要本机两档跑完、 并确认 2.6
+的成本可接受。
 
 ## 4 代码改动
 
