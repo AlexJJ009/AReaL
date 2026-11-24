@@ -39,9 +39,11 @@ from examples.tau2.selfcheck import (
 
 from areal.selfcheck import (
     SelfCheckEvent,
+    compute_omega_v5,
     event_weight,
     max_message_id,
     parse_self_check,
+    parse_self_check_v5,
     render_transcript,
     result_q,
 )
@@ -50,7 +52,11 @@ from areal.selfcheck.prompt import (
     SCRIPT_VERSIONS,
     build_instruction,
 )
-from areal.selfcheck.schema import DEFAULT_PROMPT_VERSION, decoding_schema
+from areal.selfcheck.schema import (
+    DEFAULT_PROMPT_VERSION,
+    V5_VERSIONS,
+    decoding_schema,
+)
 from areal.utils import logging
 
 __all__ = [
@@ -276,6 +282,20 @@ async def score_one(
     return record
 
 
+def _user_message_ids(trajectory: NormalizedTrajectory) -> frozenset[int]:
+    """The ``[#n]`` ids of the transcript's user turns.
+
+    Prompt 5.0 requires every reported error to be located at a user message,
+    and ``parse_self_check_v5`` enforces that rule only when it is given the
+    ids. They come from the same normalised messages the transcript was
+    rendered from, so an id the model could have read is never rejected for
+    being absent here.
+    """
+    return frozenset(
+        message.message_id for message in trajectory.messages if message.role == "user"
+    )
+
+
 def _record(
     trajectory: NormalizedTrajectory,
     *,
@@ -291,9 +311,37 @@ def _record(
     attempts: int = 1,
     response_model: str | None = None,
 ) -> dict[str, Any]:
+    v5 = version in V5_VERSIONS
+    # 5.0 answers one binary question and locates typed errors at user turns, so
+    # it has no events, no certainty/verifiability/effect and no Q tier. The
+    # record keeps `omega` as the common field across versions and carries the
+    # 5.0-only parts in `user_error` / `errors`; `q`, `events` and `compliance`
+    # stay present and empty so a reader written for 4.x does not KeyError on a
+    # 5.0 line. Which fields are meaningful is decided by `prompt_version`.
+    user_error: bool | None = None
+    errors: list[dict[str, Any]] = []
     if failure_override is not None:
         failure, events, q, parsed_detail = failure_override, [], 1.0, detail
         compliance: tuple[str, ...] = ()
+        if v5:
+            # The same neutral fallback compute_omega_v5 applies to an invalid
+            # record: a request that never produced an answer is a measurement
+            # of the judge, not evidence about the user.
+            user_error = None
+    elif v5:
+        v5_result = parse_self_check_v5(
+            output,
+            max_message_id=top_id,
+            version=version,
+            user_message_ids=_user_message_ids(trajectory),
+        )
+        failure = v5_result.failure
+        events = []
+        compliance = ()
+        q = compute_omega_v5(v5_result)
+        parsed_detail = v5_result.detail
+        user_error = v5_result.user_error if v5_result.ok else None
+        errors = [dataclasses.asdict(e) for e in v5_result.errors]
     else:
         result = parse_self_check(
             output,
@@ -324,6 +372,10 @@ def _record(
         "q": q,
         "omega": q,
         "events": events,
+        # 5.0 only; None on both 4.x records and on a 5.0 record that did not
+        # parse, where the verdict is unknown rather than False.
+        "user_error": user_error,
+        "errors": errors,
         "raw_output": output,
         "finish_reason": finish_reason,
         # The model name the server reports; logged, not enforced.

@@ -22,14 +22,28 @@ Two variants, chosen with ``--variant``:
     task's tools, so the model may answer with a tool call instead of JSON.
     That outcome is counted separately as the ``tool_call`` failure class.
 
+Two input shapes:
+
+``--input``
+    ``results.json`` files from the official tau2 runner or AgentNoiseBench,
+    read through :func:`examples.tau2.selfcheck.load_simulations`.
+
+``--areal-run``
+    ``--output-root`` directories of ``scripts/tau2/evaluate.py``, read through
+    :func:`load_areal_run`. An AReaL attempt record stores the transcript but
+    not the task, so the user script that 4.3 and 5.0 need is recovered from the
+    tau2 registry by domain, split and task id.
+
 Outputs, under ``--output-dir``:
 
 ``records.jsonl``
     One line per trajectory: provenance, Q_i, omega_i, failure class, parsed
-    events, raw model output, token usage.
+    events, raw model output, token usage. Under prompt version 5.0 the record
+    carries ``user_error`` and ``errors`` instead of events, and ``omega`` is
+    0.0 or 1.0.
 ``summary.json``
     Counts and rates per condition: failure classes, Q_i distribution, and the
-    event-field breakdown.
+    event-field breakdown; a ``v5`` block when the records are 5.0.
 
 Example::
 
@@ -39,6 +53,13 @@ Example::
         --base-url http://127.0.0.1:23001/v1 \\
         --model Qwen/Qwen3-4B-Instruct-2507 \\
         --output-dir "$D/selfcheck-runs/20261119-full-qwen3-4b"
+
+    python scripts/tau2/selfcheck_offline.py \\
+        --areal-run "$D/selfcheck-v5-runs/user-3-4b" \\
+        --variant full --prompt-version 5.0 --language en \\
+        --base-url http://127.0.0.1:30000/v1 \\
+        --model Qwen/Qwen3.8-27B-FP8 \\
+        --output-dir "$D/selfcheck-v5-runs/scored/user-3-4b-by-27b"
 """
 
 from __future__ import annotations
@@ -54,19 +75,24 @@ import time
 from pathlib import Path
 from typing import Any
 
-from examples.tau2.selfcheck import NormalizedTrajectory, load_simulations
+from examples.tau2.selfcheck import (
+    NormalizedTrajectory,
+    load_areal_attempt,
+    load_simulations,
+)
 
 # EpisodeContext and user_script_for are re-exported: callers and tests import
 # them from the offline script.
 from examples.tau2.selfcheck_scorer import (  # noqa: F401
     EpisodeContext,
+    task_user_scenario,
     user_script_for,
 )
 from examples.tau2.selfcheck_scorer import build_request as _build_request
 from examples.tau2.selfcheck_scorer import score_one as _score_one
 
 from areal.selfcheck.prompt import PROMPT_VERSIONS
-from areal.selfcheck.schema import DEFAULT_PROMPT_VERSION
+from areal.selfcheck.schema import DEFAULT_PROMPT_VERSION, V5_VERSIONS
 from areal.utils import logging
 
 logger = logging.getLogger("SelfCheckOffline")
@@ -93,6 +119,86 @@ def infer_condition(path: str) -> str:
         if stem.lower().startswith(domain + "_"):
             return stem[len(domain) + 1 :]
     return stem
+
+
+_SCENARIO_CACHE: dict[tuple[str, str], dict[str, dict[str, Any] | None]] = {}
+
+
+def _user_scenarios(domain: str, split: str) -> dict[str, dict[str, Any] | None]:
+    """``{task_id: user_scenario}`` for one domain and official split.
+
+    An AReaL attempt record stores the transcript but not the task, so the
+    script-carrying prompt versions (4.3 and 5.0) have to recover the user
+    scenario from the benchmark itself. The registry reads TAU2_DATA_DIR, which
+    is the same pinned task data the episodes were generated against, so the
+    script attached here is the one the user simulator was actually given.
+    """
+    key = (domain, split)
+    if key not in _SCENARIO_CACHE:
+        from tau2.registry import registry
+
+        _SCENARIO_CACHE[key] = {
+            str(task.id): task_user_scenario(task)
+            for task in registry.get_tasks_loader(domain)(split)
+        }
+    return _SCENARIO_CACHE[key]
+
+
+def load_areal_run(
+    root: str | Path, *, statuses: tuple[str, ...] = ("completed",)
+) -> list[NormalizedTrajectory]:
+    """Load the episodes of one ``scripts/tau2/evaluate.py`` output directory.
+
+    ``evaluate.py`` writes one directory per episode under ``trajectories/``,
+    named ``<domain>:<task_id>:trial<n>``, holding one JSON record per attempt.
+    Those records are the trajectories this study's own evaluations produce, as
+    opposed to the ``simulations`` files :func:`load_simulations` reads.
+
+    Args:
+        root: The ``--output-root`` of the evaluation.
+        statuses: Which attempt statuses to keep. The default keeps only
+            ``completed``: an ``error`` attempt holds whatever partial
+            transcript existed when it failed and carries no reward, so
+            scoring it would measure an infrastructure failure as a user one.
+
+    Returns:
+        Trajectories with ``domain``, ``task_id``, ``trial``, ``split``,
+        ``status`` and ``user_scenario`` in ``meta``, and ``condition`` set to
+        ``official`` so the per-condition summary has one bucket.
+
+    Raises:
+        FileNotFoundError: If ``root`` has no ``trajectories`` directory, which
+            means the path is not an evaluation output root.
+    """
+    root = Path(root)
+    trajectory_root = root / "trajectories"
+    if not trajectory_root.is_dir():
+        raise FileNotFoundError(f"{root} holds no trajectories/ directory")
+    out: list[NormalizedTrajectory] = []
+    for path in sorted(trajectory_root.glob("*/*.json")):
+        record = json.loads(path.read_text())
+        if record.get("status") not in statuses:
+            continue
+        trajectory = load_areal_attempt(path)
+        if trajectory is None:
+            continue
+        domain = record.get("domain")
+        task_id = str(record.get("task_id"))
+        split = record.get("split") or "test"
+        trajectory.meta.update(
+            run_root=str(root),
+            domain=domain,
+            task_id=task_id,
+            trial=record.get("trial"),
+            split=split,
+            condition="official",
+            user_llm=record.get("user_llm"),
+            user_scenario=(
+                _user_scenarios(domain, split).get(task_id) if domain else None
+            ),
+        )
+        out.append(trajectory)
+    return out
 
 
 _CONTEXT_CACHE: dict[str, EpisodeContext] = {}
@@ -226,6 +332,12 @@ def _verify_records_file(path: Path, records: list[dict[str, Any]]) -> str | Non
     return None
 
 
+def _mean_reward(records: list[dict[str, Any]]) -> float | None:
+    """Mean official reward over the records that carry one, else ``None``."""
+    rewards = [r["reward"] for r in records if r.get("reward") is not None]
+    return round(sum(rewards) / len(rewards), 4) if rewards else None
+
+
 def summarise(records: list[dict[str, Any]]) -> dict[str, Any]:
     """Aggregate per condition: failure rates, Q distribution, field counts."""
     by_condition: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
@@ -237,7 +349,7 @@ def summarise(records: list[dict[str, Any]]) -> dict[str, Any]:
         valid = [r for r in group if r["failure"] == "ok"]
         q_counts = collections.Counter(r["q"] for r in valid)
         events = [e for r in valid for e in r["events"]]
-        return {
+        summary = {
             "n": len(group),
             "n_valid": len(valid),
             "invalid_rate": round(1 - len(valid) / len(group), 4) if group else None,
@@ -261,6 +373,44 @@ def summarise(records: list[dict[str, Any]]) -> dict[str, Any]:
                 )
             ),
         }
+        # 5.0 reports a verdict and typed errors instead of events, so the
+        # event-field counters above are empty for it and the breakdown it does
+        # have is added here rather than replacing them: a records.jsonl can
+        # hold only one prompt version, but one analysis reads several
+        # summary.json files side by side and the shared keys stay in place.
+        v5 = [r for r in group if r.get("prompt_version") in V5_VERSIONS]
+        if v5:
+            v5_valid = [r for r in v5 if r["failure"] == "ok"]
+            flagged = [r for r in v5_valid if r["user_error"]]
+            errors = [e for r in v5_valid for e in r["errors"]]
+            summary["v5"] = {
+                "n": len(v5),
+                "n_valid": len(v5_valid),
+                "n_user_error": len(flagged),
+                # Over the valid records only: an unparsed record carries no
+                # verdict, and counting it as "no user error" would move this
+                # rate with the judge's format compliance.
+                "user_error_rate": (
+                    round(len(flagged) / len(v5_valid), 4) if v5_valid else None
+                ),
+                "mean_omega": (
+                    round(sum(r["omega"] for r in v5_valid) / len(v5_valid), 4)
+                    if v5_valid
+                    else None
+                ),
+                "n_errors": len(errors),
+                "error_type": dict(collections.Counter(e["type"] for e in errors)),
+                # A verdict of user_error with an empty errors list breaks the
+                # prompt's own rule, so it is counted rather than averaged away.
+                "n_user_error_without_errors": sum(
+                    1 for r in v5_valid if r["user_error"] and not r["errors"]
+                ),
+                "mean_reward_user_error": _mean_reward(flagged),
+                "mean_reward_clean": _mean_reward(
+                    [r for r in v5_valid if not r["user_error"]]
+                ),
+            }
+        return summary
 
     return {
         "overall": block(records),
@@ -323,12 +473,12 @@ def dry_run(
 
 async def run(args: argparse.Namespace) -> int:
     paths: list[str] = []
-    for pattern in args.input:
+    for pattern in args.input or ():
         matched = sorted(glob.glob(pattern))
         if not matched:
             logger.warning("no files matched %s", pattern)
         paths.extend(matched)
-    if not paths:
+    if not paths and not args.areal_run:
         logger.error("no input files")
         return 2
 
@@ -343,6 +493,10 @@ async def run(args: argparse.Namespace) -> int:
         )
         trajectories.extend(loaded)
         logger.info("%s: %d trajectories", Path(path).name, len(loaded))
+    for root in args.areal_run or ():
+        loaded = load_areal_run(root)
+        trajectories.extend(loaded)
+        logger.info("%s: %d completed episodes", root, len(loaded))
 
     if args.max_trajectories:
         trajectories = trajectories[: args.max_trajectories]
@@ -469,8 +623,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--input",
         nargs="+",
-        required=True,
         help="results.json paths or globs (tau2 or AgentNoiseBench shape)",
+    )
+    parser.add_argument(
+        "--areal-run",
+        nargs="+",
+        help="--output-root directories of scripts/tau2/evaluate.py runs; "
+        "reads their trajectories/ attempt records instead of a results.json "
+        "and recovers each task's user script from the tau2 registry",
     )
     parser.add_argument("--variant", choices=("full", "lite"), required=True)
     parser.add_argument(
@@ -481,7 +641,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "Prompt version. 4.1 is the frozen original; 4.2 adds the "
             "tool-error exclusion and the tightened non_verifiable rule; 4.3 "
             "additionally shows the model the user's script, which requires the "
-            "source file to carry a 'tasks' list."
+            "source file to carry a 'tasks' list. 5.0 replaces the event "
+            "triplet with one binary user-error verdict plus typed errors, and "
+            "exists for the 'full' variant only."
         ),
     )
     parser.add_argument("--language", choices=("en", "zh"), default="en")
@@ -537,7 +699,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="build and dump the requests without calling a model",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if not args.input and not args.areal_run:
+        parser.error("pass --input, --areal-run, or both")
+    # schema_version() refuses a lite 5.0 record, so the request would fail per
+    # trajectory rather than once. 5.0 locates every error at a [#n] user turn,
+    # which only the numbered full transcript shows.
+    if args.prompt_version in V5_VERSIONS and args.variant != "full":
+        parser.error(f"prompt version {args.prompt_version} has no lite variant")
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:

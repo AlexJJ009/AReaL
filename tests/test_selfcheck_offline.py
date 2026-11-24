@@ -491,3 +491,233 @@ def test_verify_records_file_catches_a_dropped_record(tmp_path):
     # Assert
     assert problem is not None
     assert "1 lines for 2 records" in problem
+
+
+# -- AReaL evaluation-run input and prompt version 5.0 ---------------------
+
+VALID_V5_CLEAN = json.dumps(
+    {"schema_version": "5.0", "user_error": False, "errors": []}
+)
+
+VALID_V5_ERROR = json.dumps(
+    {
+        "schema_version": "5.0",
+        "user_error": True,
+        "errors": [
+            {
+                "type": "incorrect_info",
+                "start_message_id": 2,
+                "end_message_id": 2,
+                "reason": "The user stated a reservation id the task does not give.",
+            }
+        ],
+    }
+)
+
+
+def _areal_run(tmp_path, *, status="completed", task_id="1", trial=0):
+    """One ``scripts/tau2/evaluate.py`` output root holding a single attempt."""
+    root = tmp_path / "eval-run"
+    episode = root / "trajectories" / f"airline:{task_id}:trial{trial}"
+    episode.mkdir(parents=True)
+    (episode / "attempt0.json").write_text(
+        json.dumps(
+            {
+                "source_id": f"airline:{task_id}:trial{trial}",
+                "attempt": "attempt0",
+                "domain": "airline",
+                "task_id": task_id,
+                "split": "test",
+                "trial": trial,
+                "user_llm": "openai/Qwen/Qwen3-4B-Instruct-2507",
+                "status": status,
+                "stop_reason": "user_stop",
+                "official_score": 1.0,
+                "reward_info": {"reward": 1.0},
+                "messages": TAU2_MESSAGES,
+            }
+        )
+    )
+    return root
+
+
+SCENARIO = {"instructions": {"task_instructions": "Ask to change your flight."}}
+
+
+def test_areal_run_loads_completed_attempts_with_the_task_user_script(
+    tmp_path, monkeypatch
+):
+    """load_areal_run attaches the registry's user_scenario to each attempt."""
+    monkeypatch.setattr(
+        offline, "_user_scenarios", lambda domain, split: {"1": SCENARIO}
+    )
+    trajectories = offline.load_areal_run(_areal_run(tmp_path))
+    assert len(trajectories) == 1
+    meta = trajectories[0].meta
+    assert (meta["domain"], meta["task_id"], meta["split"]) == ("airline", "1", "test")
+    assert meta["condition"] == "official"
+    assert meta["user_scenario"] == SCENARIO
+    assert trajectories[0].reward == 1.0
+
+
+def test_areal_run_skips_a_failed_attempt(tmp_path, monkeypatch):
+    """An error attempt holds a partial transcript and no reward, so it is dropped."""
+    monkeypatch.setattr(
+        offline, "_user_scenarios", lambda domain, split: {"1": SCENARIO}
+    )
+    assert offline.load_areal_run(_areal_run(tmp_path, status="error")) == []
+
+
+def test_areal_run_rejects_a_directory_that_is_not_an_eval_root(tmp_path):
+    with pytest.raises(FileNotFoundError, match="trajectories"):
+        offline.load_areal_run(tmp_path)
+
+
+def _v5_trajectory(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        offline, "_user_scenarios", lambda domain, split: {"1": SCENARIO}
+    )
+    return offline.load_areal_run(_areal_run(tmp_path))[0]
+
+
+def test_v5_clean_verdict_keeps_the_full_weight(tmp_path, monkeypatch):
+    record = _score(
+        _StubClient(VALID_V5_CLEAN),
+        _v5_trajectory(tmp_path, monkeypatch),
+        version="5.0",
+    )
+    assert record["failure"] == "ok"
+    assert record["user_error"] is False
+    assert record["omega"] == 1.0
+    assert record["errors"] == []
+    # 4.x fields stay present and empty so one reader handles both versions.
+    assert record["events"] == [] and record["compliance"] == []
+
+
+def test_v5_user_error_drops_the_trajectory_from_the_update(tmp_path, monkeypatch):
+    record = _score(
+        _StubClient(VALID_V5_ERROR),
+        _v5_trajectory(tmp_path, monkeypatch),
+        version="5.0",
+    )
+    assert record["failure"] == "ok"
+    assert record["user_error"] is True
+    assert record["omega"] == 0.0
+    assert record["errors"][0]["type"] == "incorrect_info"
+
+
+def test_v5_error_at_a_non_user_turn_is_rejected(tmp_path, monkeypatch):
+    """The prompt locates an error at a USER turn; message 1 is the assistant's."""
+    reply = json.dumps(
+        {
+            "schema_version": "5.0",
+            "user_error": True,
+            "errors": [
+                {
+                    "type": "incorrect_info",
+                    "start_message_id": 1,
+                    "end_message_id": 1,
+                    "reason": "misattributed to the assistant's own turn",
+                }
+            ],
+        }
+    )
+    record = _score(
+        _StubClient(reply), _v5_trajectory(tmp_path, monkeypatch), version="5.0"
+    )
+    assert record["failure"] == "message_id"
+    # An unparsed record carries no verdict and falls back to a neutral weight.
+    assert record["user_error"] is None
+    assert record["omega"] == 1.0
+
+
+def test_v5_unparsed_reply_is_neutral_not_clean(tmp_path, monkeypatch):
+    record = _score(
+        _StubClient(""), _v5_trajectory(tmp_path, monkeypatch), version="5.0"
+    )
+    assert record["failure"] == "empty_output"
+    assert record["user_error"] is None
+    assert record["omega"] == 1.0
+
+
+def test_v5_has_no_lite_variant():
+    with pytest.raises(SystemExit):
+        offline.parse_args(
+            [
+                "--input",
+                "x.json",
+                "--variant",
+                "lite",
+                "--prompt-version",
+                "5.0",
+                "--output-dir",
+                "out",
+            ]
+        )
+
+
+def test_an_input_source_is_required():
+    with pytest.raises(SystemExit):
+        offline.parse_args(["--variant", "full", "--output-dir", "out"])
+
+
+def test_summarise_reports_the_v5_verdict_split():
+    records = [
+        {
+            "meta": {"condition": "official"},
+            "prompt_version": "5.0",
+            "failure": "ok",
+            "q": 0.0,
+            "omega": 0.0,
+            "reward": 0.0,
+            "events": [],
+            "user_error": True,
+            "errors": [{"type": "incorrect_info"}, {"type": "premature_stop"}],
+        },
+        {
+            "meta": {"condition": "official"},
+            "prompt_version": "5.0",
+            "failure": "ok",
+            "q": 1.0,
+            "omega": 1.0,
+            "reward": 1.0,
+            "events": [],
+            "user_error": False,
+            "errors": [],
+        },
+        {
+            "meta": {"condition": "official"},
+            "prompt_version": "5.0",
+            "failure": "empty_output",
+            "q": 1.0,
+            "omega": 1.0,
+            "reward": 1.0,
+            "events": [],
+            "user_error": None,
+            "errors": [],
+        },
+    ]
+    block = offline.summarise(records)["overall"]["v5"]
+    assert (block["n"], block["n_valid"], block["n_user_error"]) == (3, 2, 1)
+    # Rates are over the parsed records only; the empty reply is not a clean user.
+    assert block["user_error_rate"] == 0.5
+    assert block["mean_omega"] == 0.5
+    assert block["error_type"] == {"incorrect_info": 1, "premature_stop": 1}
+    assert block["n_user_error_without_errors"] == 0
+    assert block["mean_reward_user_error"] == 0.0
+    assert block["mean_reward_clean"] == 1.0
+
+
+def test_summarise_omits_the_v5_block_for_4x_records():
+    records = [
+        {
+            "meta": {"condition": "official"},
+            "prompt_version": "4.3",
+            "failure": "ok",
+            "q": 1.0,
+            "omega": 1.0,
+            "reward": 1.0,
+            "events": [],
+        }
+    ]
+    assert "v5" not in offline.summarise(records)["overall"]
