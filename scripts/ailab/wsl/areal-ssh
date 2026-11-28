@@ -10,11 +10,12 @@
 #   --on dev            the dev machine      (~/.ssh/config host phai-ailab; override AREAL_DEV_HOST)
 #
 # Two checks run inside the same SSH session that will run the command, before it:
-#   * Landing: on --on dev the remote hostname must be science-agent. The platform's HA selector has
-#     answered "backup" while the primary was healthy, which silently lands calls on the stale
-#     science-agent-bak dev root (2026-11-19); a mismatch exits 99 instead of running the command
-#     against the wrong state. Pin a specific pod for --on gpu with AREAL_GPU_LANDING; pods rotate
-#     (their id is already in the SSH user), so there is no default hostname to expect there.
+#   * Landing: on --on dev the remote hostname must match AREAL_DEV_HOSTNAME (declared once in
+#     workspace.env, synced to ~/.config/areal-ailab/workspace.env by wsl/install-wsl.sh). The
+#     platform's HA selector has answered "backup" while the primary was healthy, silently landing
+#     calls on a stale backup dev root (2026-11-19); a mismatch exits 99 instead of running the
+#     command against the wrong state. Pin a specific pod for --on gpu with AREAL_GPU_LANDING; pods
+#     rotate (their id is already in the SSH user), so there is no default hostname to expect there.
 #   * Workspace: $AREAL_REMOTE_ROOT/Areal/.git must exist, or the call exits 98. This catches a
 #     machine where the GPFS mount is missing, which is what a wrong landing looks like in practice.
 # The remote command then runs with the workspace environment ($AREAL_REMOTE_ROOT/bin/lib.sh: TMPDIR,
@@ -26,6 +27,15 @@
 # ControlMaster socket (the master is stopped first, so the next attempt starts a fresh one).
 # Not retried: the remote command's own exit status, or a drop after the command started.
 set -u
+_env_override_root=${AREAL_REMOTE_ROOT-}
+_script_dir=$(cd -- "$(dirname -- "$0")" && pwd)
+for _ws_env in "${AREAL_WORKSPACE_ENV:-$HOME/.config/areal-ailab/workspace.env}" "$_script_dir/../workspace.env"; do
+  if [ -r "$_ws_env" ]; then
+    # shellcheck disable=SC1090
+    . "$_ws_env"
+    break
+  fi
+done
 on=gpu
 deadline=100
 raw=0
@@ -40,11 +50,11 @@ done
 
 case $on in
   gpu) host=${AREAL_GPU_HOST:-areal-gpu}; expect_landing=${AREAL_GPU_LANDING:-} ;;
-  dev) host=${AREAL_DEV_HOST:-phai-ailab}; expect_landing=${AREAL_DEV_LANDING:-science-agent} ;;
+  dev) host=${AREAL_DEV_HOST:-phai-ailab}; expect_landing=${AREAL_DEV_LANDING:-${AREAL_DEV_HOSTNAME:-zhangzhixia}} ;;
   *) echo "areal-ssh: --on gpu|dev" >&2; exit 2 ;;
 esac
 host=${AREAL_SSH_HOST:-$host}
-remote_root=${AREAL_REMOTE_ROOT:-/root/phai-data/lgx}
+remote_root=${_env_override_root:-${AREAL_WORKSPACE_ROOT:-/root/phai-data/lgx}}
 
 # Reject extra unquoted command words before the guard: OpenSSH would otherwise treat them as the
 # start of the remote command, and the guard would wrap only the last one.

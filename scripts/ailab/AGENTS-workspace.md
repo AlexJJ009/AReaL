@@ -10,11 +10,10 @@ and cannot see this file.
 
 The machine is an AiLab GPU worker pod in quota group `llmagent_sle_gpu`, entered from
 WSL with `areal-ssh` (`--on gpu`, the default). **Which pod, and how many cards,
-changes**: as of 2026-11-22 (second pod that day) it is
-`ws-f7d3b33ab4592aac-worker-wzl5j` (hostname `gpu-l-lg-cmc-h-h200-0111`) with 128 CPU,
-1024 GiB RAM and eight H200 of 140 GiB. Its predecessors were very different machines --
-`t9m2w` earlier the same day had 12 CPU and 64 GiB, and the 2026-11-19 pod had 48 CPU,
-97 GiB and only four cards. **Never plan from the numbers in this paragraph** -- run
+changes**: as of 2026-11-28 (under account `shangjunlin`, workspace
+`ws-ea43b9c5d0d0de2e`) it is `ws-ea43b9c5d0d0de2e-worker-tvcdn` with 128 CPU, 1024 GiB
+RAM and eight H200 of 140 GiB. Earlier pods varied widely (from 12 CPU / 64 GiB up to
+128 CPU / 1024 GiB). **Never plan from the numbers in this paragraph** -- run
 `/usr/bin/nvidia-smi` and `bin/doctor.sh`. The pod is named in exactly one place, the
 `areal-gpu` entry of WSL's `~/.ssh/config`.
 
@@ -26,28 +25,29 @@ training process for a colocated 4B critic, and exceeding the limit kills one wo
 while the remaining ranks keep running -- the job reports an error minutes later, when a
 collective finds the dead peer. That is how the 2026-11-22 run on `t9m2w` (64 GiB) died.
 Read such kills with `dmesg -T | grep -i oom-kill` and match `oom_memcg` against the
-pod's cgroup. On `wzl5j` it is not the constraint: a 5-GPU PPO run with a colocated
-critic peaked near 41 GiB of 1024 and load average 11 of 128 cores. **Disk is**: the
-shared GPFS fileset is 2.0 TB at 89 % full, mostly colleagues' data, and one 2-step PPO
-arm writes 108 GB (16 GB of actor + critic weights per save, plus a 92 GB
-`recover_checkpoint` overwritten in place). Check `df` on the fileset, not on `/`, which
-is a 1 TB tmpfs and always looks empty.
+pod's cgroup. On a 1024 GiB pod it is not the constraint: a 5-GPU PPO run with a
+colocated critic peaked near 41 GiB of 1024 and load average 11 of 128 cores. **Disk
+is**: the shared GPFS fileset is 4.0 TB (~989 GiB free as of 2026-11-28), shared with
+colleagues' data, and one 2-step PPO arm writes 108 GB (16 GB of actor + critic weights
+per save, plus a 92 GB `recover_checkpoint` overwritten in place). Check `df` on the
+fileset, not on `/`, which is tmpfs and always looks empty.
 
 The **pod is disposable**: its rootfs is tmpfs, there is no init system, background
 processes die with the pod, and the platform may reclaim it. Nothing worth keeping may
 live only on the pod -- everything goes to the workspace on GPFS. After a pod change run
-`scripts/ailab/bootstrap.sh` (`--no-codex` on an evaluation-only worker): the workspace
-survives, but the pueue daemon and anything else that was a process do not.
+`scripts/ailab/bootstrap.sh --no-codex`: the workspace survives, but the pueue daemon
+and anything else that was a process do not.
 
-The second machine is the **dev machine** `science-agent` (dev root `/root/phai-dev`,
-entered with `areal-ssh --on dev`): 6 cores, 13 GiB. It mounts the same GPFS and is the
-only way out to the internet, but it is **not for heavy compute** — no training, no
-evaluation sweeps, no `uv sync` of the CUDA extra.
+The second machine is the **dev machine** `zhangzhixia` (dev root `/root/phai-dev`,
+entered with `areal-ssh --on dev`): **3 cores, 6.0 GiB cgroup RAM limit** (7.9 GiB VM,
+`/data` 1 GiB). It mounts the same GPFS and is the only machine with a direct route out,
+but it is **not for heavy compute** — no training, no evaluation sweeps, no `uv sync`,
+no `pueued`.
 
-The workspace root is `/root/phai-data/lgx` on both machines: `/root/phai-data` is a
-symlink to the GPFS mount `/mnt/shared-storage-gpfs2/gpfs2-agent-sle/phai-labs`, so a
-mount change is one symlink. The root is declared once, in `bin/workspace.env`
-(`AREAL_WORKSPACE_ROOT`); never write a second copy of it into a script. The primary
+The workspace root and dev-host topology are declared once in `bin/workspace.env`
+(`AREAL_WORKSPACE_ROOT=/root/phai-data/lgx`, `AREAL_DEV_HOSTNAME`, `AREAL_DEV_DNS`);
+never write a second copy of them into a script. `/root/phai-data` is a symlink (owned
+by phai-relay) to `/mnt/shared-storage-gpfs2/gpfs2-agent-sle/phai-labs`. The primary
 checkout is `/root/phai-data/lgx/Areal` on branch `codex/sao-math`, with `alex` pointing
 at the public GitHub fork. Worktrees, artifacts and notes live alongside it under
 `/root/phai-data/lgx` because they must stay outside any git worktree.
@@ -158,23 +158,23 @@ writing anything large; any script writing GB-scale output must stop below 40 GB
 ## Network and keys
 
 - The worker has **no public internet and no platform proxy**: GitHub, PyPI, HuggingFace
-  and every other outside host time out. What it can reach is the dev machine, by its
-  stable DNS name `science-agent.zhangzhixia-p.ailab-llmagent.svc.pjlab.local` and not
-  by the pod IP, which changes: Nexus on `:18080` for dependencies, and the egress relay
-  on `:23787` as an HTTP proxy for anything that must leave the cluster (with
-  `https_proxy` pointing at it, `https://github.com` answers 200, 2026-11-18). The dev
-  machine itself exits through `httpproxy-headless.kubebrain.svc.pjlab.local:3128`.
-- Models for agents, user simulators and judges are reached through the CPA on the dev
-  machine: `http://science-agent.zhangzhixia-p.ailab-llmagent.svc.pjlab.local:8317/v1`
-  from the worker (the DNS name is stable, the pod IP is not),
-  `http://127.0.0.1:8317/v1` on the dev machine itself. It returns 401 without a key.
-  Which models are approved for users and judges is the repository `AGENTS.md`'s
-  decision, not this file's; never switch model or endpoint without the user's approval.
+  and every other outside host time out. What it can reach is the dev machine, by the
+  stable DNS name declared in `bin/workspace.env` (`$AREAL_DEV_DNS`, currently
+  `zhangzhixia.shangjunlin.ailab-llmagent.svc.pjlab.local`) and not by the pod IP, which
+  changes. When phai-relay's shared services are running on the dev machine, Nexus
+  listens on `:$AREAL_NEXUS_PORT` (`18080`) and the egress relay listens on
+  `:$AREAL_EGRESS_RELAY_PORT` (`23787`, exposed as `$AREAL_EGRESS_PROXY` by
+  `bin/lib.sh`). As of 2026-11-28, `zhangzhixia` runs phai-relay's Shape A thin dev-root
+  (Nexus, egress relay and CPA are not started yet; phai-relay owns starting them). The
+  dev machine itself exits through `httpproxy-headless.kubebrain.svc.pjlab.local:3128`.
+- Remote Codex / CPA (`:$AREAL_CPA_PORT`, `8317`) is currently disabled in this
+  workspace (`--no-codex` / `AREAL_SKIP_CODEX=1`). Which models are approved for users
+  and judges is the repository `AGENTS.md`'s decision, not this file's; never switch
+  model or endpoint without the user's approval.
 - The self-hosted SGLang endpoint (Qwen3.8-27B-FP8, 262144 context) is
-  `http://127.0.0.1:23000/v1` on the worker and `http://<worker IP>:23000/v1` from the
-  dev machine (`100.104.135.1` on 2026-11-18; it changes with the worker), with bearer
-  auth. Its key is on the dev machine at
-  `/root/phai-dev/home/.config/phai-keys/sglang-gateway.key`.
+  `http://127.0.0.1:23000/v1` on the worker when started via
+  `/root/phai-data/lgx/sglang-qwen38-serve/bin/serve.sh`, with bearer auth. Its key is
+  on the dev machine at `/root/phai-dev/home/.config/phai-keys/sglang-gateway.key`.
 - Never print a key value and never write one into the repository or an artifact.
 - **Set `AREAL_PORT_RANGE=10000:29999` for every AReaL run on this pod.** kube-proxy
   runs in IPVS mode and claims the whole Kubernetes NodePort range on the node-reachable

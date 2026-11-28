@@ -24,11 +24,14 @@ export PATH=$HOME/.local/bin:$D/bin:$PATH
 # /usr/lib/x86_64-linux-gnu, so CUDA only sees the cards with that directory searched first, and
 # nvidia-smi must be called as /usr/bin/nvidia-smi.
 export LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
-# Network (2026-11-18): the GPU worker reaches no public host and not the platform proxy; dependencies
-# come from the dev machine's Nexus (:18080) and outside traffic from its egress relay (:23787). The dev
-# machine itself exits through httpproxy-headless.kubebrain.svc.pjlab.local:3128. Models are reached
-# through the CPA on the dev machine (:8317) or the local SGLang gateway (:23000). Set a proxy per
-# command, not here, so cluster addresses stay direct.
+# Network (2026-11-28): the GPU worker reaches no public host and not the platform proxy; when the
+# shared phai-relay services are running on the dev machine ($AREAL_DEV_DNS), dependencies come from
+# Nexus (:$AREAL_NEXUS_PORT) and outside traffic from the egress relay (:$AREAL_EGRESS_RELAY_PORT).
+# The dev machine itself exits through httpproxy-headless.kubebrain.svc.pjlab.local:3128. Set a proxy
+# per command, not here, so cluster addresses stay direct.
+export AREAL_DEV_HOSTNAME="${AREAL_DEV_HOSTNAME:-zhangzhixia}"
+export AREAL_DEV_DNS="${AREAL_DEV_DNS:-zhangzhixia.shangjunlin.ailab-llmagent.svc.pjlab.local}"
+export AREAL_EGRESS_PROXY="http://${AREAL_DEV_DNS}:${AREAL_EGRESS_RELAY_PORT:-23787}"
 export no_proxy=localhost,127.0.0.1,::1,.pjlab.local,.pjlab.org.cn NO_PROXY=localhost,127.0.0.1,::1,.pjlab.local,.pjlab.org.cn
 # Our Codex config: the CPA provider and the guard hook. /root/.codex is never used.
 export CODEX_HOME=$HOME/.codex-cpa
