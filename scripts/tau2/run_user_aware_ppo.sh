@@ -78,6 +78,20 @@ export TAU2_ACTOR_PATH="${TAU2_ACTOR_PATH:-Qwen/Qwen3-4B-Instruct-2507@cdbee75f1
 export PYTHONPATH="${REPO_ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
 export LITELLM_LOCAL_MODEL_COST_MAP=True
 
+# When SAO_ARTIFACT_ROOT/env/cuda-12.9 points to zjy's GPFS cu13 toolchain on pods
+# without /usr/local/cuda-12.9, supply the matching cu13 headers & libcudart.so for
+# FlashInfer JIT compilation.
+_cu13_inc="/root/phai-data/zjy/sglang-qwen38/venv/lib/python3.12/site-packages/nvidia/cu13/include"
+_cu13_lib="/root/phai-data/zjy/sglang-qwen38/venv/lib/python3.12/site-packages/nvidia/cu13/lib"
+if [[ -d "${_cu13_inc}" && -z "${NVCC_PREPEND_FLAGS:-}" ]]; then
+  export NVCC_PREPEND_FLAGS="-Xcompiler -idirafter,${_cu13_inc}/cccl -Xcompiler -idirafter,${_cu13_inc}"
+  if [[ -n "${SAO_ARTIFACT_ROOT:-}" ]]; then
+    mkdir -p "${SAO_ARTIFACT_ROOT}/env/cuda-lib"
+    ln -sfn "${_cu13_lib}/libcudart.so.13" "${SAO_ARTIFACT_ROOT}/env/cuda-lib/libcudart.so"
+    export LIBRARY_PATH="${SAO_ARTIFACT_ROOT}/env/cuda-lib:/usr/lib/x86_64-linux-gnu:${_cu13_lib}${LIBRARY_PATH:+:${LIBRARY_PATH}}"
+  fi
+fi
+
 ulimit -n 65536 2>/dev/null || true
 
 CONFIG="${TAU2_PPO_CONFIG:-config_user_aware_ppo.yaml}"
