@@ -84,15 +84,37 @@ class StatsLogger:
             else:
                 swanlab.login()
 
-        swanlab_config = self.config.swanlab
-        swanlab.init(
-            project=swanlab_config.project or self.config.experiment_name,
-            experiment_name=swanlab_config.name or self.config.trial_name + "_train",
-            # NOTE: change from swanlab_config.config to log all experiment config, to be tested
-            config=exp_config_dict,
-            logdir=self.get_log_path(self.config),
-            mode=swanlab_config.mode,
-        )
+        # Skipped when disabled, and tracked by a flag like trackio below, so a
+        # sink that is recording nothing cannot fail a training run.
+        #
+        # What was observed (2026-11-22, self-check ablation): with
+        # `mode: disabled` a PPO run logged two training steps through
+        # `log_metrics` fine, then died in `AsyncEvalPPOTrainer._log_eval_result`
+        # with `AssertionError: Run directory does not exist when accessing
+        # media directory`, raised from `swanlab.log` -> run.log -> exp._add ->
+        # SwanLabKey(..., run_store.media_dir). The evaluation itself had already
+        # finished and its metrics were printed; only the upload call failed.
+        #
+        # The mechanism is NOT established. A standalone probe of
+        # `swanlab.init(mode="disabled")` + `swanlab.log` of new keys, including
+        # after deleting the logdir, did not reproduce it. The most parsimonious
+        # reading of that run is that another process removed the run root while
+        # it was live -- the assertion names exactly that -- but it is not
+        # proven, so this is a guard against a sink we do not want called at all
+        # rather than a fix for a diagnosed bug. `mode: disabled` is both the
+        # dataclass default and what examples/tau2/config_grpo.yaml sets, so
+        # there is no config-side way to avoid the call.
+        self._swanlab_enabled = swanlab_config.mode != "disabled"
+        if self._swanlab_enabled:
+            swanlab.init(
+                project=swanlab_config.project or self.config.experiment_name,
+                experiment_name=swanlab_config.name
+                or self.config.trial_name + "_train",
+                # NOTE: change from swanlab_config.config to log all experiment config, to be tested
+                config=exp_config_dict,
+                logdir=self.get_log_path(self.config),
+                mode=swanlab_config.mode,
+            )
 
         # trackio init
         self._trackio_enabled = False
@@ -126,7 +148,8 @@ class StatsLogger:
             f"Training completes! Total time elapsed {time.monotonic() - self.start_time:.2f}."
         )
         wandb.finish()
-        swanlab.finish()
+        if getattr(self, "_swanlab_enabled", False):
+            swanlab.finish()
         if getattr(self, "_trackio_enabled", False):
             trackio.finish()
         if self.summary_writer is not None:
@@ -174,7 +197,8 @@ class StatsLogger:
                     wandb.define_metric(key, step_metric=step_metric)
                     axes[key] = step_metric
             wandb.log({**log_item, step_metric: step}, step=log_step + i)
-            swanlab.log(log_item, step=log_step + i)
+            if getattr(self, "_swanlab_enabled", False):
+                swanlab.log(log_item, step=log_step + i)
             if getattr(self, "_trackio_enabled", False):
                 trackio.log(log_item, step=log_step + i)
             if self.summary_writer is not None:
