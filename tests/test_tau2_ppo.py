@@ -109,7 +109,6 @@ def test_ppo_contract_wrong_combinations_refuse(monkeypatch, tmp_path):
         ("eval_gconfig.temperature", 1.0),
         ("eval_gconfig.n_samples", 1),
         ("evaluator.freq_steps", 0),
-        ("evaluator.eval_before_train", False),
     ]
     for path, value in invalid:
         broken = deepcopy(config)
@@ -120,6 +119,35 @@ def test_ppo_contract_wrong_combinations_refuse(monkeypatch, tmp_path):
         setattr(obj, name, value)
         with pytest.raises(ValueError):
             train.validate_tau2_recipe(broken)
+
+    # eval_before_train=True is still forbidden in qualification/smoke mode.
+    smoke_with_step0 = deepcopy(config)
+    smoke_with_step0.experiment_mode = "qualification"
+    smoke_with_step0.evaluator.eval_before_train = True
+    with pytest.raises(ValueError):
+        train.validate_tau2_recipe(smoke_with_step0)
+
+
+def test_user_aware_ppo_config_accepts_std_only_qwen_parser_and_no_step0_eval(
+    monkeypatch, tmp_path
+):
+    """User-aware PPO config validates with std-only adv_norm, qwen parser, no step-0 eval."""
+    monkeypatch.setenv("TAU2_RUN_ROOT", str(tmp_path))
+    monkeypatch.setenv("TAU2_TRIAL_NAME", "a1-test")
+    monkeypatch.delenv("TAU2_ACTOR_PATH", raising=False)
+    monkeypatch.delenv("TAU2_CRITIC_PATH", raising=False)
+    config, _ = load_expr_config(
+        ["--config", "examples/tau2/config_user_aware_ppo.yaml"], Tau2PPOConfig
+    )
+    assert train.validate_tau2_recipe(config) == ("airline", "retail")
+    Tau2AsyncEvalTrainer.validate_config(config)
+    assert config.actor.adv_norm.mean_level is None
+    assert config.actor.adv_norm.std_level == "batch"
+    assert config.rollout.agent.tool_call_parser == "qwen"
+    assert config.evaluation_rollout.agent.tool_call_parser == "qwen"
+    assert config.evaluator.eval_before_train is False
+    assert config.actor.backend == "fsdp:d3p1t1"
+    assert config.rollout.backend == "sglang:d2p1t1"
 
 
 def test_ppo_preflight_runs_runtime_checks_and_saver_sync(monkeypatch, tmp_path):

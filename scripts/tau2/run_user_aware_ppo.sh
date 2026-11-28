@@ -161,7 +161,7 @@ case "${MODE}" in
   formal)
     mode_ovr=(
       experiment_mode=formal
-      evaluator.eval_before_train=true
+      evaluator.eval_before_train=false
     )
     ;;
 esac

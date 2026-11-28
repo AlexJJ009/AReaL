@@ -312,11 +312,12 @@ models_resp = req_json("/v1/models")
 model_ids = [m["id"] for m in models_resp.get("data", [])]
 assert model in model_ids, f"[{profile}] expected model {model} in {model_ids}"
 
-# 2. Tool-call parsing check
+# 2. Tool-call parsing check aligned with training parameters (temp=0, top_p=1, max_tokens=4096)
 tool_payload = {
     "model": model,
     "temperature": 0.0,
-    "max_tokens": 512,
+    "top_p": 1.0,
+    "max_tokens": 4096,
     "messages": [
         {
             "role": "system",
@@ -346,7 +347,7 @@ tool_payload = {
     "tool_choice": "auto",
 }
 if expect_reasoning:
-    # Keep tool test fast & deterministic with thinking disabled first, then test thinking below
+    # Align with training user/judge requests: thinking disabled by default.
     tool_payload["chat_template_kwargs"] = {"enable_thinking": False}
 
 tool_resp = req_json("/v1/chat/completions", tool_payload)
@@ -366,15 +367,40 @@ assert "shanghai" in str(parsed_args.get("city", "")).lower(), (
 for bad in ("<tool_call>", "<function=", "</tool_call>"):
     assert bad not in tool_content, f"[{profile}] leaked raw tool tag {bad!r} in content: {tool_content!r}"
 
-# 3. Reasoning parser check
+# 3. Reasoning parser & non-thinking training-aligned check (max_tokens=4096)
 if expect_reasoning:
-    # 3a. Thinking enabled (default)
+    # 3a. Thinking disabled (actual τ² user/judge training setting)
+    nothink_resp = req_json(
+        "/v1/chat/completions",
+        {
+            "model": model,
+            "temperature": 0.0,
+            "top_p": 1.0,
+            "max_tokens": 4096,
+            "messages": [
+                {"role": "user", "content": "Compute 17 * 23. Reply with just the number."}
+            ],
+            "chat_template_kwargs": {"enable_thinking": False},
+        },
+    )
+    nt_msg = nothink_resp["choices"][0]["message"]
+    nt_reasoning = nt_msg.get("reasoning_content") or ""
+    nt_content = nt_msg.get("content") or ""
+    assert nt_reasoning.strip() == "", (
+        f"[{profile}] expected empty reasoning_content with enable_thinking=False, got {nt_reasoning!r}"
+    )
+    assert "391" in nt_content, f"[{profile}] unexpected nothink reply: {nt_content!r}"
+    for bad in ("<think>", "</think>"):
+        assert bad not in nt_content, f"[{profile}] leaked {bad!r} in nothink content: {nt_content!r}"
+
+    # 3b. Thinking enabled with full training max_tokens=4096
     think_resp = req_json(
         "/v1/chat/completions",
         {
             "model": model,
             "temperature": 0.0,
-            "max_tokens": 512,
+            "top_p": 1.0,
+            "max_tokens": 4096,
             "messages": [
                 {"role": "user", "content": "Compute 17 * 23. Give the final number."}
             ],
@@ -387,49 +413,18 @@ if expect_reasoning:
         f"[{profile}] expected non-empty reasoning_content when thinking enabled; "
         f"content={t_content!r}"
     )
+    assert "391" in t_content, (
+        f"[{profile}] thinking mode at max_tokens=4096 did not finish answer; "
+        f"think_len={len(t_reasoning)} content={t_content!r}"
+    )
     for bad in ("<think>", "</think>"):
         assert bad not in t_content, f"[{profile}] leaked {bad!r} into content: {t_content!r}"
-
-    # 3b. Thinking enabled + tool call together
-    think_tool_payload = dict(tool_payload)
-    think_tool_payload.pop("chat_template_kwargs", None)
-    think_tool_payload["max_tokens"] = 1024
-    tt_resp = req_json("/v1/chat/completions", think_tool_payload)
-    tt_msg = tt_resp["choices"][0]["message"]
-    tt_calls = tt_msg.get("tool_calls") or []
-    tt_reasoning = tt_msg.get("reasoning_content") or ""
-    tt_content = tt_msg.get("content") or ""
-    assert len(tt_calls) >= 1 and tt_calls[0]["function"]["name"] == "get_weather", (
-        f"[{profile}] thinking+tool failed: tool_calls={tt_calls!r} content={tt_content!r}"
-    )
-    assert len(tt_reasoning.strip()) > 0, (
-        f"[{profile}] thinking+tool had empty reasoning_content"
-    )
-    for bad in ("<think>", "</think>", "<tool_call>", "<function="):
-        assert bad not in tt_content, f"[{profile}] leaked {bad!r} in thinking+tool content: {tt_content!r}"
-
-    # 3c. Thinking disabled
-    nothink_resp = req_json(
-        "/v1/chat/completions",
-        {
-            "model": model,
-            "temperature": 0.0,
-            "max_tokens": 128,
-            "messages": [{"role": "user", "content": "Say OK."}],
-            "chat_template_kwargs": {"enable_thinking": False},
-        },
-    )
-    nt_msg = nothink_resp["choices"][0]["message"]
-    nt_reasoning = nt_msg.get("reasoning_content") or ""
-    nt_content = nt_msg.get("content") or ""
-    assert nt_reasoning.strip() == "", (
-        f"[{profile}] expected empty reasoning_content with enable_thinking=False, got {nt_reasoning!r}"
-    )
-    assert len(nt_content.strip()) > 0, f"[{profile}] empty content with enable_thinking=False"
+    t_tokens = (think_resp.get("usage") or {}).get("completion_tokens")
+    nt_tokens = (nothink_resp.get("usage") or {}).get("completion_tokens")
     print(
         f"[{profile}] PASS | model={model} | tool_call={fn['name']}({parsed_args}) | "
-        f"think_len={len(t_reasoning)} content={t_content.strip()[:40]!r} | "
-        f"think+tool_len={len(tt_reasoning)} | nothink={nt_content.strip()[:20]!r}"
+        f"nothink={nt_content.strip()[:20]!r} ({nt_tokens} tok) | "
+        f"think_len={len(t_reasoning)} content={t_content.strip()[:20]!r} ({t_tokens} tok)"
     )
 else:
     plain_resp = req_json(
@@ -437,7 +432,8 @@ else:
         {
             "model": model,
             "temperature": 0.0,
-            "max_tokens": 128,
+            "top_p": 1.0,
+            "max_tokens": 4096,
             "messages": [{"role": "user", "content": "Compute 17 * 23. Reply with the number."}],
         },
     )
@@ -448,9 +444,10 @@ else:
     assert "391" in p_content, f"[{profile}] unexpected plain reply: {p_content!r}"
     for bad in ("<think>", "</think>"):
         assert bad not in p_content, f"[{profile}] leaked {bad!r} in content: {p_content!r}"
+    p_tokens = (plain_resp.get("usage") or {}).get("completion_tokens")
     print(
         f"[{profile}] PASS | model={model} | tool_call={fn['name']}({parsed_args}) | "
-        f"plain={p_content.strip()[:40]!r} | reasoning=none"
+        f"plain={p_content.strip()[:40]!r} ({p_tokens} tok) | reasoning=none"
     )
 PY
 }

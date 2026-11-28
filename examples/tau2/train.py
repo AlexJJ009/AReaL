@@ -396,14 +396,21 @@ def validate_ppo_contract(config: Tau2PPOConfig, *, evaluation: bool = False) ->
             "with value clip=0.5"
         )
     normalization = actor.adv_norm
-    if normalization is None or (
-        normalization.mean_level,
-        normalization.std_level,
-        normalization.mean_leave1out,
-        normalization.std_unbiased,
-        normalization.eps,
-    ) != ("batch", "batch", False, True, 1e-8):
-        raise ValueError("PPO requires batch action-token advantage whitening")
+    if (
+        normalization is None
+        or normalization.mean_level not in ("batch", None)
+        or (
+            normalization.std_level,
+            normalization.mean_leave1out,
+            normalization.std_unbiased,
+            normalization.eps,
+        )
+        != ("batch", False, True, 1e-8)
+    ):
+        raise ValueError(
+            "PPO requires batch action-token advantage normalization "
+            "(mean_level in ('batch', None), std_level='batch')"
+        )
     if critic.path == actor.path:
         from scripts.tau2.train_critic_head import validate_head_config
 
@@ -430,11 +437,13 @@ def validate_ppo_contract(config: Tau2PPOConfig, *, evaluation: bool = False) ->
         raise ValueError(
             "Async PPO requires GRPO's recomputed decoupled loss, token ratio mask >5 and staleness=2"
         )
-    if (
-        config.rollout.agent.tool_call_parser != "qwen25"
-        or config.evaluation_rollout.agent.tool_call_parser != "qwen25"
-    ):
-        raise ValueError("Qwen3 Instruct PPO requires qwen25 tool parser")
+    if config.rollout.agent.tool_call_parser not in (
+        "qwen",
+        "qwen25",
+    ) or config.evaluation_rollout.agent.tool_call_parser not in ("qwen", "qwen25"):
+        raise ValueError(
+            "Qwen3 Instruct PPO requires qwen (or legacy qwen25) tool parser"
+        )
     if not (
         config.econfig.benchmark_variant == "fixed"
         and config.experiment_mode in ("formal", "qualification")
@@ -444,8 +453,10 @@ def validate_ppo_contract(config: Tau2PPOConfig, *, evaluation: bool = False) ->
         and (
             config.offline_eval_only
             or (
-                config.evaluator.eval_before_train
-                == (config.experiment_mode == "formal")
+                (
+                    not config.evaluator.eval_before_train
+                    or config.experiment_mode == "formal"
+                )
                 and config.evaluator.freq_steps is not None
                 and config.evaluator.freq_steps > 0
                 and config.evaluator.freq_epochs is None
@@ -454,7 +465,7 @@ def validate_ppo_contract(config: Tau2PPOConfig, *, evaluation: bool = False) ->
         )
     ):
         raise ValueError(
-            "PPO requires fixed test + official Telecom, 4 repeats at temperature 0, positive step cadence, step-0 eval only in formal"
+            "PPO requires fixed test, 4 repeats at temperature 0, positive step cadence, and eval_before_train only in formal"
         )
 
 
