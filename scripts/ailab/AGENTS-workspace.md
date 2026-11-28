@@ -10,11 +10,28 @@ and cannot see this file.
 
 The machine is an AiLab GPU worker pod in quota group `llmagent_sle_gpu`, entered from
 WSL with `areal-ssh` (`--on gpu`, the default). **Which pod, and how many cards,
-changes**: as of 2026-11-19 it is `ws-f7d3b33ab4592aac-worker-w8lt5` (hostname
-`science-agent-qlqlf-2704-worker-0`) with 48 CPU, 97 GiB RAM and four H200 of 140 GiB;
-earlier pods had eight. Never plan from the numbers in this paragraph -- run
+changes**: as of 2026-11-22 (second pod that day) it is
+`ws-f7d3b33ab4592aac-worker-wzl5j` (hostname `gpu-l-lg-cmc-h-h200-0111`) with 128 CPU,
+1024 GiB RAM and eight H200 of 140 GiB. Its predecessors were very different machines --
+`t9m2w` earlier the same day had 12 CPU and 64 GiB, and the 2026-11-19 pod had 48 CPU,
+97 GiB and only four cards. **Never plan from the numbers in this paragraph** -- run
 `/usr/bin/nvidia-smi` and `bin/doctor.sh`. The pod is named in exactly one place, the
 `areal-gpu` entry of WSL's `~/.ssh/config`.
+
+**Check which resource is scarce before planning; it is not the same on every pod.** On
+the small pods host RAM bound everything, and that failure is worth knowing because it
+is silent: the per-pod cgroup limit is `/sys/fs/cgroup/memory/memory.limit_in_bytes`,
+there is no swap, `torch_memory_saver` offload shows up as RssShmem at ~12 GiB per
+training process for a colocated 4B critic, and exceeding the limit kills one worker
+while the remaining ranks keep running -- the job reports an error minutes later, when a
+collective finds the dead peer. That is how the 2026-11-22 run on `t9m2w` (64 GiB) died.
+Read such kills with `dmesg -T | grep -i oom-kill` and match `oom_memcg` against the
+pod's cgroup. On `wzl5j` it is not the constraint: a 5-GPU PPO run with a colocated
+critic peaked near 41 GiB of 1024 and load average 11 of 128 cores. **Disk is**: the
+shared GPFS fileset is 2.0 TB at 89 % full, mostly colleagues' data, and one 2-step PPO
+arm writes 108 GB (16 GB of actor + critic weights per save, plus a 92 GB
+`recover_checkpoint` overwritten in place). Check `df` on the fileset, not on `/`, which
+is a 1 TB tmpfs and always looks empty.
 
 The **pod is disposable**: its rootfs is tmpfs, there is no init system, background
 processes die with the pod, and the platform may reclaim it. Nothing worth keeping may
@@ -108,8 +125,17 @@ worktree so they survive branch deletion. Keep them current; delete completed it
   `UV_PYTHON_INSTALL_DIR` from `bin/workspace.env`, so the interpreter it records lives
   on GPFS and works from both machines. `Areal/.venv` predates the current root: its
   console scripts (`sglang`, `tau2`, `pre-commit`, …) still carry a dead shebang and
-  only `.venv/bin/python` works — rebuild it with `uv sync --extra cuda` before relying
-  on AReaL's own launchers.
+  only `.venv/bin/python` works — rebuild it before relying on AReaL's own launchers.
+- **Rebuild with the fork's extra, `uv sync --locked --extra sao-math --group dev`**
+  (what `scripts/sao/bootstrap_env.sh` runs), not upstream's `--extra cuda`. ADR 0008
+  trains the FSDP actor and critic with `flash_attention_2`, and only `sao-math` carries
+  the prebuilt `flash-attn` 2.8.3 wheel. A `--extra cuda` venv leaves `flash-attn-4`
+  (which ships `flash_attn/cute` and nothing else) owning the `flash_attn` name, so
+  transformers' lazy `from flash_attn import flash_attn_func` raises `ImportError` the
+  moment the first FSDP engine initialises — the 2026-11-22 selfcheck smoke died there.
+  AReaL passes `cu_seq_lens_*` with `attention_mask=None`, so `attn_impl: sdpa` is not a
+  workaround: it would attend across packed-episode boundaries and train on silently
+  wrong attention instead of failing.
 
 ## GPUs
 
@@ -150,3 +176,13 @@ writing anything large; any script writing GB-scale output must stop below 40 GB
   auth. Its key is on the dev machine at
   `/root/phai-dev/home/.config/phai-keys/sglang-gateway.key`.
 - Never print a key value and never write one into the repository or an artifact.
+- **Set `AREAL_PORT_RANGE=10000:29999` for every AReaL run on this pod.** kube-proxy
+  runs in IPVS mode and claims the whole Kubernetes NodePort range on the node-reachable
+  addresses, while AReaL's default pool is `10000:32767` and overlaps it. The failure is
+  silent: a worker Guard binds `0.0.0.0:<port>` and answers on `127.0.0.1`, but IPVS
+  answers first on the host IP that `gethostip()` advertises and refuses the connection
+  because the service has no backends, so `LocalScheduler._configure_worker` — which has
+  no timeout — spins forever with no error in any log. Measured 2026-11-22 on
+  `gpu-lg-cmc-h-h200-0111`: every IPVS service on the node addresses is in 30016..32736
+  and none is below 30000. Check with
+  `grep -E '^(TCP|UDP)' /proc/net/ip_vs | awk '{print $2}'` (addr:port in hex).

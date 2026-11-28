@@ -21,10 +21,13 @@ Required runtime variables:
   HF_HUB_CACHE       Hugging Face cache containing the pinned actor snapshot
   TAU2_DATA_DIR      data directory of the pinned official tau2 package
 
-Episode-producing run modes require TAU2_DEEPSEEK_ENV_FILE (mode 0600).
+Episode-producing run modes require the user-simulator credential in a mode-0600
+file: TAU2_DEEPSEEK_ENV_FILE exporting DEEPSEEK_API_KEY by default, or
+TAU2_USER_ENV_FILE plus TAU2_USER_KEY_NAME when the recipe routes the user
+simulator and NL judge to a local OpenAI-compatible service.
 Critic training samples fresh train episodes and a fixed validation corpus online.
 
-With --check-config, run.sh skips the runtime CUDA environment and DeepSeek key load.
+With --check-config, run.sh skips the runtime CUDA environment and the key load.
 EOF
 }
 
@@ -95,6 +98,16 @@ prepare_runtime_env() {
     exit 2
   fi
   export LD_LIBRARY_PATH="${TMS_CUDA_RUNTIME_LIB}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+
+  # AReaL starts inference servers with a literal `python3`
+  # (`get_py_cmd`, areal/api/cli_args.py) while passing the training venv's
+  # PYTHONPATH down to them. If `python3` is not this venv's interpreter the
+  # server dies at interpreter startup -- "Could not import runpy module",
+  # "cannot import name 'NamespaceLoader'" -- because it reads another Python's
+  # standard library. The host's `python3` is the system one (3.10 on the 2026-11
+  # AiLab worker), so put the venv first rather than depend on an activated
+  # shell: run.sh calls PYTHON_BIN directly and never activates.
+  export PATH="$(cd -- "$(dirname -- "${PYTHON_BIN}")" && pwd)${PATH:+:${PATH}}"
 }
 
 prepare_run_root() {
@@ -112,21 +125,34 @@ prepare_run_root() {
   printf 'TAU2_RUN_ROOT=%s\n' "${TAU2_RUN_ROOT}"
 }
 
-load_deepseek_key() {
-  : "${TAU2_DEEPSEEK_ENV_FILE:?Set TAU2_DEEPSEEK_ENV_FILE for tool-use episodes}"
-  if [[ ! -f "${TAU2_DEEPSEEK_ENV_FILE}" ]]; then
-    printf 'DeepSeek environment file does not exist: %s\n' "${TAU2_DEEPSEEK_ENV_FILE}" >&2
+# Credential for the user simulator and the NL judge. The default route is the
+# official DeepSeek API. A recipe that points both roles at a local
+# OpenAI-compatible service instead (examples/tau2/config_selfcheck_ablation.yaml)
+# sets TAU2_USER_ENV_FILE and TAU2_USER_KEY_NAME to that service's key, and
+# never loads a DeepSeek key it would not use.
+load_user_llm_key() {
+  local file="${TAU2_USER_ENV_FILE:-${TAU2_DEEPSEEK_ENV_FILE:-}}"
+  local name="${TAU2_USER_KEY_NAME:-DEEPSEEK_API_KEY}"
+  if [[ -z "${file}" ]]; then
+    printf 'Set TAU2_USER_ENV_FILE (or TAU2_DEEPSEEK_ENV_FILE) for tool-use episodes\n' >&2
     exit 2
   fi
-  if [[ "$(stat -c '%a' "${TAU2_DEEPSEEK_ENV_FILE}")" != "600" ]]; then
-    printf 'DeepSeek environment file must have mode 0600: %s\n' "${TAU2_DEEPSEEK_ENV_FILE}" >&2
+  if [[ ! -f "${file}" ]]; then
+    printf 'User LLM environment file does not exist: %s\n' "${file}" >&2
+    exit 2
+  fi
+  if [[ "$(stat -c '%a' "${file}")" != "600" ]]; then
+    printf 'User LLM environment file must have mode 0600: %s\n' "${file}" >&2
     exit 2
   fi
   set -a
   # shellcheck disable=SC1090
-  source "${TAU2_DEEPSEEK_ENV_FILE}"
+  source "${file}"
   set +a
-  : "${DEEPSEEK_API_KEY:?DEEPSEEK_API_KEY is missing from TAU2_DEEPSEEK_ENV_FILE}"
+  if [[ -z "${!name:-}" ]]; then
+    printf '%s is missing from %s\n' "${name}" "${file}" >&2
+    exit 2
+  fi
 }
 
 PYTHON_BIN="${AREAL_PYTHON:-${REPO_ROOT}/.venv/bin/python}"
@@ -215,18 +241,18 @@ fi
 
 case "${SELECTOR}:${MODE}" in
   data:critic)
-    if ! has_check_config "$@"; then load_deepseek_key; fi
+    if ! has_check_config "$@"; then load_user_llm_key; fi
     exec "${PYTHON_BIN}" "${REPO_ROOT}/scripts/tau2/train_critic.py" \
       --config "${REPO_ROOT}/examples/tau2/config_critic_production.yaml" "$@"
     ;;
   data:critic-head)
-    if ! has_check_config "$@"; then load_deepseek_key; fi
+    if ! has_check_config "$@"; then load_user_llm_key; fi
     exec "${PYTHON_BIN}" "${REPO_ROOT}/scripts/tau2/train_critic_head.py" \
       --config "${REPO_ROOT}/examples/tau2/config_critic_production.yaml" "$@"
     ;;
   qualification:mixed)
     if ! has_check_config "$@"; then
-      load_deepseek_key
+      load_user_llm_key
     fi
     : "${TAU2_CRITIC_PATH:?Set TAU2_CRITIC_PATH to the restored critic checkpoint}"
     exec "${PYTHON_BIN}" "${REPO_ROOT}/examples/tau2/train.py" \
@@ -235,7 +261,7 @@ case "${SELECTOR}:${MODE}" in
     ;;
   qualification:airline|qualification:retail|qualification:telecom)
     if ! has_check_config "$@"; then
-      load_deepseek_key
+      load_user_llm_key
     fi
     : "${TAU2_CRITIC_PATH:?Set TAU2_CRITIC_PATH to the restored critic checkpoint}"
     case "${MODE}" in
@@ -256,11 +282,20 @@ case "${SELECTOR}:${MODE}" in
     ;;
   policy:mixed|policy-pack:mixed)
     if ! has_check_config "$@"; then
-      load_deepseek_key
+      load_user_llm_key
     fi
     if [[ "${ALGORITHM}" == "ppo" ]]; then
+      # TAU2_PPO_CONFIG selects a PPO variant recipe (the self-check ablation
+      # arms). It must be one of this directory's configs, so a run cannot be
+      # pointed at an unreviewed file outside the repository.
+      PPO_CONFIG="${REPO_ROOT}/examples/tau2/${TAU2_PPO_CONFIG:-config_ppo.yaml}"
+      if [[ "${TAU2_PPO_CONFIG:-}" == */* || ! -f "${PPO_CONFIG}" ]]; then
+        printf 'TAU2_PPO_CONFIG must name a file in examples/tau2: %s\n' \
+          "${TAU2_PPO_CONFIG:-}" >&2
+        exit 2
+      fi
       exec "${PYTHON_BIN}" "${POLICY_ENTRY}" \
-        --config "${REPO_ROOT}/examples/tau2/config_ppo.yaml" \
+        --config "${PPO_CONFIG}" \
         "$@"
     fi
     if [[ "${ALGORITHM}" == "sao" ]]; then
@@ -276,7 +311,7 @@ case "${SELECTOR}:${MODE}" in
     ;;
   policy:airline|policy:retail|policy:telecom|policy-pack:airline|policy-pack:retail|policy-pack:telecom)
     if ! has_check_config "$@"; then
-      load_deepseek_key
+      load_user_llm_key
     fi
     if [[ "${ALGORITHM}" == "sao" ]]; then
       : "${TAU2_CRITIC_PATH:?Set TAU2_CRITIC_PATH to the restored critic checkpoint}"
