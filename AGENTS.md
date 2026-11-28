@@ -41,8 +41,9 @@ availability, paths and launch tools belong in the current workspace instruction
 ### Where the work runs
 
 The AiLab side is two machines sharing one GPFS workspace (`$D`): the dev machine
-`science-agent` and a disposable GPU worker pod. The workspace instructions
-(`scripts/ailab/AGENTS-workspace.md`) hold the hostnames, paths and launch tools.
+`zhangzhixia` and a disposable GPU worker pod. The workspace instructions
+(`scripts/ailab/AGENTS-workspace.md`) and `scripts/ailab/workspace.env` hold the
+hostnames, paths and launch tools.
 
 - **Write code in WSL, move it with git.** Editing, static checks, pre-commit and small
   CPU tests happen in the WSL checkout. The bare `AReaL.git` on the workspace
@@ -52,14 +53,15 @@ The AiLab side is two machines sharing one GPFS workspace (`$D`): the dev machin
   are passed between the two sides, and nothing is edited over SSH except a Codex task
   dispatched with `bin/dispatch.sh`, whose changes are reviewed before they are
   committed.
-- **Never build or run a test suite on the dev machine.** `science-agent` has 6 cores
-  and 13 GiB and is shared with the phai-relay project; a direct `pytest` there took its
-  load to 130 and blocked SSH for an hour (phai-relay, 2026-11-16). `uv sync` and any
-  CUDA-stack install are the same kind of load. The dev machine is for git, the Nexus
-  mirror and the egress relay only.
+- **Never build or run a test suite on the dev machine.** `zhangzhixia` has 3 cores and
+  a 6.0 GiB cgroup memory limit and is shared with the phai-relay project (on its
+  predecessor `science-agent`, a direct `pytest` took load to 130 and blocked SSH for an
+  hour, phai-relay 2026-11-16). `uv sync` and any CUDA-stack install are the same kind
+  of load. The dev machine is for git and shared phai-relay egress/mirror services only.
 - **Heavy work goes to the GPU worker, detached.** Queue it rather than holding the SSH
   session: `areal-ssh "pueue add -- <cmd>"` or `run-job.sh <branch> <task> -- <cmd>`,
-  then poll with `areal-wait`. A fresh pod needs `scripts/ailab/bootstrap.sh` first.
+  then poll with `areal-wait`. A fresh pod needs `scripts/ailab/bootstrap.sh --no-codex`
+  first.
 - The WSL `.claude/hooks/bash_guard.py` refuses a build or test aimed at the dev
   machine, and a `git commit` or `git push` run over `areal-ssh` -- a commit made on
   that side diverges the checkout and the next `--ff-only` sync refuses. Writing a file

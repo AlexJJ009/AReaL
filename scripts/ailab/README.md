@@ -1,37 +1,38 @@
 # AReaL workspace tools (AiLab SLE)
 
-Tools for the AReaL workspace on the AiLab SLE GPU worker (`phai-ssh-gpu`: 128 CPU, 1.4
-TiB RAM, 8 × H200, quota group `llmagent_sle_gpu`) and its dev machine `science-agent`
-(`phai-ssh`: 6 cores, 13 GiB, the only machine with a route out). The workspace itself
-is on GPFS at `/root/phai-data/lgx` — a symlink to
-`/mnt/shared-storage-gpfs2/gpfs2-agent-sle/phai-labs/lgx` — so it survives any pod. The
-machine-side copy under `/root/phai-data/lgx/bin` is disposable; this directory is the
-source and `install.sh` puts it back.
+Tools for the AReaL workspace on the AiLab SLE GPU worker (`areal-ssh`, quota group
+`llmagent_sle_gpu`) and the shared dev machine `zhangzhixia` (`areal-ssh --on dev`: 3
+cores, 6.0 GiB cgroup RAM limit, the only machine with a route out). The workspace
+itself is on GPFS at `/root/phai-data/lgx` — a symlink (owned by phai-relay) to
+`/mnt/shared-storage-gpfs2/gpfs2-agent-sle/phai-labs/lgx` — so it survives any pod or
+dev host rebuild. The machine-side copy under `/root/phai-data/lgx/bin` is disposable;
+this directory is the source and `install.sh` puts it back.
 
-## What the machines can and cannot do (measured 2026-11-18)
+## What the machines can and cannot do (updated 2026-11-28)
 
-| Item       | Result                                                                                                                                                                                                                                                                                 |
-| ---------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| GPU worker | Pod `ws-f7d3b33ab4592aac-worker-79pg6` (`gpu-lg-cmc-h-h200-1745`), root, user namespaces permitted. Rootfs is tmpfs and the platform may reclaim the pod: keep nothing of value on it                                                                                                  |
-| Drivers    | `/lib` and `/bin` point into the pod's shared rootfs, where 21 `libnvidia*`/`libcuda*` files and `nvidia-smi` are 0 bytes; the real driver (595.71.05) is at `/usr/lib/x86_64-linux-gnu` (`bin/lib.sh` adds it to `LD_LIBRARY_PATH`). Then 8 × 140 GiB                                 |
-| GPUs       | 4–7 are held by the self-hosted SGLang service (Qwen3.8-27B-FP8); 0–3 are for training but shared — read `/usr/bin/nvidia-smi` before claiming a card                                                                                                                                  |
-| Network    | The worker reaches no public host: dependencies through the dev machine's Nexus `:18080`, egress through its relay `:23787` (an HTTP proxy) — both at the dev machine's stable DNS name, not its pod IP. The dev machine exits via `httpproxy-headless.kubebrain.svc.pjlab.local:3128` |
-| Models     | CPA on the dev machine, `…science-agent….svc.pjlab.local:8317/v1` from the worker; SGLang gateway `127.0.0.1:23000/v1` on the worker (bearer auth)                                                                                                                                     |
-| Disk       | GPFS 1.0 TB, ~585 GB free, shared with colleagues' directories. Stop below the 40 GB floor                                                                                                                                                                                             |
+| Item       | Result                                                                                                                                                                                                                                                                                          |
+| ---------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| GPU worker | Pod `ws-ea43b9c5d0d0de2e-worker-tvcdn` (account `shangjunlin`, 128 CPU, 1024 GiB RAM, 8 × H200). Rootfs is tmpfs and the platform may reclaim the pod: keep nothing of value on it                                                                                                              |
+| Drivers    | `/lib` and `/bin` point into the pod's shared rootfs, where 21 `libnvidia*`/`libcuda*` files and `nvidia-smi` are 0 bytes; the real driver is at `/usr/lib/x86_64-linux-gnu` (`bin/lib.sh` adds it to `LD_LIBRARY_PATH`). Call `/usr/bin/nvidia-smi`                                            |
+| Network    | The worker reaches no public host and no platform proxy. When phai-relay's shared services are up on `$AREAL_DEV_DNS` (`zhangzhixia.shangjunlin.ailab-llmagent.svc.pjlab.local`), dependencies use Nexus `:18080` and egress uses relay `:23787` (`$AREAL_EGRESS_PROXY`). Dev exits via `:3128` |
+| Models     | Self-hosted SGLang gateway `127.0.0.1:23000/v1` on the worker (bearer auth); remote Codex / CPA (`:8317`) is owned by phai-relay and disabled here (`--no-codex`)                                                                                                                               |
+| Disk       | GPFS 4.0 TB (~989 GiB free as of 2026-11-28), shared with colleagues' directories. Stop below the 40 GB floor                                                                                                                                                                                   |
 
 ## Layout on the machine (`/root/phai-data/lgx`)
 
-`Areal/` checkout (the primary working directory), `_worktrees/`, `_artifacts/`,
-`_notes/`, `bin/` (this directory), `home/` (HOME, uv cache,
-`CODEX_HOME=home/.codex-cpa`), `tmp/` (TMPDIR), plus the data this workspace
-accumulates: `benchmark/`, `datasets/`, `models/`, `eval-runs/` and
-`sglang-qwen38-serve/` (the serving stack on GPUs 4–7, off limits). The machine-level
-agent rules are `AGENTS-workspace.md`, installed as `/root/phai-data/lgx/AGENTS.md`. SSH
-and Codex land in `Areal/` (the repo checkout), not the parent directory.
+`Areal/` checkout (the primary working directory), `AReaL.git` (bare repo, WSL remote
+`ailab`), `_worktrees/`, `_artifacts/`, `_notes/`, `bin/` (this directory), `home/`
+(HOME, uv cache), `tmp/` (TMPDIR), plus the data this workspace accumulates:
+`benchmark/`, `datasets/`, `models/`, `eval-runs/` and `sglang-qwen38-serve/`. The
+machine-level agent rules are `AGENTS-workspace.md`, installed as
+`/root/phai-data/lgx/AGENTS.md`. SSH lands in `Areal/` (the repo checkout), not the
+parent directory.
 
-The workspace root is declared once, in `workspace.env`; everything else reads
-`AREAL_WORKSPACE_ROOT` from it. Changing GPFS mounts means repointing the
-`/root/phai-data` symlink, not editing scripts.
+The workspace root and dev-host topology are declared once, in `workspace.env`; both WSL
+(`wsl/install-wsl.sh` → `~/.config/areal-ailab/workspace.env`) and machine-side scripts
+read from it. Changing GPFS mounts means repointing `/root/phai-data`, and changing the
+dev machine means editing `workspace.env` once and re-running `wsl/install-wsl.sh` +
+`install.sh --no-codex`.
 
 ## Install and check
 
@@ -67,43 +68,43 @@ run `install.sh` before using the dispatch path.
 
 ## Models
 
-Nothing in this directory runs a model gateway. The CPA used by Codex runs on the dev
-machine (`/root/phai-cpa`, port 8317) and is reached from the worker at
-`http://science-agent.zhangzhixia-p.ailab-llmagent.svc.pjlab.local:8317/v1`; the DNS
-name is stable, the pod IP is not. The SGLang service on GPUs 4–7 is driven by
-`/root/phai-data/lgx/sglang-qwen38-serve/bin/serve.sh start|stop|status` on the worker
-(settings in `serve.env`), which is the workspace's own state, not this toolkit's.
+Nothing in this directory runs a model gateway. Shared dev-host services (CPA `:8317`,
+Nexus `:18080`, egress relay `:23787`) are owned by phai-relay and reached from the
+worker via `$AREAL_DEV_DNS` declared in `workspace.env`. The self-hosted SGLang service
+is driven by `/root/phai-data/lgx/sglang-qwen38-serve/bin/serve.sh start|stop|status` on
+the worker (settings in `serve.env`), which is the workspace's own state, not this
+toolkit's.
 
-## WSL entry points (`wsl/`, installed in `~/.local/bin`)
+## WSL entry points (`wsl/`, installed via `wsl/install-wsl.sh`)
 
 `phai-ssh` and `phai-ssh-gpu` are the phai-relay project's general entry points to the
-same two machines. The tools below are this project's: they add the AReaL workspace
-environment and the job protocol on top of the same SSH route, and each project keeps
-its own copy because the names and the working directory differ.
+same two machines. The tools below are this project's: run
+`AReaL/scripts/ailab/wsl/install-wsl.sh` to install them into `~/.local/bin` and sync
+`~/.config/areal-ailab/workspace.env`.
 
-| Tool                                                       | Use                                                                                                                           |
-| ---------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
-| `areal-ssh [--on gpu\|dev] [--deadline S] [--raw] 'cmd'`   | run a command with the workspace environment (`bin/lib.sh`); verifies where it landed, retries only connection-setup failures |
-| `areal-codex [--on …] <branch> <task> <brief> [session]`   | upload the brief and start `bin/dispatch.sh` detached; the CPA key goes over SSH stdin                                        |
-| `areal-wait [--on …] [--every S] [--max S] codex\|job ...` | poll `bin/check.sh` until the job ends; run it in the background                                                              |
+| Tool                                                              | Use                                                                                                                           |
+| ----------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| `areal-ssh [--on gpu\|dev] [--deadline S] [--raw] 'cmd'`          | run a command with the workspace environment (`bin/lib.sh`); verifies where it landed, retries only connection-setup failures |
+| `areal-codex [--on …] <branch> <task> <brief> [session]`          | (currently unused; `--no-codex`) upload brief and start `bin/dispatch.sh` detached                                            |
+| `areal-wait [--on …] [--every S] [--max S] codex\|job\|pueue ...` | poll `bin/check.sh` until the job ends; run it in the background                                                              |
 
 `--on gpu` (the default) is the GPU worker, `--on dev` the dev machine; both mount this
 workspace, so either can read and edit the checkout. The SSH hosts are the
 `~/.ssh/config` entries `areal-gpu` and `phai-ailab` (override with `AREAL_GPU_HOST` /
-`AREAL_DEV_HOST`, or `AREAL_SSH_HOST` for both); the remote workspace root defaults to
-`/root/phai-data/lgx` (`AREAL_REMOTE_ROOT`). **When the platform gives us a different
-worker, edit the `areal-gpu` entry's `User` and nothing else.**
+`AREAL_DEV_HOST`, or `AREAL_SSH_HOST` for both); the remote workspace root and dev
+hostname come from `workspace.env`. **When the platform gives us a different worker,
+edit the `areal-gpu` entry's `User` and nothing else.**
 
 ### Landing checks
 
 Before the remote command runs, in the same SSH session:
 
-- `--on dev` requires the hostname to be `science-agent`. The platform's HA selector has
-  answered "backup" while the primary was healthy, which silently lands calls on the
-  stale `science-agent-bak` dev root; a mismatch exits **99** rather than reading or
-  writing the wrong machine's state. Pin a pod for `--on gpu` with `AREAL_GPU_LANDING`
-  when it matters; pods rotate and their id is already in the SSH user, so nothing is
-  expected there by default.
+- `--on dev` requires the hostname to match `AREAL_DEV_HOSTNAME` (declared in
+  `workspace.env`, currently `zhangzhixia`). The platform's HA selector has previously
+  answered "backup" while the primary was healthy (2026-11-19); a mismatch exits **99**
+  rather than reading or writing the wrong machine's state. Pin a pod for `--on gpu`
+  with `AREAL_GPU_LANDING` when it matters; pods rotate and their id is already in the
+  SSH user, so nothing is expected there by default.
 - Both targets require `$AREAL_REMOTE_ROOT/Areal/.git` to exist, or the call exits
   **98**. A missing GPFS mount is what a wrong landing looks like in practice.
 
@@ -113,24 +114,23 @@ for one poll.
 
 ```bash
 areal-ssh 'new-worktree.sh codex/<topic>'
-areal-codex codex/<topic> <task> ./brief.md
-areal-wait codex codex/<topic> <task>          # run_in_background
+areal-ssh 'pueue add -- uv run pytest -q tests/test_x.py'
+areal-wait pueue <id>                                      # run_in_background
 areal-ssh 'run-job.sh codex/<topic> <task> -- uv run pytest -q tests/test_x.py'
 areal-wait job codex/<topic> <task>
 ```
 
 ## Moving code between WSL and the workspace
 
-The checkout's remote `alex` is the public GitHub fork. The WSL clone also has the
-remote `ailab` (`phai-gpu-dp4:/root/phai-data/lgx/Areal`), which is the workspace
-checkout itself, so branches move with plain git:
+The checkout's remote `alex` is the public GitHub fork. Both sides sync through the bare
+repository `$D/AReaL.git` (WSL remote `ailab` =
+`phai-ailab:/root/phai-data/lgx/AReaL.git`):
 
 ```bash
-git fetch ailab                                   # see what the workspace has
-git push ailab <branch>:refs/heads/sync/<branch>  # hand a branch over
-areal-ssh 'git -C "$REPO" merge --ff-only sync/<branch> && git -C "$REPO" branch -d sync/<branch>'
+git push ailab codex/<topic>                                              # WSL
+areal-ssh 'git fetch ailab && git merge --ff-only ailab/codex/<topic>'    # $D/Areal
 ```
 
-Pushing to the branch the workspace has checked out is refused by git, which is why the
-hand-over goes through `sync/<branch>`. Re-run `install.sh` after changing anything in
-`scripts/ailab/`; nothing re-runs it automatically.
+Re-run `install.sh --no-codex` (and `wsl/install-wsl.sh` on WSL when `wsl/` or
+`workspace.env` changes) after editing `scripts/ailab/`; nothing re-runs them
+automatically.

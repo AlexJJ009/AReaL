@@ -1,15 +1,28 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Usage: doctor.sh   Checks the workspace before a long job: one line per item, non-zero exit if any FAIL.
-# AREAL_SKIP_CODEX=1 drops the Codex items (config, model endpoint, code-mode host) on a worker that only
-# runs evaluation or training; everything else is still checked.
+# Usage: doctor.sh [--role dev|gpu]   Checks the workspace before a long job: one line per item,
+# non-zero exit if any FAIL. Role defaults to `dev` when hostname matches $AREAL_DEV_HOSTNAME, else
+# `gpu`. AREAL_SKIP_CODEX=1 drops the Codex items (config, model endpoint, code-mode host) on a
+# machine that does not run remote Codex; everything else is still checked.
 # The model endpoint is whatever $CODEX_HOME/config.toml declares: the CPA runs on the dev machine, so a job
 # on the GPU worker must point at the dev machine's DNS name, not loopback (see scripts/ailab/README.md).
 set -u
 . "$(dirname "$0")/lib.sh"
 rc=0
+role=auto
+while [ $# -gt 0 ]; do
+  case $1 in
+    --role) role=$2; shift 2 ;;
+    *) echo "usage: doctor.sh [--role dev|gpu]" >&2; exit 2 ;;
+  esac
+done
+if [ "$role" = auto ]; then
+  if [ "$(hostname)" = "${AREAL_DEV_HOSTNAME:-}" ]; then role=dev; else role=gpu; fi
+fi
 skip_codex=${AREAL_SKIP_CODEX:-0}
 say() { printf '%-6s %s\n' "$1" "$2"; [ "$1" = FAIL ] && rc=1; return 0; }
+
+say OK "host $(hostname) (role=$role)"
 
 [ -d "$REPO/.git" ] && say OK "checkout $REPO" || say FAIL "checkout missing: $REPO"
 if [ -d "$REPO/.git" ]; then
@@ -42,8 +55,18 @@ if command -v codex > /dev/null; then
 fi
 fi
 # The real driver is at /usr/lib/x86_64-linux-gnu; /bin/nvidia-smi in the worker's rootfs is a 0-byte stub.
-gpus=$(/usr/bin/nvidia-smi --query-gpu=name,memory.used --format=csv,noheader 2>/dev/null | tr '\n' ';')
-[ -n "$gpus" ] && say OK "gpus: $gpus" || say FAIL "/usr/bin/nvidia-smi shows no GPU"
+if [ "$role" = dev ]; then
+  say SKIP "GPUs (role=dev; training and evaluation run on the GPU worker)"
+  relay_port=${AREAL_EGRESS_RELAY_PORT:-23787}
+  if ss -tln 2>/dev/null | grep -q ":${relay_port}\b"; then
+    say OK "dev egress relay listening on :${relay_port}"
+  else
+    say WARN "dev egress relay :${relay_port} not listening (owned by phai-relay; GPU workers cannot reach external APIs until started)"
+  fi
+else
+  gpus=$(/usr/bin/nvidia-smi --query-gpu=name,memory.used --format=csv,noheader 2>/dev/null | tr '\n' ';')
+  [ -n "$gpus" ] && say OK "gpus: $gpus" || say FAIL "/usr/bin/nvidia-smi shows no GPU"
+fi
 free=$(df -BG --output=avail "$D" | tail -1 | tr -dc 0-9)
 [ "$free" -ge 40 ] && say OK "free space ${free}G" || say FAIL "free space ${free}G below the 40G floor"
 exit $rc
