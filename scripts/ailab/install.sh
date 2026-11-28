@@ -21,7 +21,7 @@ install -m 644 "$HERE/lib.sh" "$D/bin/lib.sh"
 install -m 644 "$HERE/fetch_model.py" "$D/bin/fetch_model.py"
 install -m 644 "$HERE"/manifests/*.json "$D/bin/manifests/" 2>/dev/null || true
 install -m 644 "$HERE/pueue.yml" "$D/bin/pueue.yml"
-for s in dispatch.sh check.sh run-job.sh new-worktree.sh doctor.sh bootstrap.sh; do install -m 755 "$HERE/$s" "$D/bin/$s"; done
+for s in dispatch.sh check.sh run-job.sh new-worktree.sh doctor.sh bootstrap.sh serve-local-users.sh; do install -m 755 "$HERE/$s" "$D/bin/$s"; done
 install -m 644 "$HERE"/codex-hooks/*.py "$D/bin/codex-hooks/"
 install -m 644 "$HERE/AGENTS-workspace.md" "$D/AGENTS.md"
 

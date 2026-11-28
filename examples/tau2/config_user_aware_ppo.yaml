@@ -1,0 +1,83 @@
+# Clean User-Aware / Heterogeneous-User-Pool PPO base config (no self-check).
+#
+# Resource layout on one 8xH200 pod (128 CPU, 1024 GiB):
+#   GPU 0         Qwen/Qwen3.8-27B-FP8          gateway :23000 (strong user + unified NL judge)
+#   GPU 1 (1/2)   Qwen/Qwen3-4B-Instruct-2507   gateway :23001 (weak user, bf16)
+#   GPU 1 (2/2)   Qwen/Qwen3.5-4B               gateway :23002 (medium user, bf16)
+#   GPU 2-7 (6 cards) owned by AReaL (`TAU2_TRAIN_GPUS=2,3,4,5,6,7`):
+#     rollout (sglang:d3p1t1)            3 GPUs (three replicas)
+#     actor + critic (fsdp:d2p1t1)       2 GPUs (colocated, both resident)
+#     evaluation_rollout (sglang:d1p1t1) 1 GPU  (dedicated async eval server)
+defaults:
+  - config_ppo
+  - _self_
+
+experiment_name: tau2-user-aware-ppo
+
+# In-training async evaluation on its dedicated GPU; checkpoints are pruned by
+# scripts/tau2/run_user_aware_ppo.sh to keep latest + best (or newest N).
+offline_eval_only: false
+
+# 4B actor + 4B critic fit comfortably in 2xH200 (280 GiB) without TMS offload.
+enable_offload: false
+
+# Match training timeout so straggler eval episodes do not stall for 30 min.
+eval_episode_timeout_seconds: 600.0
+
+evaluation_rollout:
+  max_concurrent_rollouts: 32
+
+# Airline + Retail only (no Telecom in training or eval for this study).
+domains: [airline, retail]
+train_task_packs: []
+
+cluster:
+  n_gpus_per_node: 6
+
+rollout:
+  backend: sglang:d3p1t1
+  max_concurrent_rollouts: 256
+
+actor:
+  backend: fsdp:d2p1t1
+  gradient_checkpointing: true
+  # FFD packing (~17 packed passes/step vs 64 single-episode passes).
+  per_episode_microbatching: false
+
+critic:
+  offload: false
+  gradient_checkpointing: true
+  per_episode_microbatching: false
+
+# Model-weights-only recover checkpoint (~8 GB vs 92 GB with optimizer state).
+recover:
+  no_save_optim: true
+
+# Leave ~30 GB headroom for SGLang CUDA graph capture on H200.
+sglang:
+  mem_fraction_static: 0.75
+  max_running_requests: 96
+
+# Default single-user route points at local Qwen3.8-27B-FP8 (strong user + unified
+# NL judge). Override TAU2_USER_LLM / TAU2_USER_LLM_BASE_URL per arm, or enable
+# multi-user pool routing once implemented.
+econfig:
+  user_llm: ${oc.env:TAU2_USER_LLM,openai/Qwen/Qwen3.8-27B-FP8}
+  user_llm_base_url: ${oc.env:TAU2_USER_LLM_BASE_URL,http://127.0.0.1:23000/v1}
+  user_llm_api_key_env: ${oc.env:TAU2_USER_KEY_NAME,TAU2_LOCAL_USER_API_KEY}
+  user_llm_args:
+    temperature: 0.0
+    top_p: 1.0
+    max_tokens: 4096
+  nl_judge_llm: ${oc.env:TAU2_NL_JUDGE_LLM,openai/Qwen/Qwen3.8-27B-FP8}
+  nl_judge_llm_base_url: ${oc.env:TAU2_NL_JUDGE_BASE_URL,http://127.0.0.1:23000/v1}
+  nl_judge_llm_api_key_env: ${oc.env:TAU2_NL_JUDGE_KEY_NAME,TAU2_LOCAL_USER_API_KEY}
+  nl_judge_llm_args:
+    temperature: 0.0
+    top_p: 1.0
+    max_tokens: 4096
+
+stats_logger:
+  wandb:
+    project: ${oc.env:TAU2_WANDB_PROJECT,areal-tau2-user-aware-ppo}
+    tags: [tau2, ppo, qwen3-4b-instruct, user-aware-ppo]
