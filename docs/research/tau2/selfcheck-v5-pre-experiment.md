@@ -9,31 +9,35 @@
 
 - **轨迹源换了。** 4.x 那轮打的是 2026-11-18 存盘的 AgentNoiseBench 轨迹（人工注入噪声的 12 个条件）。 这轮打的是
   `scripts/tau2/evaluate.py` 在官方 100 题 test set 上现跑的轨迹，噪声来自**用户模拟器本身的 强弱**，而不是注入。
-- **用户模拟器是自变量。** 三档：Qwen3-4B-Instruct-2507（弱）、Qwen3.5-4B（中，与 actor 同模型）、
-  deepseek-flash（强）。每档 100 题 × 20 trial = 2000 条。
+- **用户模拟器是自变量。** 三档：Qwen3-4B-Instruct-2507（弱）、Qwen3.5-4B（中，与 actor 同模型）、 CPA 火山按量
+  `deepseek-v4-1-flash-261017`（强，原初设想用官方 `deepseek-flash`，2026-11-24 改走 CPA，见第 3 节）。每档初设
+  100 题 × 20 trial = 2000 条（后续重整为 `official-base` 278 + `AgentNoiseBench` 540 +
+  `pack1982` 1982）。
 - **两个打分模型**，和 4.x 那轮一样：Qwen3.8-27B-FP8 与 Qwen3.5-4B。
 
 实现在 `areal/selfcheck/{prompt,schema,scoring}.py`（提示词与解析）和
 `scripts/tau2/selfcheck_offline.py`（`--areal-run` + `--prompt-version 5.0`）。
 
-> **结论还没有。** 本文件现在只记设置和启动时踩到的环境问题；数字等轨迹和打分跑完再补。
+> **状态更新（2026-11-25）：** 本文件记录了启动排障（§2）、首次超时作废（§2.5）、DeepSeek
+> 成本探针（§2.6）与初步打分（§2.7）。后续本地两档（Qwen3-4B / Qwen3.5-4B）全量语料及 case study 显示 4B
+> 自检召回与精度不足、27B 外部打分存在蒸馏质疑，Self-Check 主线已停止，DeepSeek 付费队列已取消。
 
 ## 1 设置
 
-| 项                       | 值                                                                                           |
-| ------------------------ | -------------------------------------------------------------------------------------------- |
-| pod                      | `ws-f7d3b33ab4592aac-worker-wzl5j`，host `gpu-l-lg-cmc-h-h200-0111`，8 × H200                |
-| actor（被评测的 policy） | `$D/models/Qwen3.5-4B`，GPU 4-7 上已有的 SGLang 服务，内部口 `:30002`                        |
-| 弱用户                   | `Qwen/Qwen3-4B-Instruct-2507`，GPU 2-3，`:30001`                                             |
-| 强用户                   | `deepseek-flash`，官方 API（**未启动**，见第 3 节）                                          |
-| 打分模型                 | `Qwen/Qwen3.8-27B-FP8`（GPU 0-1，`:30000`）与 `Qwen/Qwen3.5-4B`（`:30002`）                  |
-| 任务集                   | `--task-set test`，`domains=[airline,retail,telecom]` = 官方 20/40/40 = 100 题               |
-| trial 数                 | 20，即每档 2000 episode                                                                      |
-| 采样温度                 | **1.0**，不是 `evaluate.py` 的默认 0（见下）                                                 |
-| episode 并发             | `evaluation_rollout.max_concurrent_rollouts=96`（第一次 256，见 2.5）                        |
-| episode 预算             | `eval_episode_timeout_seconds=600`（第一次留了 config_grpo 的 1800，见 2.5）                 |
-| 产物                     | `$D/selfcheck-v5-runs/{user-3-4b,user-3.5-4b}/`，打分结果在 `scored/<corpus>-by-<scorer>/`   |
-| 启动脚本                 | `$D/.scratch/v5-eval-run.sh`、`v5-user-3-4b.sh`、`v5-user-35-4b.sh`、`v5-selfcheck-score.sh` |
+| 项                       | 值                                                                                                   |
+| ------------------------ | ---------------------------------------------------------------------------------------------------- |
+| pod                      | `ws-f7d3b33ab4592aac-worker-wzl5j`，host `gpu-l-lg-cmc-h-h200-0111`，8 × H200                        |
+| actor（被评测的 policy） | `$D/models/Qwen3.5-4B`，GPU 4-7 上已有的 SGLang 服务，内部口 `:30002`                                |
+| 弱用户                   | `Qwen/Qwen3-4B-Instruct-2507`，GPU 2-3，`:30001`                                                     |
+| 强用户                   | CPA 火山按量 `deepseek-v4.1-flash` → `deepseek-v4-1-flash-261017`（配置已通，后取消未跑，见第 3 节） |
+| 打分模型                 | `Qwen/Qwen3.8-27B-FP8`（GPU 0-1，`:30000`）与 `Qwen/Qwen3.5-4B`（`:30002`）                          |
+| 任务集                   | `--task-set test`，`domains=[airline,retail,telecom]` = 官方 20/40/40 = 100 题                       |
+| trial 数                 | 20，即每档 2000 episode                                                                              |
+| 采样温度                 | **1.0**，不是 `evaluate.py` 的默认 0（见下）                                                         |
+| episode 并发             | `evaluation_rollout.max_concurrent_rollouts=96`（第一次 256，见 2.5）                                |
+| episode 预算             | `eval_episode_timeout_seconds=600`（第一次留了 config_grpo 的 1800，见 2.5）                         |
+| 产物                     | `$D/selfcheck-v5-runs/{user-3-4b,user-3.5-4b}/`，打分结果在 `scored/<corpus>-by-<scorer>/`           |
+| 启动脚本                 | `$D/.scratch/v5-eval-run.sh`、`v5-user-3-4b.sh`、`v5-user-35-4b.sh`、`v5-selfcheck-score.sh`         |
 
 ### 为什么温度是 1.0
 
@@ -149,8 +153,8 @@ episode，两组之差是噪声。在官方 base 集（274 条，reward 有真�
 - **凭据**：CPA 的 client key，抄进 `$D/.scratch/tau2-cpa.env`（0600）作 `TAU2_CPA_API_KEY`。 `$D`
   下原本没有任何 `DEEPSEEK_API_KEY`，两台机器的环境变量里也没有。
 - **模型名**：请求 `deepseek-v4.1-flash`，provider 返回的 `model` 是
-  **`deepseek-v4-1-flash-261017`**——正是 `AReaL/AGENTS.md` 列为已批准的火山 plan 模型。 每个 episode 的
-  `raw_data.model` 都会记下来，provider 换模型就停。
+  **`deepseek-v4-1-flash-261017`**（模型名与 `AReaL/AGENTS.md` 一致；计费通道由用户 2026-11-24 特别批准改走
+  CPA 火山按量付费，而非默认的火山 plan）。每个 episode 的 `raw_data.model` 都会记下来，provider 换模型就停。
 
 所以这一档的命令与另两档只差三项：
 
@@ -177,8 +181,10 @@ NL judge **不跟着换**，三档都用本机 Qwen3-4B-Instruct-2507。本轮�
 `9ff3a22` 补上这两处：`_record` 走 `parse_self_check_v5` + `compute_omega_v5`，并用 transcript 自己的
 用户消息 id 去执行"错误必须定位在 USER 轮"这条规则；`load_areal_run` / `--areal-run` 读评测输出目录的
 `trajectories/`，只保留 `completed` 的 attempt，再按 domain / split / task_id 从 tau2 registry 取回
-`user_scenario`。记录里新增 `user_error` 和 `errors`，`q` / `events` / `compliance` 保留为空，这样一个
-reader 能同时读两个版本的 records.jsonl；没解析成功的 5.0 记录报 `user_error: null`，不是"用户干净"。
+`user_scenario`。随后 `3dda89b` 补齐了 `--task-pack` 路径（`_run_task_pack` /
+`_pack_user_scenarios`），直接从 `<pack_path>/<domain>/tasks.json` 取回剧本并标记
+`condition=pack_name`。记录里新增 `user_error` 和 `errors`，`q` / `events` / `compliance`
+保留为空，这样一个 reader 能同时读两个版本的 records.jsonl；没解析成功的 5.0 记录报 `user_error: null`，不是"用户干净"。
 
 `Tau2PPOConfig` 仍然拒绝 `selfcheck_prompt_version: 5.0`——训练里的 turn 级路径
 （`compute_turn_q`）读的还是 4.x 的 events，这轮没碰它。

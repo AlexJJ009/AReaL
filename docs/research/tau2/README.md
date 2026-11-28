@@ -17,7 +17,7 @@
 - [user-simulator.md](user-simulator.md)：用户模拟器对分数和训练信号的影响，五个用户模拟器的对比。
 - [recuris-and-leaderboard.md](recuris-and-leaderboard.md)：与 Recuris 论文和官方榜单的对比。
 - [capability-gaps.md](capability-gaps.md)：模型能力缺口与训练期问题的 case study。
-- [user-sim-case-study-20261012/](user-sim-case-study-20261012/REPORT.md)、[user-sim-case-study-v3/](user-sim-case-study-v3/REPORT.md)：用户模拟器
+- [user-sim-case-study-20261012/](user-sim-case-study-20261012/REPORT.md)、[user-sim-case-study-v3/](user-sim-case-study-v3/REPORT.md)、[user-sim-case-study-v4/](user-sim-case-study-v4/REPORT.md)：用户模拟器
   case study 报告及标注。
 - [telecom-case-study-d1/](telecom-case-study-d1/REPORT.md)：Qwen3-4B-2507 在官方 Telecom
   full 上的失败来源（随机失败样本中 agent 59/60、用户 0/60）、"恰好 2 GB"题错和 249 道训练题的筛选。
@@ -56,8 +56,10 @@
   提示词的 离线预实验（2026-11-19，27B 打分）：`full` 对 `clean` 有 +18.1pp 区分度而 `lite` 没有；107 个事件 全被判
   `verifiable`，于是 Q 恒为 1.0、ω 不动——方法层面的冲突，不是实现 bug。
 - [selfcheck-v5-pre-experiment.md](selfcheck-v5-pre-experiment.md)：5.0 提示词的离线预实验
-  （2026-11-24，进行中）：自变量是用户模拟器强弱（Qwen3-4B / Qwen3.5-4B / deepseek-flash），官方 100 题 × 20
-  trial × T=1.0，两个打分模型。现在只有设置和启动踩到的四个环境问题；deepseek 那档缺 key 没跑。
+  （2026-11-24 记录，已停）：自变量为用户模拟器强弱（Qwen3-4B / Qwen3.5-4B / CPA 火山按量
+  `deepseek-v4-1-flash-261017`），含环境排障、DeepSeek
+  成本探针、初步打分（§2.5–2.7）与代码改动（`9ff3a22`、`3dda89b`）；后续实测表明 4B 自检召回与精度不可用，27B
+  外部打分无法回避蒸馏质疑，Self-Check 主线已于 2026-11-25 放弃（DeepSeek 档未排入付费运行）。
 - [issues/](issues/)：给 Codex 的 issue 记录。
   - [issues/2026-10-19-volcano-deepseek-model-switch.md](issues/2026-10-19-volcano-deepseek-model-switch.md)：火山
     plan 上 260910 在 10-19 03:26 被静默换成 261017，636 作废，训练用户改为豆包 Turbo（642）。
