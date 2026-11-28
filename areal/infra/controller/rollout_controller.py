@@ -383,7 +383,13 @@ class RolloutController:
 
         self._stop_callback_server()
 
-        self._collective_rpc("destroy", http_timeout=60.0)
+        try:
+            self._collective_rpc("destroy", http_timeout=60.0)
+        except Exception:
+            logger.warning(
+                "Rollout destroy RPC failed; continuing worker cleanup:\n%s",
+                traceback.format_exc(),
+            )
 
         # Delete workers via scheduler
         if hasattr(self, "_worker_role"):

@@ -289,6 +289,40 @@ def test_explained_variance_cold_start_consistency_and_recovery_guard():
         bad_restore.load_state_dict(mem.state_dict())
 
 
+def test_rollout_controller_destroy_deletes_workers_when_rpc_fails():
+    """Regression: failed destroy RPC (e.g. rollout/1 already closed) must not skip worker teardown."""
+    import threading
+
+    from areal.infra.controller.rollout_controller import RolloutController
+
+    deleted_roles: list[str] = []
+
+    class _DummyScheduler:
+        def delete_workers(self, role: str) -> None:
+            deleted_roles.append(role)
+
+    ctrl = object.__new__(RolloutController)
+    ctrl._dispatcher = None
+    ctrl._stop_callback_server = lambda: None
+    ctrl._collective_rpc = lambda *a, **kw: (_ for _ in ()).throw(
+        ConnectionError("Cannot connect to host 10.102.216.29:10278")
+    )
+    ctrl._worker_role = "rollout"
+    ctrl._proxy_started = True
+    ctrl.scheduler = _DummyScheduler()
+    ctrl.workers = ["w0", "w1"]
+    ctrl.proxy_workers = ["p0", "p1"]
+    ctrl.proxy_addrs = ["a0", "a1"]
+    ctrl._stop_proxy_gateway = lambda: None
+    ctrl._futures_lock = threading.Lock()
+    ctrl._pending_futures = {}
+
+    ctrl.destroy()
+    assert deleted_roles == ["rollout", "proxy-rollout"]
+    assert ctrl.workers == []
+    assert ctrl._proxy_started is False
+
+
 def test_normalize_user_pool_rejects_duplicate_names():
     with pytest.raises(ValueError, match="Duplicate user names"):
         normalize_user_pool(
