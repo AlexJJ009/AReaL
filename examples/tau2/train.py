@@ -610,6 +610,21 @@ def main(
         train_dataset = train_dataset.select(
             range(min(config.task_limit, len(train_dataset)))
         )
+    if config.econfig.user_pool:
+        from examples.tau2.user_memory import (
+            EpochStratifiedUserDataset,
+            normalize_user_pool,
+        )
+
+        pool = normalize_user_pool(config.econfig.user_pool)
+        train_dataset = EpochStratifiedUserDataset(
+            train_dataset,
+            num_users=len(pool),
+            mode=config.econfig.user_sampling,
+            seed=config.seed,
+        )
+        # Preserve per-epoch stratified interleaving order inside DistributedSampler.
+        config.train_dataset.shuffle = False
     per_epoch = (
         len(train_dataset) // config.train_dataset.batch_size
         if config.train_dataset.drop_last
@@ -758,6 +773,9 @@ def main(
 
     # Evaluation sampling is explicit and shared across dev/test.
     eval_workflow_kwargs = workflow_kwargs.copy()
+    eval_econfig_dict = dict(econfig_dict)
+    eval_econfig_dict["user_pool"] = []
+    eval_workflow_kwargs["econfig"] = eval_econfig_dict
     eval_workflow_kwargs.pop("critic_user_scenario", None)
     eval_workflow_kwargs.pop("user_reliability_weight", None)
     eval_workflow_kwargs.pop("critic_tokenizer_path", None)

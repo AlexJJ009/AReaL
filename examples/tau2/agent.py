@@ -801,6 +801,32 @@ class Tau2AgentWorkflow:
                 )
             econfig = replace(econfig, domain=str(data_domain))
 
+        # Resolve per-episode user simulator from heterogeneous user_pool (training only).
+        user_id = 0
+        user_name = str(econfig.user_llm or "default_user")
+        if econfig.user_pool and not self.evaluation:
+            from examples.tau2.user_memory import normalize_user_pool
+
+            pool = normalize_user_pool(econfig.user_pool)
+            raw_uid = data.get("user_id", 0)
+            if isinstance(raw_uid, bool) or not isinstance(raw_uid, int):
+                raise ValueError(f"Invalid episode user_id: {raw_uid!r}")
+            if not 0 <= raw_uid < len(pool):
+                raise ValueError(
+                    f"Episode user_id={raw_uid} out of range for user_pool size {len(pool)}"
+                )
+            entry = pool[raw_uid]
+            user_id = raw_uid
+            user_name = entry.name
+            merged_user_args = {**(econfig.user_llm_args or {}), **entry.user_llm_args}
+            econfig = replace(
+                econfig,
+                user_llm=entry.user_llm,
+                user_llm_base_url=entry.user_llm_base_url,
+                user_llm_api_key_env=entry.user_llm_api_key_env,
+                user_llm_args=merged_user_args,
+            )
+
         await asyncio.to_thread(QuotaCircuitBreaker(econfig).check)
 
         # Override gen_args from data if provided
@@ -883,6 +909,8 @@ class Tau2AgentWorkflow:
             "task_id": task_id,
             "split": split,
             "trial": data.get("trial"),
+            "user_id": user_id,
+            "user_name": user_name,
             "user_llm": econfig.user_llm,
         }
         try:
@@ -980,6 +1008,8 @@ class Tau2AgentWorkflow:
             metadata={
                 "domain": domain,
                 "task_id": task_id,
+                "user_id": user_id,
+                "user_name": user_name,
                 "official_score": float(run_info.reward),
                 "reward_info": reward_info,
                 "failure_class": run_info.error_type,

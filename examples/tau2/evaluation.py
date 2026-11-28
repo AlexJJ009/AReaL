@@ -197,6 +197,8 @@ class Tau2AsyncEvalTrainer(Tau2ApiStatsMixin, AsyncEvalPPOTrainer):
                 self.train_dataloader.state_dict()
                 self.train_dataloader.load_state_dict({})
             self.train_dataloader.sampler.set_epoch(epoch)
+        if hasattr(self.train_dataloader.dataset, "set_epoch"):
+            self.train_dataloader.dataset.set_epoch(epoch)
         self.rollout.prepare_batch = partial(
             self._prepare_training_batch, FiniteEpochBatcher(self.rollout, epoch)
         )
@@ -211,6 +213,18 @@ class Tau2AsyncEvalTrainer(Tau2ApiStatsMixin, AsyncEvalPPOTrainer):
         groups = prepare(*args, **kwargs)
         if getattr(self.config, "user_reliability_weight", False):
             self._prepare_reliability(groups, prepare.epoch + 1)
+        if getattr(self, "_user_memory", None) is not None and getattr(
+            self.config, "critic_user_memory", False
+        ):
+            superseded = self._user_memory.attach_critic_memory_prefix(
+                groups,
+                self.tokenizer,
+                include_user_name=getattr(
+                    self.config, "critic_memory_include_user_name", True
+                ),
+            )
+            if superseded and hasattr(self.actor, "clear_batches"):
+                self.actor.clear_batches(superseded)
         physical, padding = pad_groups_for_dispatch(
             groups, self.actor.parallel_strategy.dp_size
         )
@@ -232,6 +246,8 @@ class Tau2AsyncEvalTrainer(Tau2ApiStatsMixin, AsyncEvalPPOTrainer):
         stats.update(self._batch_counts)
         if getattr(self.config, "user_reliability_weight", False):
             stats.update(self._reliability_stats)
+        if getattr(self, "_user_memory_stats", None):
+            stats.update(self._user_memory_stats)
         return stats
 
     def _dedicated_eval_sglang_config(self) -> SGLangConfig:
@@ -289,6 +305,15 @@ class Tau2AsyncEvalTrainer(Tau2ApiStatsMixin, AsyncEvalPPOTrainer):
 class Tau2PPOTrainer(Tau2AsyncEvalTrainer):
     """Initialise only backbone critics; checkpoint overrides use the plain loader."""
 
+    @staticmethod
+    def _uses_user_memory(config) -> bool:
+        return bool(
+            getattr(config, "user_memory_enabled", False)
+            or getattr(config.econfig, "user_pool", None)
+            or getattr(config, "critic_user_memory", False)
+            or getattr(config, "user_loss_agg_mode", "none") != "none"
+        )
+
     def _expected_recovery_trainer_state(self, config):
         expected = super()._expected_recovery_trainer_state(config)
         if getattr(config, "user_reliability_weight", False):
@@ -296,10 +321,14 @@ class Tau2PPOTrainer(Tau2AsyncEvalTrainer):
                 config.user_reliability_shrink_k,
                 config.user_reliability_warmup_epochs,
             ]
+        if self._uses_user_memory(config):
+            expected["user_memory_loss_agg_mode"] = config.user_loss_agg_mode
         return expected
 
     def _init_impl(self, config, *args, **kwargs):
         super()._init_impl(config, *args, **kwargs)
+        self._user_memory = None
+        self._user_memory_stats: dict[str, float] = {}
         if getattr(config, "user_reliability_weight", False):
             from examples.tau2.user_reliability import UserReliability
 
@@ -313,6 +342,32 @@ class Tau2PPOTrainer(Tau2AsyncEvalTrainer):
                 if state is None:
                     raise ValueError("Missing reliability recover state")
                 self._user_reliability.load_state_dict(state)
+        if self._uses_user_memory(config):
+            from examples.tau2.user_memory import OnlineUserMemory, normalize_user_pool
+
+            pool = normalize_user_pool(config.econfig.user_pool)
+            user_names = (
+                [entry.name for entry in pool]
+                if pool
+                else [str(config.econfig.user_llm or "default_user")]
+            )
+            self._user_memory = OnlineUserMemory(
+                user_names,
+                window_long=config.user_memory_window_long,
+                window_short=config.user_memory_window_short,
+                shrink_n0=config.user_memory_shrink_n0,
+                ev_eps=config.user_memory_ev_eps,
+                lambda_p=config.user_memory_lambda_p,
+                weight_delta=config.user_memory_weight_delta,
+                eta_warmup_steps=config.user_memory_eta_warmup_steps,
+                loss_agg_mode=config.user_loss_agg_mode,
+                eta_in_denom=config.user_memory_eta_in_denom,
+            )
+            if self.recover_info is not None:
+                state = self.recover_info.trainer_state.get("user_memory")
+                if state is None:
+                    raise ValueError("Missing user_memory recover state")
+                self._user_memory.load_state_dict(state)
 
     def _prepare_reliability(self, groups, epoch):
         log_dir = StatsLogger.get_log_path(
@@ -327,6 +382,8 @@ class Tau2PPOTrainer(Tau2AsyncEvalTrainer):
         super()._process_rollout_batch(rollout_batch)
         if getattr(self.config, "user_reliability_weight", False):
             self._user_reliability.observe(rollout_batch)
+        if self._user_memory is not None:
+            self._user_memory_stats = self._user_memory.process_batch(rollout_batch)
 
     def _extra_recovery_trainer_state(self):
         state = super()._extra_recovery_trainer_state()
@@ -338,6 +395,11 @@ class Tau2PPOTrainer(Tau2AsyncEvalTrainer):
                     reliability.shrink_k,
                     reliability.warmup_epochs,
                 ],
+            )
+        if self._user_memory is not None:
+            state.update(
+                user_memory=self._user_memory.state_dict(),
+                user_memory_loss_agg_mode=self._user_memory.loss_agg_mode,
             )
         return state
 

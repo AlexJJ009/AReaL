@@ -39,6 +39,9 @@ class FiniteEpochBatcher:
             self.epoch += 1
             dataloader = args[0] if args else kwargs["dataloader"]
             dataloader.sampler.set_epoch(self.epoch)
+            dataset = getattr(dataloader, "dataset", None)
+            if dataset is not None and hasattr(dataset, "set_epoch"):
+                dataset.set_epoch(self.epoch)
             batch = self.prepare(*args, **kwargs)
         if not batch:
             raise RuntimeError("Finite training dataset is empty")
@@ -105,6 +108,7 @@ def pad_groups_for_dispatch(groups: list[dict], dp_size: int) -> tuple[list[dict
             "user_boundary_detector_ids",
             "user_boundary_gate_suppressed",
             "user_reliability_weight",
+            "user_aware_weight",
         ):
             if key in dummy:
                 dummy[key] = _filled_like(dummy[key], 0)

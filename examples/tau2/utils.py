@@ -85,6 +85,21 @@ class Tau2EnvConfig:
         default=8,
         metadata={"help": "Maximum retries for one user-simulator request."},
     )
+    user_pool: list[dict] = field(
+        default_factory=list,
+        metadata={
+            "help": "Optional heterogeneous user simulator pool for multi-user RL. "
+            "Each entry defines name, user_llm, user_llm_base_url, "
+            "user_llm_api_key_env, and optional user_llm_args."
+        },
+    )
+    user_sampling: str = field(
+        default="stratified",
+        metadata={
+            "help": "Multi-user dispatch policy: 'stratified' (1/K interleaved "
+            "with cross-epoch rotation) or 'random'."
+        },
+    )
     nl_judge_llm: str | None = field(
         default=None,
         metadata={"help": "NL-assertion judge model; unset reuses the user LLM."},
@@ -152,6 +167,17 @@ class Tau2EnvConfig:
             raise ValueError(
                 "user_llm_api_key_env must not alias a policy proxy session key"
             )
+        if self.user_sampling not in ("stratified", "random"):
+            raise ValueError(f"Unsupported user_sampling: {self.user_sampling}")
+        if self.user_pool:
+            from examples.tau2.user_memory import normalize_user_pool
+
+            for entry in normalize_user_pool(self.user_pool):
+                if entry.user_llm_api_key_env in _POLICY_SESSION_KEY_ENV_NAMES:
+                    raise ValueError(
+                        "user_pool entry user_llm_api_key_env must not alias a "
+                        "policy proxy session key"
+                    )
         if self.benchmark_variant not in ("official", "fixed"):
             raise ValueError(f"Unknown benchmark_variant: {self.benchmark_variant}")
         if self.user_llm_num_retries < 0:
@@ -300,6 +326,21 @@ class Tau2PPOConfig(AsyncEvalPPOConfig):
     user_td_beta_flagged: float = 0.0
     # PPO only: prepend the simulator scenario to critic inputs, never actor inputs.
     critic_user_scenario: bool = False
+    # PPO only: prepend online per-user memory statistics to critic inputs only.
+    # Independent from critic_user_scenario so both can be ablated in a 2x2 grid.
+    critic_user_memory: bool = False
+    critic_memory_include_user_name: bool = True
+    # Online User Memory & User-Aware PPO loss aggregation (Methods 1 / 2 / 3).
+    user_memory_enabled: bool = False
+    user_loss_agg_mode: str = "none"
+    user_memory_window_long: float = 200.0
+    user_memory_window_short: float = 32.0
+    user_memory_shrink_n0: float = 10.0
+    user_memory_ev_eps: float = 1e-4
+    user_memory_lambda_p: float = 1.0
+    user_memory_weight_delta: float = 0.5
+    user_memory_eta_warmup_steps: int = 10
+    user_memory_eta_in_denom: bool = False
     # Past-epoch terminal R-U variance weights PPO policy advantages only.
     user_reliability_weight: bool = False
     user_reliability_shrink_k: float = 2.0
@@ -379,6 +420,51 @@ class Tau2PPOConfig(AsyncEvalPPOConfig):
                 raise ValueError(
                     "critic_user_scenario and user_boundary_detector are mutually exclusive"
                 )
+        from examples.tau2.user_memory import VALID_USER_LOSS_AGG_MODES
+
+        if not isinstance(self.critic_user_memory, bool):
+            raise ValueError("critic_user_memory must be a bool")
+        if not isinstance(self.critic_memory_include_user_name, bool):
+            raise ValueError("critic_memory_include_user_name must be a bool")
+        if not isinstance(self.user_memory_enabled, bool):
+            raise ValueError("user_memory_enabled must be a bool")
+        if not isinstance(self.user_memory_eta_in_denom, bool):
+            raise ValueError("user_memory_eta_in_denom must be a bool")
+        if self.user_loss_agg_mode not in VALID_USER_LOSS_AGG_MODES:
+            raise ValueError(
+                f"Unsupported user_loss_agg_mode={self.user_loss_agg_mode!r}, "
+                f"expected one of {sorted(VALID_USER_LOSS_AGG_MODES)}"
+            )
+        if self.critic_user_memory or self.user_loss_agg_mode != "none":
+            if self.algorithm != "ppo" or self.critic is None:
+                raise ValueError(
+                    "critic_user_memory and user_loss_agg_mode require PPO with a critic"
+                )
+        if self.user_loss_agg_mode != "none" and self.user_reliability_weight:
+            raise ValueError(
+                "user_loss_agg_mode and user_reliability_weight are mutually exclusive"
+            )
+        for name in (
+            "user_memory_window_long",
+            "user_memory_window_short",
+            "user_memory_ev_eps",
+            "user_memory_weight_delta",
+        ):
+            val = getattr(self, name)
+            if not math.isfinite(val) or val <= 0:
+                raise ValueError(f"{name} must be finite and positive")
+        for name in ("user_memory_shrink_n0", "user_memory_lambda_p"):
+            val = getattr(self, name)
+            if not math.isfinite(val) or val < 0:
+                raise ValueError(f"{name} must be finite and non-negative")
+        if (
+            isinstance(self.user_memory_eta_warmup_steps, bool)
+            or not isinstance(self.user_memory_eta_warmup_steps, int)
+            or self.user_memory_eta_warmup_steps < 0
+        ):
+            raise ValueError(
+                "user_memory_eta_warmup_steps must be a non-negative integer"
+            )
         validate_user_td_settings(
             train_user_boundary_values=self.train_user_boundary_values,
             user_td_beta=self.user_td_beta,

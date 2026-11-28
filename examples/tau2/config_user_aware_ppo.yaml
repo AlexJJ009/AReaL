@@ -59,6 +59,9 @@ critic:
   offload: false
   gradient_checkpointing: true
   per_episode_microbatching: false
+  # Headroom above 32768 context_window_tokens for <user_memory> + <user_profile> critic prefixes.
+  mb_spec:
+    max_tokens_per_mb: 36864
 
 # Skip redundant step-0 evaluation before training by default.
 evaluator:

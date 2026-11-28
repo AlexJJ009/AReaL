@@ -46,6 +46,8 @@ NON_MODEL_FORWARD_METADATA_KEYS = frozenset(
         "user_td_beta_flagged",
         "user_reliability_id",
         "user_reliability_weight",
+        "user_id",
+        "user_aware_weight",
         *CRITIC_PREFIX_KEYS,
     }
 )

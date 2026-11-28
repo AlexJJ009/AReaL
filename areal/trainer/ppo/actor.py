@@ -446,6 +446,18 @@ class PPOActor:
             )
             advantages = advantages * weight
 
+        # User-aware loss aggregation multiplier (Methods 1 / 2 / 3), applied
+        # strictly after advantage normalization and only to the actor branch.
+        if "user_aware_weight" in data:
+            weight = data["user_aware_weight"]
+            if weight.shape != advantages.shape or not torch.is_floating_point(weight):
+                raise ValueError("user_aware_weight must be token-aligned floating")
+            torch._assert_async(
+                torch.all(torch.isfinite(weight) & (weight >= 0)),
+                "user_aware_weight must be finite and non-negative",
+            )
+            advantages = advantages * weight
+
         # Store data in the dict.
         data["advantages"] = advantages.detach()
         data["kl_rewards"] = kl_rewards
