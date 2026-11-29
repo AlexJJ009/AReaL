@@ -491,3 +491,60 @@ def test_critic_only_full_parameter_recipe_accepts_original_settings(
     assert config.total_train_steps == config.num_critic_only_steps == 94
     assert config.critic.optimizer.lr == 5e-6
     assert config.train_batch_episodes == 16
+
+
+def test_ppo_single_domain_retail_train_with_dual_eval_domains(pools, monkeypatch):
+    """Single-domain Retail PPO trains only Retail while evaluating Airline + Retail."""
+    config, kwargs, packs = pools
+    config.train_task_packs = [str(packs[0])]
+    config.domains = ["retail"]
+    config.eval_domains = ["airline", "retail"]
+    config.econfig.domain = "mixed"
+    config.samples_per_task_per_epoch = 1
+    monkeypatch.setattr(task_pack, "domains", lambda p: ["retail"])
+    monkeypatch.setattr(
+        ppo_data.benchmark_variant, "validate_task_files", lambda *a: None
+    )
+
+    assert train.validate_tau2_recipe(config) == ("retail",)
+    rows = list(
+        ppo_data.build_ppo_train_dataset(config, {**kwargs, "domain": ("retail",)})
+    )
+    assert {r["domain"] for r in rows} == {"retail"}
+    assert set(config.domain_effective_episodes) == {"retail"}
+
+    def official_eval(**kw):
+        assert kw["split"] == "test"
+        return Dataset.from_list(
+            [
+                {"domain": d, "task_id": f"{d}-{i}"}
+                for d in kw["domain"]
+                for i in range({"airline": 20, "retail": 40}[d])
+            ]
+        )
+
+    monkeypatch.setattr(train, "get_tau2_dataset", official_eval)
+    eval_rows = ppo_data.build_ppo_eval_dataset(config, {"variant": "fixed"})
+    assert Counter(r["domain"] for r in eval_rows) == {"airline": 20, "retail": 40}
+    summary = ppo_data.ppo_config_summary(config, Dataset.from_list(rows), eval_rows)
+    assert summary["train_domains"] == ["retail"]
+    assert summary["eval_domains"] == ["airline", "retail"]
+
+
+def test_ppo_user_memory_missing_weight_raises():
+    """Active user_loss_agg_mode must fail fast instead of silently falling back."""
+    from types import SimpleNamespace
+
+    from examples.tau2.evaluation import Tau2PPOTrainer
+
+    trainer = object.__new__(Tau2PPOTrainer)
+    trainer.config = SimpleNamespace(
+        user_reliability_weight=False,
+        user_loss_agg_mode="user_bal",
+    )
+    trainer._user_memory = SimpleNamespace(
+        loss_agg_mode="user_bal",
+        process_batch=lambda batch: {},
+    )
+    with pytest.raises(RuntimeError, match="requires user_aware_weight"):
+        Tau2PPOTrainer._process_rollout_batch(trainer, [{"input_ids": None}])

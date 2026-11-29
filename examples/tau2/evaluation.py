@@ -384,6 +384,18 @@ class Tau2PPOTrainer(Tau2AsyncEvalTrainer):
             self._user_reliability.observe(rollout_batch)
         if self._user_memory is not None:
             self._user_memory_stats = self._user_memory.process_batch(rollout_batch)
+            if self._user_memory.loss_agg_mode != "none":
+                missing = [
+                    idx
+                    for idx, group in enumerate(rollout_batch)
+                    if "user_aware_weight" not in group
+                ]
+                if missing:
+                    raise RuntimeError(
+                        f"user_loss_agg_mode={self._user_memory.loss_agg_mode!r} "
+                        f"requires user_aware_weight on every rollout group; "
+                        f"missing indices={missing}"
+                    )
 
     def _extra_recovery_trainer_state(self):
         state = super()._extra_recovery_trainer_state()

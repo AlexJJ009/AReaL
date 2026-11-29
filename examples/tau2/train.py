@@ -167,10 +167,17 @@ def validate_tau2_recipe(
         raise ValueError("Use scripts/tau2/train_critic.sh for critic-only training")
 
     domains = normalize_domains(config.domains)
-    expected_domain = domains[0] if len(domains) == 1 else "mixed"
+    eval_domains = (
+        normalize_domains(config.eval_domains)
+        if getattr(config, "eval_domains", None)
+        else domains
+    )
+    all_domains = tuple(dict.fromkeys((*domains, *eval_domains)))
+    expected_domain = all_domains[0] if len(all_domains) == 1 else "mixed"
     if config.econfig.domain != expected_domain:
         raise ValueError(
-            f"econfig.domain={config.econfig.domain} conflicts with domains={domains}"
+            f"econfig.domain={config.econfig.domain} conflicts with "
+            f"domains={domains}, eval_domains={eval_domains}"
         )
     if config.train_batch_episodes is None:
         raise ValueError("train_batch_episodes must be frozen explicitly")
@@ -573,7 +580,13 @@ def main(
     provenance = collection_provenance(config, actor_source=actor_source)
     domains = validate_tau2_recipe(config)
     econfig = config.econfig
-    benchmark_variant.validate_task_files(econfig.benchmark_variant, domains)
+    eval_domains = (
+        normalize_domains(config.eval_domains)
+        if getattr(config, "eval_domains", None)
+        else domains
+    )
+    all_domains = tuple(dict.fromkeys((*domains, *eval_domains)))
+    benchmark_variant.validate_task_files(econfig.benchmark_variant, all_domains)
     dataset_kwargs = dict(
         domain=domains,
         provenance=provenance,

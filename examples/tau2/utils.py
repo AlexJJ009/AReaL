@@ -288,6 +288,8 @@ class Tau2PPOConfig(AsyncEvalPPOConfig):
     # in the AReaL version used by the launcher, so validate the enum here.
     algorithm: str = "grpo"
     domains: list[str] = field(default_factory=lambda: ["airline"])
+    # Optional evaluation domain override; empty inherits ``domains``.
+    eval_domains: list[str] = field(default_factory=list)
     train_batch_episodes: int | None = None
     effective_episodes: int | None = None
     domain_effective_episodes: dict[str, int] = field(default_factory=dict)

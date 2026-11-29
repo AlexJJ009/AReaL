@@ -30,19 +30,25 @@ def build_ppo_train_dataset(
     from examples.tau2.train import get_tau2_dataset
 
     selected = set(config.domains)
-    if not {"airline", "retail"} <= selected:
-        raise ValueError("PPO training requires Airline and Retail")
+    if not selected or not selected <= {"airline", "retail", "telecom"}:
+        raise ValueError(f"Unsupported PPO training domains: {sorted(selected)}")
     if not config.train_task_packs:
-        raise ValueError("PPO requires train_task_packs (AReaL pack v2)")
+        raise ValueError("PPO requires train_task_packs (AReaL task pack)")
     packs = [str(Path(p).resolve(strict=True)) for p in config.train_task_packs]
     if len(set(packs)) != len(packs):
         raise ValueError("Duplicate task pack paths")
     config.train_task_packs = packs
-    official_kwargs = {**dataset_kwargs, "domain": ("airline", "retail")}
-    rows = [
-        {**r, "task_pack": None}
-        for r in get_tau2_dataset(**official_kwargs, split="train")
-    ]
+    official_domains = tuple(d for d in ("airline", "retail") if d in selected)
+    rows = (
+        [
+            {**r, "task_pack": None}
+            for r in get_tau2_dataset(
+                **{**dataset_kwargs, "domain": official_domains}, split="train"
+            )
+        ]
+        if official_domains
+        else []
+    )
     for pack in packs:
         pack_domains = tuple(task_pack.domains(pack))
         if not pack_domains:
@@ -120,11 +126,15 @@ _OFFICIAL_TEST_COUNTS: dict[str, int] = {
 def build_ppo_eval_dataset(
     config: Tau2PPOConfig, dataset_kwargs: dict[str, Any]
 ) -> Dataset:
-    """Official test tasks, filtered to ``config.domains`` when set."""
+    """Official test tasks, filtered to ``eval_domains`` (or ``domains``)."""
     from examples.tau2.train import get_tau2_dataset
 
     eval_domains = (
-        tuple(config.domains) if config.domains else tuple(_OFFICIAL_TEST_COUNTS)
+        tuple(config.eval_domains)
+        if getattr(config, "eval_domains", None)
+        else tuple(config.domains)
+        if config.domains
+        else tuple(_OFFICIAL_TEST_COUNTS)
     )
     benchmark_variant.validate_task_files("fixed", eval_domains)
     kwargs = {**dataset_kwargs, "domain": eval_domains, "experiment_mode": "formal"}
@@ -170,6 +180,8 @@ def ppo_config_summary(config: Tau2PPOConfig, train: Dataset, valid: Dataset) ->
         "global_train_steps": config.total_train_steps,
         "actor_update_steps": config.total_train_steps - config.num_critic_only_steps,
         "total_train_episodes": config.effective_episodes,
+        "train_domains": list(config.domains),
+        "eval_domains": list(getattr(config, "eval_domains", None) or config.domains),
         "eval_tasks": dict(Counter(r["domain"] for r in valid)),
         "eval_repeats": config.eval_gconfig.n_samples,
         "eval_temperature": config.eval_gconfig.temperature,
