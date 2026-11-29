@@ -359,6 +359,8 @@ class Tau2PPOTrainer(Tau2AsyncEvalTrainer):
                 ev_eps=config.user_memory_ev_eps,
                 lambda_p=config.user_memory_lambda_p,
                 weight_delta=config.user_memory_weight_delta,
+                weight_floor=config.user_memory_weight_floor,
+                weight_tau=config.user_memory_weight_tau,
                 eta_warmup_steps=config.user_memory_eta_warmup_steps,
                 loss_agg_mode=config.user_loss_agg_mode,
                 eta_in_denom=config.user_memory_eta_in_denom,

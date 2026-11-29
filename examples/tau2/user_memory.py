@@ -27,7 +27,16 @@ from areal.infra.rpc.rtensor import RTensor
 
 VALID_USER_SAMPLING_MODES = frozenset({"stratified", "random"})
 VALID_USER_LOSS_AGG_MODES = frozenset(
-    {"none", "user_bal", "user_seq", "user_weight", "traj_huber", "both"}
+    {
+        "none",
+        "user_bal",
+        "user_seq",
+        "user_weight",
+        "user_high_sr",
+        "user_dro",
+        "traj_huber",
+        "both",
+    }
 )
 _SUCCESS_THRESHOLD = 1.0 - 1e-6
 
@@ -188,6 +197,8 @@ class OnlineUserMemory:
         ev_eps: float = 1e-4,
         lambda_p: float = 1.0,
         weight_delta: float = 0.5,
+        weight_floor: float = 0.20,
+        weight_tau: float = 0.10,
         eta_warmup_steps: int = 10,
         loss_agg_mode: str = "none",
         eta_in_denom: bool = False,
@@ -197,7 +208,14 @@ class OnlineUserMemory:
             raise ValueError("user_names must be non-empty")
         if window_long <= 0 or window_short <= 0:
             raise ValueError("EMA windows must be positive")
-        if shrink_n0 < 0 or ev_eps <= 0 or weight_delta <= 0 or lambda_p < 0:
+        if (
+            shrink_n0 < 0
+            or ev_eps <= 0
+            or weight_delta <= 0
+            or lambda_p < 0
+            or weight_floor < 0
+            or weight_tau <= 0
+        ):
             raise ValueError("Invalid OnlineUserMemory hyperparameters")
         if eta_warmup_steps < 0:
             raise ValueError("eta_warmup_steps must be non-negative")
@@ -213,6 +231,8 @@ class OnlineUserMemory:
         self.ev_eps = float(ev_eps)
         self.lambda_p = float(lambda_p)
         self.weight_delta = float(weight_delta)
+        self.weight_floor = float(weight_floor)
+        self.weight_tau = float(weight_tau)
         self.eta_warmup_steps = int(eta_warmup_steps)
         self.loss_agg_mode = loss_agg_mode
         self.eta_in_denom = bool(eta_in_denom)
@@ -433,6 +453,35 @@ class OnlineUserMemory:
             raw_w = {u: self.user_score(u) + self.weight_delta for u in present_users}
             denom_w = sum(raw_w.values())
             w_by_user = {u: raw_w[u] / denom_w for u in present_users}
+        elif self.loss_agg_mode in ("user_high_sr", "user_dro"):
+            k_present = len(present_users)
+            if k_present == 1:
+                w_by_user = {present_users[0]: 1.0}
+            else:
+                if self.weight_floor * k_present >= 1.0:
+                    raise ValueError(
+                        f"weight_floor={self.weight_floor} * num_users={k_present} "
+                        "must be strictly less than 1.0"
+                    )
+                scores = {
+                    u: (
+                        self.shrunk_long_sr(u)
+                        if self.loss_agg_mode == "user_high_sr"
+                        else 1.0 - self.shrunk_long_sr(u)
+                    )
+                    for u in present_users
+                }
+                max_s = max(scores.values())
+                exps = {
+                    u: math.exp((s - max_s) / self.weight_tau)
+                    for u, s in scores.items()
+                }
+                denom_e = sum(exps.values())
+                rem = 1.0 - k_present * self.weight_floor
+                w_by_user = {
+                    u: self.weight_floor + rem * (exps[u] / denom_e)
+                    for u in present_users
+                }
         else:
             inv_k = 1.0 / len(present_users)
             w_by_user = {u: inv_k for u in present_users}

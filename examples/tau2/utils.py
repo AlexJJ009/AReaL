@@ -341,6 +341,8 @@ class Tau2PPOConfig(AsyncEvalPPOConfig):
     user_memory_ev_eps: float = 1e-4
     user_memory_lambda_p: float = 1.0
     user_memory_weight_delta: float = 0.5
+    user_memory_weight_floor: float = 0.20
+    user_memory_weight_tau: float = 0.10
     user_memory_eta_warmup_steps: int = 10
     user_memory_eta_in_denom: bool = False
     # Past-epoch terminal R-U variance weights PPO policy advantages only.
@@ -451,14 +453,26 @@ class Tau2PPOConfig(AsyncEvalPPOConfig):
             "user_memory_window_short",
             "user_memory_ev_eps",
             "user_memory_weight_delta",
+            "user_memory_weight_tau",
         ):
             val = getattr(self, name)
             if not math.isfinite(val) or val <= 0:
                 raise ValueError(f"{name} must be finite and positive")
-        for name in ("user_memory_shrink_n0", "user_memory_lambda_p"):
+        for name in (
+            "user_memory_shrink_n0",
+            "user_memory_lambda_p",
+            "user_memory_weight_floor",
+        ):
             val = getattr(self, name)
             if not math.isfinite(val) or val < 0:
                 raise ValueError(f"{name} must be finite and non-negative")
+        if self.user_loss_agg_mode in ("user_high_sr", "user_dro"):
+            n_pool = len(self.econfig.user_pool) if self.econfig.user_pool else 0
+            if n_pool > 1 and self.user_memory_weight_floor * n_pool >= 1.0:
+                raise ValueError(
+                    f"user_memory_weight_floor={self.user_memory_weight_floor} * "
+                    f"len(user_pool)={n_pool} must be < 1.0"
+                )
         if (
             isinstance(self.user_memory_eta_warmup_steps, bool)
             or not isinstance(self.user_memory_eta_warmup_steps, int)

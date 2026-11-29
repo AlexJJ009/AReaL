@@ -339,3 +339,60 @@ def test_normalize_user_pool_rejects_duplicate_names():
                 },
             ]
         )
+
+
+def test_floor_softmax_user_high_sr_and_dro():
+    """Floor+softmax weighting preserves exact w_min floor, sum=1, and token conservation."""
+    for mode in ("user_high_sr", "user_dro"):
+        mem = OnlineUserMemory(
+            ["weak", "med", "strong"],
+            shrink_n0=0.0,
+            weight_floor=0.20,
+            weight_tau=0.10,
+            loss_agg_mode=mode,
+        )
+        # Seed known long_sr = [0.40, 0.50, 0.65]
+        mem.update_user(0, [1.0] * 40 + [0.0] * 60, [0.1] * 100)
+        mem.update_user(1, [1.0] * 50 + [0.0] * 50, [0.1] * 100)
+        mem.update_user(2, [1.0] * 65 + [0.0] * 35, [0.1] * 100)
+
+        toks = [100, 150, 250]
+        c_weights, w_by_user, _ = mem.compute_weights(
+            user_ids=[0, 1, 2],
+            rewards=[0.0, 1.0, 1.0],
+            residuals=[-0.4, 0.5, 0.35],
+            token_counts=toks,
+            is_valid=[True, True, True],
+        )
+        assert math.isclose(sum(w_by_user.values()), 1.0, rel_tol=1e-9, abs_tol=1e-9)
+        assert all(w >= 0.20 for w in w_by_user.values())
+        if mode == "user_high_sr":
+            assert w_by_user[2] > w_by_user[1] > w_by_user[0]
+            assert math.isclose(w_by_user[2], 0.5063, abs_tol=1e-3)
+            assert math.isclose(w_by_user[1], 0.2683, abs_tol=1e-3)
+            assert math.isclose(w_by_user[0], 0.2254, abs_tol=1e-3)
+        else:
+            assert w_by_user[0] > w_by_user[1] > w_by_user[2]
+        # Exact global-denominator conservation: (c_i * T_i) / N_total == w_u
+        n_total = sum(toks)
+        for u, (cw, tc) in enumerate(zip(c_weights, toks, strict=True)):
+            assert math.isclose(cw * tc / n_total, w_by_user[u], rel_tol=1e-9)
+
+
+def test_floor_softmax_rejects_invalid_floor_or_tau():
+    with pytest.raises(ValueError, match="Invalid OnlineUserMemory"):
+        OnlineUserMemory(["a", "b"], weight_tau=0.0, loss_agg_mode="user_high_sr")
+    mem = OnlineUserMemory(
+        ["a", "b", "c"],
+        weight_floor=0.35,
+        weight_tau=0.10,
+        loss_agg_mode="user_high_sr",
+    )
+    with pytest.raises(ValueError, match="strictly less than 1.0"):
+        mem.compute_weights(
+            user_ids=[0, 1, 2],
+            rewards=[1.0, 0.0, 1.0],
+            residuals=[0.0, 0.0, 0.0],
+            token_counts=[10, 10, 10],
+            is_valid=[True, True, True],
+        )

@@ -29,6 +29,8 @@ user_memory_shrink_n0: 10.0
 user_memory_ev_eps: 1.0e-4
 user_memory_lambda_p: 1.0
 user_memory_weight_delta: 0.5
+user_memory_weight_floor: 0.20
+user_memory_weight_tau: 0.10
 user_memory_eta_warmup_steps: 10
 user_memory_eta_in_denom: false
 
