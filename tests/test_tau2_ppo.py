@@ -501,6 +501,8 @@ def test_ppo_single_domain_retail_train_with_dual_eval_domains(pools, monkeypatc
     config.eval_domains = ["airline", "retail"]
     config.econfig.domain = "mixed"
     config.samples_per_task_per_epoch = 1
+    config.total_train_steps = 120
+    config.effective_episodes = 240
     monkeypatch.setattr(task_pack, "domains", lambda p: ["retail"])
     monkeypatch.setattr(
         ppo_data.benchmark_variant, "validate_task_files", lambda *a: None

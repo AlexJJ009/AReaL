@@ -31,6 +31,7 @@ evaluation_rollout:
 
 # Airline + Retail only (no Telecom in training or eval for this study).
 domains: [airline, retail]
+eval_domains: []
 train_task_packs: []
 
 cluster:
