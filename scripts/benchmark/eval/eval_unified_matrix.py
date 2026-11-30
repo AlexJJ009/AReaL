@@ -299,6 +299,51 @@ def check_permanent_services(gw_key: str) -> dict[str, bool]:
     return results
 
 
+def find_container_pids_for_gpus(target_gpus: set[int]) -> set[int]:
+    """Find container-namespace PIDs whose CUDA_VISIBLE_DEVICES targets `target_gpus`
+    and NEVER intersects PROTECTED_GPUS. Handles PID-namespaced pods where `nvidia-smi`
+    reports host PIDs that cannot be signalled from inside the container.
+    """
+    matched: set[int] = set()
+    my_pid = os.getpid()
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return matched
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid <= 1 or pid == my_pid:
+            continue
+        try:
+            raw_env = (entry / "environ").read_bytes()
+        except OSError:
+            continue
+        cvd = None
+        for kv in raw_env.split(b"\x00"):
+            if kv.startswith(b"CUDA_VISIBLE_DEVICES="):
+                cvd = kv.split(b"=", 1)[1].decode("utf-8", errors="ignore").strip()
+                break
+        if not cvd:
+            continue
+        gpus: set[int] = set()
+        valid = True
+        for tok in cvd.split(","):
+            tok = tok.strip()
+            if tok.isdigit():
+                gpus.add(int(tok))
+            elif tok:
+                valid = False
+                break
+        if not valid or not gpus:
+            continue
+        if gpus & PROTECTED_GPUS:
+            continue
+        if gpus & target_gpus:
+            matched.add(pid)
+    return matched
+
+
 def ensure_gpus_clean(
     target_gpus: list[int], allow_kill: bool = True, phase: str = "pre-flight"
 ) -> list[dict]:
@@ -324,6 +369,7 @@ def ensure_gpus_clean(
         stale_pids = set()
         for g in dirty:
             stale_pids |= gpu_pids.get(g, set()) - protected_pids
+        stale_pids |= find_container_pids_for_gpus(set(dirty)) - protected_pids
 
         if stale_pids:
             log(f"[{phase}] Cleaning stale PIDs on GPUs {dirty}: {sorted(stale_pids)}")
@@ -337,6 +383,7 @@ def ensure_gpus_clean(
             still_alive = set()
             for g in dirty:
                 still_alive |= gpu_pids2.get(g, set()) - protected_pids
+            still_alive |= find_container_pids_for_gpus(set(dirty)) - protected_pids
             for pid in sorted(still_alive):
                 try:
                     os.kill(pid, signal.SIGKILL)
