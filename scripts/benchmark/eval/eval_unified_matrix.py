@@ -52,8 +52,37 @@ PYTHON = str(REPO / ".venv/bin/python")
 PREV_TAU2_ROOT = D / "eval-runs/20261129-a1-a2-baseline-3user-matrix"
 OUT_ROOT = D / "eval-runs/20261129-unified-tau2-noisebench"
 TAU2_OUT = OUT_ROOT / "tau2"
-NB_OUT = OUT_ROOT / "noisebench"
+NB_OUT = OUT_ROOT / "noisebench-ms200"
+SUMMARY_PATH = OUT_ROOT / "SUMMARY-ms200.md"
+ACTIVE_MAX_STEPS = 200
 CLAIMS_DIR = OUT_ROOT / "_claims"
+
+
+def resolve_nb_output_paths(
+    max_steps: int,
+    nb_subdir: str | None = None,
+    summary_name: str | None = None,
+) -> tuple[Path, Path]:
+    """Resolve AgentNoiseBench output directory and summary file without mixing max_steps."""
+    if nb_subdir:
+        subdir = nb_subdir
+    elif max_steps == 50:
+        subdir = "noisebench"
+    else:
+        subdir = f"noisebench-ms{max_steps}"
+
+    if summary_name:
+        sname = summary_name
+    elif subdir == "noisebench":
+        sname = "SUMMARY.md"
+    elif subdir == f"noisebench-ms{max_steps}":
+        sname = f"SUMMARY-ms{max_steps}.md"
+    else:
+        sname = f"SUMMARY-{subdir}.md"
+
+    return OUT_ROOT / subdir, OUT_ROOT / sname
+
+
 BASE_CONFIG = str(OUT_ROOT / "eval_base_config.yaml")
 
 NB_ROOT = D / "benchmark/agentnoisebench/tau2-bench-main"
@@ -1592,11 +1621,11 @@ def try_claim(claim_key: str, worker_id: str, gpu_id: int) -> Path | None:
 def write_summary(nb_trials: int) -> None:
     ckpts = discover_checkpoints()
     lines = [
-        "# Unified Offline Evaluation Summary (τ²-bench 3-User + AgentNoiseBench 3-User x 12-Cond)",
+        f"# Unified Offline Evaluation Summary (τ²-bench 3-User + AgentNoiseBench 3-User x 12-Cond, max_steps={ACTIVE_MAX_STEPS})",
         "",
-        f"Updated: {time.strftime('%Y-%m-%d %H:%M:%S')}",
+        f"Updated: {time.strftime('%Y-%m-%d %H:%M:%S')} | AgentNoiseBench dir: `{NB_OUT.name}` | `max_steps={ACTIVE_MAX_STEPS}`",
         "",
-        "## 1. τ²-bench 3-User Matrix (`mean@4`: Airline / Retail / All)",
+        "## 1. τ²-bench 3-User Matrix (`mean@4`, `max_steps=200`: Airline / Retail / All)",
         "",
         "| Checkpoint | qwen3-4b (A / R / All) | qwen35-4b (A / R / All) | qwen38-27b (A / R / All) | 3-User Macro (A / R / All) |",
         "| --- | --- | --- | --- | --- |",
@@ -1683,7 +1712,7 @@ def write_summary(nb_trials: int) -> None:
             )
 
     OUT_ROOT.mkdir(parents=True, exist_ok=True)
-    (OUT_ROOT / "SUMMARY.md").write_text("\n".join(lines) + "\n")
+    SUMMARY_PATH.write_text("\n".join(lines) + "\n")
 
 
 MAX_TAU2_RETRIES = 2
@@ -2220,6 +2249,7 @@ def run_gate_v2(worker_id: str, max_steps: int, extra_27b_max_bs: int = 32) -> N
 
 
 def main() -> None:
+    global NB_OUT, SUMMARY_PATH, ACTIVE_MAX_STEPS
     install_signal_handlers()
     ap = argparse.ArgumentParser()
     ap.add_argument("--worker-id", default=socket.gethostname())
@@ -2229,12 +2259,19 @@ def main() -> None:
     ap.add_argument("--nb-global-parallel", type=int, default=24)
     ap.add_argument("--nb-max-priority", type=int, default=1)
     ap.add_argument("--extra-27b-max-bs", type=int, default=32)
-    ap.add_argument("--max-steps", type=int, default=50)
+    ap.add_argument("--max-steps", type=int, default=200)
+    ap.add_argument("--nb-subdir", default=None)
+    ap.add_argument("--summary-name", default=None)
     ap.add_argument("--skip-tau2", action="store_true")
     ap.add_argument("--skip-nb", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--gate-v2", action="store_true")
     args = ap.parse_args()
+
+    ACTIVE_MAX_STEPS = args.max_steps
+    NB_OUT, SUMMARY_PATH = resolve_nb_output_paths(
+        args.max_steps, args.nb_subdir, args.summary_name
+    )
 
     OUT_ROOT.mkdir(parents=True, exist_ok=True)
     TAU2_OUT.mkdir(parents=True, exist_ok=True)
@@ -2323,7 +2360,7 @@ def main() -> None:
         mon.stop()
 
     write_summary(args.nb_trials)
-    log(f"ALL DONE on {args.worker_id}. Summary: {OUT_ROOT / 'SUMMARY.md'}")
+    log(f"ALL DONE on {args.worker_id}. Summary: {SUMMARY_PATH}")
 
 
 if __name__ == "__main__":

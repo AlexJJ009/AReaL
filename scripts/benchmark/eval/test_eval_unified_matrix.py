@@ -179,3 +179,19 @@ def test_local_27b_lb_proxy_roundtrip_and_rewrite():
         proxy.stop()
         srv.shutdown()
         srv.server_close()
+
+
+def test_resolve_nb_output_paths_separates_ms50_and_ms200():
+    nb200, sum200 = ev.resolve_nb_output_paths(200)
+    assert nb200 == ev.OUT_ROOT / "noisebench-ms200"
+    assert sum200 == ev.OUT_ROOT / "SUMMARY-ms200.md"
+
+    nb50, sum50 = ev.resolve_nb_output_paths(50)
+    assert nb50 == ev.OUT_ROOT / "noisebench"
+    assert sum50 == ev.OUT_ROOT / "SUMMARY.md"
+
+    nb_custom, sum_custom = ev.resolve_nb_output_paths(
+        200, nb_subdir="noisebench-custom", summary_name="CUSTOM.md"
+    )
+    assert nb_custom == ev.OUT_ROOT / "noisebench-custom"
+    assert sum_custom == ev.OUT_ROOT / "CUSTOM.md"
