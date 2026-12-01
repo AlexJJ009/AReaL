@@ -16,6 +16,8 @@ unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy || true
 
 export LD_LIBRARY_PATH="/usr/lib/x86_64-linux-gnu:${LD_LIBRARY_PATH:-}"
 export CUDA_HOME="/root/phai-data/zjy/sglang-qwen38/toolchain-nvcc130/nvidia/cu13"
+CU13_INC="/root/phai-data/zjy/sglang-qwen38/venv/lib/python3.12/site-packages/nvidia/cu13/include"
+export NVCC_PREPEND_FLAGS="-Xcompiler -idirafter,${CU13_INC}/cccl -Xcompiler -idirafter,${CU13_INC}"
 export PATH="${REPO}/.venv/bin:${CUDA_HOME}/bin:${D}/bin:${PATH:-}"
 
 EVAL_PY="${EVAL_PY:-$SCRIPT_DIR/eval_unified_matrix.py}"

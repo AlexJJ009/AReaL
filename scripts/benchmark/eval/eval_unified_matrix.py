@@ -989,7 +989,15 @@ def pending_work(
 
 def make_areal_env(gpu_id: int, port_base: int) -> dict[str, str]:
     env = os.environ.copy()
-    env["PATH"] = f"{REPO / '.venv/bin'}:{D / 'bin'}:{env.get('PATH', '')}"
+    cuda_home = QWEN38_STACK / "toolchain-nvcc130/nvidia/cu13"
+    cu13_inc = QWEN38_STACK / "venv/lib/python3.12/site-packages/nvidia/cu13/include"
+    env["CUDA_HOME"] = str(cuda_home)
+    env["NVCC_PREPEND_FLAGS"] = (
+        f"-Xcompiler -idirafter,{cu13_inc}/cccl -Xcompiler -idirafter,{cu13_inc}"
+    )
+    env["PATH"] = (
+        f"{REPO / '.venv/bin'}:{cuda_home / 'bin'}:{D / 'bin'}:{env.get('PATH', '')}"
+    )
     env["VIRTUAL_ENV"] = str(REPO / ".venv")
     env["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
     env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
@@ -1678,6 +1686,11 @@ def write_summary(nb_trials: int) -> None:
     (OUT_ROOT / "SUMMARY.md").write_text("\n".join(lines) + "\n")
 
 
+MAX_TAU2_RETRIES = 2
+TAU2_FAIL_LOCK = threading.Lock()
+TAU2_FAIL_COUNTS: dict[tuple[str, str], int] = {}
+
+
 def tau2_worker_loop(gpu_id: int, worker_id: str, nb_trials: int) -> None:
     port_base = 21000 + gpu_id * 100
     while True:
@@ -1689,6 +1702,9 @@ def tau2_worker_loop(gpu_id: int, worker_id: str, nb_trials: int) -> None:
             if not m_tau2:
                 continue
             for u in m_tau2:
+                with TAU2_FAIL_LOCK:
+                    if TAU2_FAIL_COUNTS.get((ckpt["name"], u), 0) >= MAX_TAU2_RETRIES:
+                        continue
                 cpath = try_claim(f"tau2__{ckpt['name']}__{u}", worker_id, gpu_id)
                 if cpath is not None:
                     claimed = (ckpt, u)
@@ -1702,8 +1718,20 @@ def tau2_worker_loop(gpu_id: int, worker_id: str, nb_trials: int) -> None:
         ckpt, u = claimed
         try:
             run_tau2_cell(ckpt, u, gpu_id, port_base)
+            if not is_tau2_done(ckpt["name"], u):
+                with TAU2_FAIL_LOCK:
+                    cnt = TAU2_FAIL_COUNTS.get((ckpt["name"], u), 0) + 1
+                    TAU2_FAIL_COUNTS[(ckpt["name"], u)] = cnt
+                if cnt >= MAX_TAU2_RETRIES:
+                    log(
+                        f"[Phase A GPU {gpu_id}] Giving up on {ckpt['name']} x {u} after {cnt} failed attempts."
+                    )
             write_summary(nb_trials)
         except Exception as exc:
+            with TAU2_FAIL_LOCK:
+                TAU2_FAIL_COUNTS[(ckpt["name"], u)] = (
+                    TAU2_FAIL_COUNTS.get((ckpt["name"], u), 0) + 1
+                )
             log(f"[Phase A GPU {gpu_id}] ERROR on {ckpt['name']} x {u}: {exc}")
         finally:
             if claimed_path is not None:
