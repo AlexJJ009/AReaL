@@ -167,7 +167,7 @@ class Tau2EnvConfig:
             raise ValueError(
                 "user_llm_api_key_env must not alias a policy proxy session key"
             )
-        if self.user_sampling not in ("stratified", "random"):
+        if self.user_sampling not in ("stratified", "random", "group_mixed"):
             raise ValueError(f"Unsupported user_sampling: {self.user_sampling}")
         if self.user_pool:
             from examples.tau2.user_memory import normalize_user_pool

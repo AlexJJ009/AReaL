@@ -807,6 +807,8 @@ class Tau2AgentWorkflow:
         if econfig.user_pool and not self.evaluation:
             from examples.tau2.user_memory import normalize_user_pool
 
+            from areal.infra import workflow_context
+
             pool = normalize_user_pool(econfig.user_pool)
             raw_uid = data.get("user_id", 0)
             if isinstance(raw_uid, bool) or not isinstance(raw_uid, int):
@@ -815,6 +817,9 @@ class Tau2AgentWorkflow:
                 raise ValueError(
                     f"Episode user_id={raw_uid} out of range for user_pool size {len(pool)}"
                 )
+            if econfig.user_sampling == "group_mixed":
+                sample_idx = workflow_context.get().sample_idx or 0
+                raw_uid = (raw_uid + int(sample_idx)) % len(pool)
             entry = pool[raw_uid]
             user_id = raw_uid
             user_name = entry.name

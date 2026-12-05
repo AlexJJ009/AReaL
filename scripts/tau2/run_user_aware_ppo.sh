@@ -26,6 +26,8 @@
 #   TAU2_TRAIN_EPOCHS        [config default 8] epochs over the training pool
 #   TAU2_CHECKPOINT_EVERY    [10] saver/recover/evaluator cadence in global steps
 #   TAU2_CHECKPOINT_KEEP     [2] saved checkpoints to keep per engine
+#   TAU2_CHECKPOINT_KEEP_MODE [best_latest] retention policy: best_latest | latest
+#   TAU2_BEST_METRIC         [eval/reward_mean] async-eval metric key for best ckpt
 #   TAU2_SAMPLES_PER_TASK    [1] samples per task per epoch
 set -euo pipefail
 
@@ -97,11 +99,60 @@ ulimit -n 65536 2>/dev/null || true
 CONFIG="${TAU2_PPO_CONFIG:-config_user_aware_ppo.yaml}"
 CHECKPOINT_EVERY="${TAU2_CHECKPOINT_EVERY:-10}"
 CHECKPOINT_KEEP="${TAU2_CHECKPOINT_KEEP:-2}"
+CHECKPOINT_KEEP_MODE="${TAU2_CHECKPOINT_KEEP_MODE:-best_latest}"
+BEST_METRIC="${TAU2_BEST_METRIC:-eval/reward_mean}"
 
-# Keep the newest CHECKPOINT_KEEP saved checkpoints per engine (default + critic).
+# Resolve the best checkpoint directory basename (e.g. epoch5epochstep4globalstep59)
+# from completed async-eval JSONs under run_root/evidence/async-eval/*.json.
+resolve_best_checkpoint_name() {
+  local run_root="$1" metric="$2"
+  local eval_dir="${run_root%/}/evidence/async-eval"
+  [[ -d "${eval_dir}" ]] || return 0
+  python3 - "${eval_dir}" "${metric}" <<'PY' 2>/dev/null || true
+import glob, json, os, sys
+
+eval_dir, metric = sys.argv[1], sys.argv[2]
+best_score = None
+best_ver = -1
+best_name = ""
+for path in sorted(glob.glob(os.path.join(eval_dir, "*.json"))):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            rec = json.load(fh)
+    except Exception:
+        continue
+    if rec.get("status") != "completed":
+        continue
+    metrics = rec.get("metrics") or {}
+    val = metrics.get(metric)
+    if val is None or isinstance(val, bool):
+        continue
+    score = float(val)
+    ckpt_path = str(rec.get("checkpoint_path") or "").rstrip("/")
+    ckpt_name = os.path.basename(ckpt_path) if ckpt_path else ""
+    if not ckpt_name:
+        continue
+    ver = int(rec.get("version") or 0)
+    if best_score is None or score > best_score or (score == best_score and ver > best_ver):
+        best_score = score
+        best_ver = ver
+        best_name = ckpt_name
+if best_name:
+    print(best_name)
+PY
+}
+
+# Keep CHECKPOINT_KEEP saved checkpoints per engine (default + critic).
+# In best_latest mode (default when keep >= 2): always preserve the best checkpoint
+# by BEST_METRIC (if present in engine_dir) plus the newest remaining slots.
 checkpoint_sweep_once() {
-  local base="$1" keep="$2" engine_dir n i
+  local base="$1" keep="$2" run_root="${3:-}" mode="${4:-${CHECKPOINT_KEEP_MODE}}"
+  local metric="${5:-${BEST_METRIC}}"
+  local engine_dir n i best_name=""
   [[ -n "${base}" && -d "${base}" ]] || return 0
+  if [[ "${mode}" == "best_latest" && "${keep}" -ge 2 && -n "${run_root}" ]]; then
+    best_name="$(resolve_best_checkpoint_name "${run_root}" "${metric}")"
+  fi
   while IFS= read -r engine_dir; do
     local -a ckpts=()
     while IFS= read -r line; do ckpts+=("${line#* }"); done < <(
@@ -109,9 +160,37 @@ checkpoint_sweep_once() {
         | sed -E 's/.*globalstep([0-9]+)$/\1 &/' | sort -n)
     n=${#ckpts[@]}
     (( n > keep )) || continue
-    for (( i = 0; i < n - keep; i++ )); do
-      [[ -n "${ckpts[$i]}" ]] || continue
-      rm -rf -- "${engine_dir}/${ckpts[$i]}"
+    local has_best=0
+    if [[ -n "${best_name}" ]]; then
+      for c in "${ckpts[@]}"; do
+        if [[ "${c}" == "${best_name}" ]]; then
+          has_best=1
+          break
+        fi
+      done
+    fi
+    local -a keep_set=()
+    if (( has_best )); then
+      keep_set+=("${best_name}")
+    fi
+    for (( i = n - 1; i >= 0 && ${#keep_set[@]} < keep; i-- )); do
+      local cand="${ckpts[$i]}"
+      if (( has_best )) && [[ "${cand}" == "${best_name}" ]]; then
+        continue
+      fi
+      keep_set+=("${cand}")
+    done
+    for c in "${ckpts[@]}"; do
+      local keep_it=0 k
+      for k in "${keep_set[@]}"; do
+        if [[ "${c}" == "${k}" ]]; then
+          keep_it=1
+          break
+        fi
+      done
+      (( keep_it )) && continue
+      [[ -n "${c}" ]] || continue
+      rm -rf -- "${engine_dir}/${c}"
     done
   done < <(find "${base}" -mindepth 1 -type d \( -name default -o -name critic \) 2>/dev/null)
 }
@@ -124,7 +203,7 @@ start_checkpoint_sweeper() {
   (
     while :; do
       sleep 60
-      checkpoint_sweep_once "${run_root}/checkpoints" "${CHECKPOINT_KEEP}" \
+      checkpoint_sweep_once "${run_root}/checkpoints" "${CHECKPOINT_KEEP}" "${run_root}" "${CHECKPOINT_KEEP_MODE}" "${BEST_METRIC}" \
         || echo "sweeper: sweep failed (rc $?); continuing"
     done
   ) >>"${log}" 2>&1 &
@@ -203,6 +282,6 @@ TAU2_PPO_CONFIG="${CONFIG}" \
     "${mode_ovr[@]}" "${PASSTHROUGH[@]}" 2>&1 | tee -a "${log_file}"
 status="${PIPESTATUS[0]}"
 stop_checkpoint_sweeper
-checkpoint_sweep_once "${run_root}/checkpoints" "${CHECKPOINT_KEEP}"
+checkpoint_sweep_once "${run_root}/checkpoints" "${CHECKPOINT_KEEP}" "${run_root}" "${CHECKPOINT_KEEP_MODE}" "${BEST_METRIC}"
 [[ "${status}" -eq 0 ]] && prune_arm_recover_state "${run_root}" "${ARM}"
 exit "${status}"

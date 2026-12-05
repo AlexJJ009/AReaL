@@ -25,7 +25,7 @@ import torch
 
 from areal.infra.rpc.rtensor import RTensor
 
-VALID_USER_SAMPLING_MODES = frozenset({"stratified", "random"})
+VALID_USER_SAMPLING_MODES = frozenset({"stratified", "random", "group_mixed"})
 VALID_USER_LOSS_AGG_MODES = frozenset(
     {
         "none",
@@ -107,6 +107,12 @@ class EpochStratifiedUserDataset:
       contiguous dispatched window has exact 1/K quotas without blocking async
       completion order.
 
+    In ``group_mixed`` mode:
+    - Prompts still rotate starting user across epochs as in ``stratified`` mode;
+      inside each prompt's GRPO rollout group (``n_samples > 1``), the workflow
+      cycles ``(user_id + sample_idx) % K`` across the pool (SCOPE-style within-group
+      simulator mixing).
+
     In ``random`` mode:
     - Each row in epoch ``e`` receives a deterministic pseudo-random user in
       ``[0, K)`` seeded by ``(seed, epoch)``.
@@ -143,7 +149,7 @@ class EpochStratifiedUserDataset:
         self.epoch = epoch
         n = len(self.base_dataset)
         k = self.num_users
-        if self.mode == "stratified":
+        if self.mode in ("stratified", "group_mixed"):
             buckets: list[list[int]] = [[] for _ in range(k)]
             for idx in range(n):
                 u = (idx + epoch) % k

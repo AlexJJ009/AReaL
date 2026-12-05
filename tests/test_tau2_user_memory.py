@@ -396,3 +396,90 @@ def test_floor_softmax_rejects_invalid_floor_or_tau():
             token_counts=[10, 10, 10],
             is_valid=[True, True, True],
         )
+
+
+def test_group_mixed_dataset_and_within_group_cycling():
+    """group_mixed rotates starting user per prompt and cycles (uid + sample_idx) % K."""
+    base = [{"task_id": f"t{i}", "domain": "retail"} for i in range(18)]
+    ds = EpochStratifiedUserDataset(base, num_users=3, mode="group_mixed", seed=42)
+
+    # Starting user_ids across prompts are balanced 1/3 each, so across any 3-prompt
+    # slice x 8 rollouts = 24 episodes, each user appears exactly 8 times.
+    total_counts: Counter[int] = Counter()
+    for i in range(18):
+        start_uid = ds[i]["user_id"]
+        group_uids = [(start_uid + s) % 3 for s in range(8)]
+        assert len(set(group_uids)) == 3
+        total_counts.update(group_uids)
+    assert total_counts == {0: 48, 1: 48, 2: 48}
+
+
+def test_checkpoint_sweeper_best_latest_and_fallback(tmp_path):
+    """checkpoint_sweep_once preserves best (by 27B async-eval) + latest in best_latest mode."""
+    import json
+    import subprocess
+    from pathlib import Path
+
+    script = (
+        Path(__file__).resolve().parents[1]
+        / "scripts"
+        / "tau2"
+        / "run_user_aware_ppo.sh"
+    )
+    run_root = tmp_path / "arm-test"
+    default_dir = run_root / "checkpoints" / "root" / "exp" / "arm" / "default"
+    eval_dir = run_root / "evidence" / "async-eval"
+    eval_dir.mkdir(parents=True)
+
+    # Create 4 checkpoints: steps 10, 20, 30, 40 (globalstep 9, 19, 29, 39).
+    names = [
+        "epoch1epochstep4globalstep9",
+        "epoch3epochstep4globalstep19",
+        "epoch5epochstep4globalstep29",
+        "epoch7epochstep4globalstep39",
+    ]
+    scores = [0.40, 0.72, 0.65, 0.58]  # step 20 (globalstep19) is best!
+    for idx, (name, score) in enumerate(zip(names, scores, strict=True), start=1):
+        ckpt = default_dir / name
+        ckpt.mkdir(parents=True)
+        (eval_dir / f"{idx * 10}.json").write_text(
+            json.dumps(
+                {
+                    "status": "completed",
+                    "version": idx * 10,
+                    "checkpoint_path": str(ckpt),
+                    "metrics": {
+                        "eval/reward_mean": score,
+                        "eval/retail/reward_mean": score,
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    # Extract and invoke resolve_best_checkpoint_name + checkpoint_sweep_once.
+    bash_cmd = (
+        f"eval \"$(awk '/^resolve_best_checkpoint_name\\(\\)/,/^SWEEPER_PID=/' {script} "
+        f"| sed '$d')\"\n"
+        f'checkpoint_sweep_once "{run_root}/checkpoints" 2 "{run_root}" best_latest eval/retail/reward_mean\n'
+    )
+    subprocess.run(["bash", "-euo", "pipefail", "-c", bash_cmd], check=True)
+    remaining = sorted(p.name for p in default_dir.iterdir())
+    assert remaining == [
+        "epoch3epochstep4globalstep19",  # best (0.72)
+        "epoch7epochstep4globalstep39",  # latest (step 40)
+    ]
+
+    # Verify fallback to newest 2 when mode=latest.
+    (default_dir / "epoch9epochstep4globalstep49").mkdir()
+    bash_cmd_latest = (
+        f"eval \"$(awk '/^resolve_best_checkpoint_name\\(\\)/,/^SWEEPER_PID=/' {script} "
+        f"| sed '$d')\"\n"
+        f'checkpoint_sweep_once "{run_root}/checkpoints" 2 "{run_root}" latest eval/retail/reward_mean\n'
+    )
+    subprocess.run(["bash", "-euo", "pipefail", "-c", bash_cmd_latest], check=True)
+    remaining_latest = sorted(p.name for p in default_dir.iterdir())
+    assert remaining_latest == [
+        "epoch7epochstep4globalstep39",
+        "epoch9epochstep4globalstep49",
+    ]
