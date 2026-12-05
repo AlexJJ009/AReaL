@@ -107,7 +107,9 @@ LOCAL_35_4B_MODEL = "Qwen/Qwen3.5-4B"
 QWEN38_STACK = Path("/root/phai-data/zjy/sglang-qwen38")
 QWEN38_STATE_ROOT = D / "sglang-qwen38-serve"
 QWEN38_PYTHON = str(QWEN38_STACK / "venv/bin/python")
-QWEN38_MODEL_PATH = "/root/phai-data/nzy/models/Qwen3.8-27B"
+QWEN38_MODEL_PATH = os.environ.get(
+    "QWEN38_MODEL_PATH", "/root/phai-data/yzc/models/Qwen3.8-27B"
+)
 DRIVER_LIB_DIR = "/usr/lib/x86_64-linux-gnu"
 
 # V2 8-GPU Phase B layout:

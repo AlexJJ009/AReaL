@@ -51,7 +51,7 @@ load_profile() {
       GPU="${QWEN38_27B_GPU:-0}"
       SGLANG_PORT="${QWEN38_27B_SGLANG_PORT:-30000}"
       GATEWAY_PORT="${QWEN38_27B_GATEWAY_PORT:-23000}"
-      MODEL_PATH="/root/phai-data/nzy/models/Qwen3.8-27B"
+      MODEL_PATH="${QWEN38_27B_MODEL_PATH:-/root/phai-data/yzc/models/Qwen3.8-27B}"
       SERVED_MODEL_NAME="Qwen/Qwen3.8-27B-FP8"
       CONTEXT_LENGTH="${QWEN38_27B_CONTEXT_LENGTH:-262144}"
       EXPECT_REASONING=1
