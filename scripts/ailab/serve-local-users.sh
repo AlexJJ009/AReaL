@@ -173,7 +173,7 @@ wait_healthy() {
 start_one() {
   local p="$1"
   load_profile "$p"
-  [[ -e /dev/nvidia0 ]] || { echo "serve-local-users.sh: no GPU here; run on a GPU worker" >&2; exit 2; }
+  compgen -G '/dev/nvidia[0-9]*' >/dev/null || { echo "serve-local-users.sh: no GPU here; run on a GPU worker" >&2; exit 2; }
   [[ -d "$MODEL_PATH" ]] || { echo "[$p] missing model path: $MODEL_PATH" >&2; exit 1; }
   [[ -s "$API_KEY_FILE" ]] || { echo "[$p] missing API key file: $API_KEY_FILE" >&2; exit 1; }
   [[ -r "$GATEWAY_PY" ]] || { echo "[$p] missing gateway script: $GATEWAY_PY" >&2; exit 1; }
