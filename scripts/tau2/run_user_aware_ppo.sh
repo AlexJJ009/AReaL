@@ -29,6 +29,7 @@
 #   TAU2_CHECKPOINT_KEEP_MODE [best_latest] retention policy: best_latest | latest
 #   TAU2_BEST_METRIC         [eval/reward_mean] async-eval metric key for best ckpt
 #   TAU2_SAMPLES_PER_TASK    [1] samples per task per epoch
+#   TAU2_ROLLOUT_DISABLE_RADIX_CACHE [false] set true to disable GPU L1 RadixCache on rollout
 set -euo pipefail
 
 REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -279,6 +280,7 @@ TAU2_PPO_CONFIG="${CONFIG}" \
     "saver.freq_steps=${CHECKPOINT_EVERY}" \
     "recover.freq_steps=${CHECKPOINT_EVERY}" \
     "evaluator.freq_steps=${CHECKPOINT_EVERY}" \
+    "sglang.disable_radix_cache=${TAU2_ROLLOUT_DISABLE_RADIX_CACHE:-false}" \
     "${mode_ovr[@]}" "${PASSTHROUGH[@]}" 2>&1 | tee -a "${log_file}"
 status="${PIPESTATUS[0]}"
 stop_checkpoint_sweeper
