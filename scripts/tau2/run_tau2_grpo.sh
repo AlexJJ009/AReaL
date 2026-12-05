@@ -138,7 +138,7 @@ exec bash "${REPO_ROOT}/scripts/tau2/run_user_aware_ppo.sh" "${ARM}" "${RUN_MODE
   +actor.reward_norm.mean_level=group \
   +actor.reward_norm.std_level=group \
   +actor.reward_norm.group_size=8 \
-  eval_enable_radix_cache=true \
+  +eval_enable_radix_cache=true \
   "sglang.mem_fraction_static=${TAU2_GRPO_SGLANG_MEM_FRAC:-0.80}" \
   "sglang.max_running_requests=${TAU2_GRPO_SGLANG_MAX_REQ:-128}" \
   "${PASSTHROUGH[@]}"
