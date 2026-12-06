@@ -878,8 +878,8 @@ def parse_step_num(ckpt_dir: Path) -> int:
     return int(m.group(1)) + 1 if m else 0
 
 
-def discover_checkpoints() -> list[dict]:
-    """Auto-discover base + past A+R + all formal Retail/User-Aware PPO checkpoints."""
+def discover_checkpoints(ckpt_prefixes: list[str] | None = None) -> list[dict]:
+    """Auto-discover base + past A+R + all formal Retail/User-Aware PPO & GRPO checkpoints."""
     ckpts: list[dict] = [
         {
             "name": "base-sft-step0",
@@ -927,15 +927,16 @@ def discover_checkpoints() -> list[dict]:
             if not ckpt_dirs:
                 continue
             prefix = ARM_ALIASES.get(arm, arm)
+            is_grpo = arm.startswith("retail-grpo-")
             for idx, cdir in enumerate(ckpt_dirs):
                 step_num = parse_step_num(cdir)
-                if step_num < 100:
+                if step_num < 100 and not is_grpo:
                     continue
                 name = f"{prefix}-step{step_num}"
-                # P0: new retail step120 + base; P1: old A+R step120; P2: step110
+                # P0: retail step120 + all retail-grpo best/latest + base; P1: old A+R step120; P2: step110
                 prio = (
                     0
-                    if (arm.startswith("retail-") and idx == 0)
+                    if (is_grpo or (arm.startswith("retail-") and idx == 0))
                     else (1 if idx == 0 else 2)
                 )
                 ckpts.append(
@@ -949,6 +950,12 @@ def discover_checkpoints() -> list[dict]:
                 )
 
     ckpts.sort(key=lambda x: (x["priority"], x["name"]))
+    if ckpt_prefixes:
+        ckpts = [
+            c
+            for c in ckpts
+            if any(c["name"].startswith(pref) for pref in ckpt_prefixes)
+        ]
     return ckpts
 
 
@@ -1076,6 +1083,8 @@ def run_tau2_cell(ckpt: dict, user_name: str, gpu_id: int, port_base: int) -> No
         f"econfig.user_llm={u['llm']}",
         f"econfig.user_llm_base_url={u['url']}",
         f"evaluation_rollout.max_concurrent_rollouts={u['concurrency']}",
+        "sglang.disable_radix_cache=false",
+        "sglang.max_running_requests=128",
         "++econfig.nl_judge_llm_args.extra_body.chat_template_kwargs.enable_thinking=false",
         *u["extra_overrides"],
     ]
@@ -1139,6 +1148,8 @@ def start_sglang_server(
     log_path: Path,
     mem_fraction: float = 0.27,
     max_running_requests: int = 64,
+    hicache_size_gb: int = 0,
+    hicache_write_policy: str = "write_back",
 ) -> subprocess.Popen:
     env = os.environ.copy()
     for k in (
@@ -1186,13 +1197,24 @@ def start_sglang_server(
         "--log-level",
         "warning",
     ]
+    if hicache_size_gb > 0:
+        cmd.extend(
+            [
+                "--enable-hierarchical-cache",
+                "--hicache-size",
+                str(hicache_size_gb),
+                "--hicache-write-policy",
+                hicache_write_policy,
+                "--enable-metrics",
+            ]
+        )
     log_path.parent.mkdir(parents=True, exist_ok=True)
     lf = open(log_path, "w")
     proc = subprocess.Popen(
         cmd, env=env, stdout=lf, stderr=subprocess.STDOUT, start_new_session=True
     )
     register_proc(proc)
-    deadline = time.time() + 240
+    deadline = time.time() + 300
     url = f"http://127.0.0.1:{port}/v1/models"
     while time.time() < deadline:
         if proc.poll() is not None:
@@ -1207,9 +1229,14 @@ def start_sglang_server(
                     lat = smoke_chat_completion(
                         f"http://127.0.0.1:{port}", ckpt["name"], "EMPTY", False
                     )
+                    hc_tag = (
+                        f", hicache={hicache_size_gb}GB/{hicache_write_policy}"
+                        if hicache_size_gb > 0
+                        else ""
+                    )
                     log(
                         f"[GPU {gpu_id}] Policy SGLang READY {ckpt['name']} "
-                        f"(:{port}, mem={mem_fraction:.2f}, bs={max_running_requests}, probe={lat:.2f}s)"
+                        f"(:{port}, mem={mem_fraction:.2f}, bs={max_running_requests}{hc_tag}, probe={lat:.2f}s)"
                     )
                     return proc
         except Exception:
@@ -1536,7 +1563,11 @@ def run_single_nb(
 
 
 def launch_colocated_policy_wave(
-    placements: list[dict], log_dir: Path, max_running_requests: int = 64
+    placements: list[dict],
+    log_dir: Path,
+    max_running_requests: int = 64,
+    hicache_size_gb: int = 0,
+    hicache_write_policy: str = "write_back",
 ) -> list[subprocess.Popen]:
     """Launch co-located 4B policy SGLang servers across policy GPUs.
 
@@ -1563,6 +1594,8 @@ def launch_colocated_policy_wave(
                 log_path,
                 mem_fraction=pl["mem_fraction"],
                 max_running_requests=max_running_requests,
+                hicache_size_gb=hicache_size_gb,
+                hicache_write_policy=hicache_write_policy,
             )
             with procs_lock:
                 procs.append(proc)
@@ -1722,10 +1755,15 @@ TAU2_FAIL_LOCK = threading.Lock()
 TAU2_FAIL_COUNTS: dict[tuple[str, str], int] = {}
 
 
-def tau2_worker_loop(gpu_id: int, worker_id: str, nb_trials: int) -> None:
+def tau2_worker_loop(
+    gpu_id: int,
+    worker_id: str,
+    nb_trials: int,
+    ckpt_prefixes: list[str] | None = None,
+) -> None:
     port_base = 21000 + gpu_id * 100
     while True:
-        ckpts = discover_checkpoints()
+        ckpts = discover_checkpoints(ckpt_prefixes=ckpt_prefixes)
         claimed = None
         claimed_path = None
         for ckpt in ckpts:
@@ -1781,9 +1819,16 @@ def run_phase_b_v2(
     extra_27b_max_bs: int,
     max_steps: int,
     nb_max_priority: int,
+    extra_27b_gpus: list[int] | None = None,
+    policy_gpus: list[int] | None = None,
+    policy_max_running: int = 64,
+    policy_hicache_gb: int = 0,
+    policy_hicache_write_policy: str = "write_back",
+    perm_27b_weight: int = 16,
+    ckpt_prefixes: list[str] | None = None,
 ) -> None:
-    """V2 Phase B: 5x 27B behind request-level LB proxy + 2 GPUs hosting up to 6 co-located 4B policies."""
-    all_ckpts = discover_checkpoints()
+    """V2 Phase B: (1+N)x 27B behind request-level LB proxy + policy GPUs hosting co-located 4B policies."""
+    all_ckpts = discover_checkpoints(ckpt_prefixes=ckpt_prefixes)
     target_ckpts = filter_nb_checkpoints(all_ckpts, max_priority=nb_max_priority)
     pending_ckpts = [c for c in target_ckpts if pending_work(c, nb_trials)[1]]
     if not pending_ckpts:
@@ -1792,45 +1837,59 @@ def run_phase_b_v2(
         )
         return
 
-    ensure_gpus_clean(
-        [2, 3, 4, 5, 6, 7], allow_kill=True, phase="Phase B V2 Pre-Flight"
+    extra_specs = (
+        [(g, 30000 + (g - 1) * 10) for g in extra_27b_gpus]
+        if extra_27b_gpus is not None
+        else list(EXTRA_27B_SPECS)
     )
+    pol_gpus = list(policy_gpus) if policy_gpus is not None else list(NB_POLICY_GPUS)
+    managed_gpus = sorted({g for g, _ in extra_specs} | set(pol_gpus))
+
+    ensure_gpus_clean(managed_gpus, allow_kill=True, phase="Phase B V2 Pre-Flight")
     perm = check_permanent_services(gw_key)
     if not all(perm.values()):
         raise RuntimeError(f"Permanent GPU 0-1 services unhealthy: {perm}")
 
-    waves = plan_policy_colocation(pending_ckpts, NB_POLICY_GPUS, NB_MAX_CKPTS_PER_GPU)
+    waves = plan_policy_colocation(pending_ckpts, pol_gpus, NB_MAX_CKPTS_PER_GPU)
     log(
         f"[Phase B V2] {len(pending_ckpts)} pending checkpoints (P0..P{nb_max_priority}) -> "
-        f"{len(waves)} wave(s) on policy GPUs {NB_POLICY_GPUS} + 5x 27B (GPU 0 + GPUs 2,3,4,5)."
+        f"{len(waves)} wave(s) on policy GPUs {pol_gpus} + {1 + len(extra_specs)}x 27B "
+        f"(GPU 0 w={perm_27b_weight} + GPUs {[g for g, _ in extra_specs]} bs={extra_27b_max_bs}, "
+        f"policy_bs={policy_max_running}, hicache={policy_hicache_gb}GB/{policy_hicache_write_policy})."
     )
 
     proxy: Local27BLBProxy | None = None
     extra_27b_procs: list[subprocess.Popen] = []
     try:
-        # Start 4x extra 27B (GPUs 2-5) in parallel
-        with ThreadPoolExecutor(max_workers=len(EXTRA_27B_SPECS)) as ex:
-            futs = {
-                ex.submit(
-                    start_extra_27b_server,
-                    g,
-                    port,
-                    OUT_ROOT / f"extra_27b_{worker_id}_gpu{g}.log",
-                    extra_27b_max_bs,
-                    0.78,
-                    65536,
-                    True,
-                ): (g, port)
-                for g, port in EXTRA_27B_SPECS
-            }
-            for fut in as_completed(futs):
-                proc, _, _ = fut.result()
-                extra_27b_procs.append(proc)
+        # Start extra 27B replicas in parallel
+        if extra_specs:
+            with ThreadPoolExecutor(max_workers=len(extra_specs)) as ex:
+                futs = {
+                    ex.submit(
+                        start_extra_27b_server,
+                        g,
+                        port,
+                        OUT_ROOT / f"extra_27b_{worker_id}_gpu{g}.log",
+                        extra_27b_max_bs,
+                        0.78,
+                        65536,
+                        True,
+                    ): (g, port)
+                    for g, port in extra_specs
+                }
+                for fut in as_completed(futs):
+                    proc, _, _ = fut.result()
+                    extra_27b_procs.append(proc)
 
         backends = [
-            {"name": "gpu0-27b", "url": LOCAL_27B_URL, "key": gw_key, "weight": 16}
+            {
+                "name": "gpu0-27b",
+                "url": LOCAL_27B_URL,
+                "key": gw_key,
+                "weight": perm_27b_weight,
+            }
         ]
-        for g, port in EXTRA_27B_SPECS:
+        for g, port in extra_specs:
             backends.append(
                 {
                     "name": f"gpu{g}-27b",
@@ -1856,7 +1915,11 @@ def run_phase_b_v2(
                 f"[Phase B V2] Wave {wave_idx}/{len(waves)} launching {len(placements)} co-located 4B policies: {wave_names}"
             )
             policy_procs = launch_colocated_policy_wave(
-                placements, OUT_ROOT / "_policy_logs", max_running_requests=64
+                placements,
+                OUT_ROOT / "_policy_logs",
+                max_running_requests=policy_max_running,
+                hicache_size_gb=policy_hicache_gb,
+                hicache_write_policy=policy_hicache_write_policy,
             )
             try:
                 jobs = interleave_wave_jobs(placements, nb_trials)
@@ -1910,7 +1973,7 @@ def run_phase_b_v2(
                     stop_process(p)
                 time.sleep(3)
                 ensure_gpus_clean(
-                    NB_POLICY_GPUS,
+                    pol_gpus,
                     allow_kill=True,
                     phase=f"Phase B Wave {wave_idx} Cleanup",
                 )
@@ -1922,9 +1985,11 @@ def run_phase_b_v2(
         stop_all_active_procs()
         time.sleep(5)
         ensure_gpus_clean(
-            [2, 3, 4, 5, 6, 7], allow_kill=True, phase="Phase B V2 Post-Teardown"
+            managed_gpus, allow_kill=True, phase="Phase B V2 Post-Teardown"
         )
-        log("[Phase B V2] All temporary servers stopped and GPUs 2-7 reclaimed.")
+        log(
+            f"[Phase B V2] All temporary servers stopped and GPUs {managed_gpus} reclaimed."
+        )
 
 
 def run_gate_v2(worker_id: str, max_steps: int, extra_27b_max_bs: int = 32) -> None:
@@ -2256,6 +2321,15 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--worker-id", default=socket.gethostname())
     ap.add_argument("--gpus", default="2,3,4,5,6,7")
+    ap.add_argument("--extra-27b-gpus", default=None)
+    ap.add_argument("--policy-gpus", default=None)
+    ap.add_argument("--perm-27b-weight", type=int, default=16)
+    ap.add_argument("--policy-max-running", type=int, default=64)
+    ap.add_argument("--policy-hicache-gb", type=int, default=0)
+    ap.add_argument("--policy-hicache-write-policy", default="write_back")
+    ap.add_argument("--tau2-conc-4b", type=int, default=None)
+    ap.add_argument("--tau2-conc-27b", type=int, default=None)
+    ap.add_argument("--ckpt-prefix", default=None)
     ap.add_argument("--nb-trials", type=int, default=1)
     ap.add_argument("--nb-conc", type=int, default=16)
     ap.add_argument("--nb-global-parallel", type=int, default=24)
@@ -2285,7 +2359,29 @@ def main() -> None:
         run_gate_v2(args.worker_id, args.max_steps, args.extra_27b_max_bs)
         return
 
-    ckpts = discover_checkpoints()
+    if args.tau2_conc_4b is not None:
+        USERS["qwen3-4b"]["concurrency"] = args.tau2_conc_4b
+        USERS["qwen35-4b"]["concurrency"] = args.tau2_conc_4b
+    if args.tau2_conc_27b is not None:
+        USERS["qwen38-27b"]["concurrency"] = args.tau2_conc_27b
+
+    ckpt_prefixes = (
+        [p.strip() for p in args.ckpt_prefix.split(",") if p.strip()]
+        if args.ckpt_prefix
+        else None
+    )
+    extra_27b_gpus = (
+        [int(x) for x in args.extra_27b_gpus.split(",") if x.strip()]
+        if args.extra_27b_gpus is not None
+        else None
+    )
+    policy_gpus = (
+        [int(x) for x in args.policy_gpus.split(",") if x.strip()]
+        if args.policy_gpus is not None
+        else None
+    )
+
+    ckpts = discover_checkpoints(ckpt_prefixes=ckpt_prefixes)
     nb_ckpts = filter_nb_checkpoints(ckpts, max_priority=args.nb_max_priority)
     log(
         f"Discovered {len(ckpts)} checkpoints (Phase B target P0..P{args.nb_max_priority}: {len(nb_ckpts)} ckpts, "
@@ -2309,7 +2405,11 @@ def main() -> None:
     )
 
     if args.dry_run:
-        waves = plan_policy_colocation(nb_ckpts, NB_POLICY_GPUS, NB_MAX_CKPTS_PER_GPU)
+        waves = plan_policy_colocation(
+            nb_ckpts,
+            policy_gpus if policy_gpus is not None else NB_POLICY_GPUS,
+            NB_MAX_CKPTS_PER_GPU,
+        )
         log(f"Dry-run Phase B V2 waves ({len(waves)}):")
         for idx, w in enumerate(waves, 1):
             log(
@@ -2336,7 +2436,7 @@ def main() -> None:
             threads = [
                 threading.Thread(
                     target=tau2_worker_loop,
-                    args=(g, args.worker_id, args.nb_trials),
+                    args=(g, args.worker_id, args.nb_trials, ckpt_prefixes),
                     daemon=False,
                 )
                 for g in gpus
@@ -2357,6 +2457,13 @@ def main() -> None:
                 extra_27b_max_bs=args.extra_27b_max_bs,
                 max_steps=args.max_steps,
                 nb_max_priority=args.nb_max_priority,
+                extra_27b_gpus=extra_27b_gpus,
+                policy_gpus=policy_gpus,
+                policy_max_running=args.policy_max_running,
+                policy_hicache_gb=args.policy_hicache_gb,
+                policy_hicache_write_policy=args.policy_hicache_write_policy,
+                perm_27b_weight=args.perm_27b_weight,
+                ckpt_prefixes=ckpt_prefixes,
             )
     finally:
         mon.stop()
