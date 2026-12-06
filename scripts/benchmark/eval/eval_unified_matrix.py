@@ -1014,9 +1014,10 @@ def is_nb_done(
         return False
     try:
         d = json.loads(p.read_text())
-        valid = _valid_nb_sims(d.get("simulations", []))
+        sims = d.get("simulations", [])
+        valid = _valid_nb_sims(sims)
         expected = len(nb_split_ids(domain)) * trials
-        return len(valid) >= expected and expected > 0
+        return len(sims) >= expected and len(valid) > 0 and expected > 0
     except Exception:
         return False
 
@@ -1579,17 +1580,18 @@ def run_single_nb(
         )
     dt = time.time() - t0
     n_sims = 0
+    n_valid = 0
     res_json = save_prefix.with_suffix(".json")
     if res_json.exists():
         try:
-            valid = _valid_nb_sims(
-                json.loads(res_json.read_text()).get("simulations", [])
-            )
-            n_sims = len(valid)
+            sims = json.loads(res_json.read_text()).get("simulations", [])
+            n_sims = len(sims)
+            n_valid = len(_valid_nb_sims(sims))
         except Exception:
             n_sims = 0
+            n_valid = 0
         expected = len(task_ids) * nb_trials
-        if proc.returncode != 0 or n_sims < expected:
+        if proc.returncode != 0 or n_sims < expected or n_valid == 0:
             try:
                 res_json.unlink()
             except FileNotFoundError:
@@ -1752,15 +1754,19 @@ def write_summary(nb_trials: int) -> None:
                     if p.exists():
                         try:
                             d = json.loads(p.read_text())
-                            valid = _valid_nb_sims(d.get("simulations", []))
-                            if len(valid) >= len(nb_split_ids(dom)) * nb_trials:
+                            sims = d.get("simulations", [])
+                            valid = _valid_nb_sims(sims)
+                            if (
+                                len(sims) >= len(nb_split_ids(dom)) * nb_trials
+                                and len(valid) > 0
+                            ):
                                 done += 1
                                 rews = [
                                     float(
                                         (s.get("reward_info") or {}).get("reward", 0.0)
                                         or 0.0
                                     )
-                                    for s in valid
+                                    for s in sims
                                 ]
                                 res[(dom, c[0])] = (
                                     sum(rews) / len(rews) if rews else 0.0
