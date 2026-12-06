@@ -1164,7 +1164,23 @@ def start_sglang_server(
     env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
     env["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
     cuda_home = QWEN38_STACK / "toolchain-nvcc130/nvidia/cu13"
+    cu13_inc = QWEN38_STACK / "venv/lib/python3.12/site-packages/nvidia/cu13/include"
+    cu13_lib = QWEN38_STACK / "venv/lib/python3.12/site-packages/nvidia/cu13/lib"
     env["CUDA_HOME"] = str(cuda_home)
+    env["NVCC_PREPEND_FLAGS"] = (
+        f"-Xcompiler -idirafter,{cu13_inc}/cccl -Xcompiler -idirafter,{cu13_inc}"
+    )
+    cuda_lib_dir = D / "_artifacts/sao/env/cuda-lib"
+    cuda_lib_dir.mkdir(parents=True, exist_ok=True)
+    libcudart_link = cuda_lib_dir / "libcudart.so"
+    if not libcudart_link.exists():
+        try:
+            libcudart_link.symlink_to(cu13_lib / "libcudart.so.13")
+        except FileExistsError:
+            pass
+    env["LIBRARY_PATH"] = (
+        f"{cuda_lib_dir}:{DRIVER_LIB_DIR}:{cu13_lib}:{env.get('LIBRARY_PATH', '')}"
+    ).rstrip(":")
     env["LD_LIBRARY_PATH"] = (
         f"{DRIVER_LIB_DIR}:{env.get('LD_LIBRARY_PATH', '')}".rstrip(":")
     )
