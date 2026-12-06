@@ -996,6 +996,16 @@ def nb_split_ids(domain: str) -> list[str]:
     return list(json.loads(sp.read_text())["test"])
 
 
+def _valid_nb_sims(sims: list[dict]) -> list[dict]:
+    """Return simulations that completed without infrastructure_error and have reward_info."""
+    return [
+        s
+        for s in sims
+        if s.get("termination_reason") != "infrastructure_error"
+        and s.get("reward_info") is not None
+    ]
+
+
 def is_nb_done(
     ckpt_name: str, user_name: str, domain: str, cond_name: str, trials: int
 ) -> bool:
@@ -1004,9 +1014,9 @@ def is_nb_done(
         return False
     try:
         d = json.loads(p.read_text())
-        sims = d.get("simulations", [])
+        valid = _valid_nb_sims(d.get("simulations", []))
         expected = len(nb_split_ids(domain)) * trials
-        return len(sims) >= expected and expected > 0
+        return len(valid) >= expected and expected > 0
     except Exception:
         return False
 
@@ -1572,9 +1582,18 @@ def run_single_nb(
     res_json = save_prefix.with_suffix(".json")
     if res_json.exists():
         try:
-            n_sims = len(json.loads(res_json.read_text()).get("simulations", []))
+            valid = _valid_nb_sims(
+                json.loads(res_json.read_text()).get("simulations", [])
+            )
+            n_sims = len(valid)
         except Exception:
             n_sims = 0
+        expected = len(task_ids) * nb_trials
+        if proc.returncode != 0 or n_sims < expected:
+            try:
+                res_json.unlink()
+            except FileNotFoundError:
+                pass
     return ckpt_name, user_name, domain, cond_name, proc.returncode, dt, n_sims
 
 
@@ -1733,15 +1752,15 @@ def write_summary(nb_trials: int) -> None:
                     if p.exists():
                         try:
                             d = json.loads(p.read_text())
-                            sims = d.get("simulations", [])
-                            if len(sims) >= len(nb_split_ids(dom)) * nb_trials:
+                            valid = _valid_nb_sims(d.get("simulations", []))
+                            if len(valid) >= len(nb_split_ids(dom)) * nb_trials:
                                 done += 1
                                 rews = [
                                     float(
                                         (s.get("reward_info") or {}).get("reward", 0.0)
                                         or 0.0
                                     )
-                                    for s in sims
+                                    for s in valid
                                 ]
                                 res[(dom, c[0])] = (
                                     sum(rews) / len(rews) if rews else 0.0
@@ -1876,6 +1895,7 @@ def run_phase_b_v2(
 
     proxy: Local27BLBProxy | None = None
     extra_27b_procs: list[subprocess.Popen] = []
+    total_fail = 0
     try:
         # Start extra 27B replicas in parallel
         if extra_specs:
@@ -1984,6 +2004,7 @@ def run_phase_b_v2(
                     f"[Phase B V2] Wave {wave_idx} DONE: ok={done_ok} fail={done_fail} "
                     f"({(time.time() - t0) / 60:.1f}m) | proxy_stats={proxy.pool.stats()}"
                 )
+                total_fail += done_fail
             finally:
                 for p in policy_procs:
                     stop_process(p)
@@ -2005,6 +2026,10 @@ def run_phase_b_v2(
         )
         log(
             f"[Phase B V2] All temporary servers stopped and GPUs {managed_gpus} reclaimed."
+        )
+    if total_fail > 0:
+        raise RuntimeError(
+            f"[Phase B V2] Completed with {total_fail} failed AgentNoiseBench run(s)"
         )
 
 
