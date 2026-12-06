@@ -1738,15 +1738,17 @@ def write_summary(nb_trials: int) -> None:
         lines.extend(
             [
                 "",
-                f"## 2. AgentNoiseBench 12-Condition Matrix — User: `{nb_u}` (Test Split: Airline 20 + Retail 40)",
+                f"## 2. AgentNoiseBench 12-Condition Matrix — User: `{nb_u}` (Test Split: Airline 20 + Retail 40, Benchmark-Native `Excl`)",
                 "",
-                "| Checkpoint | Airline Clean | Airline Tool-5 Avg | Airline User-6 Avg | Retail Clean | Retail Tool-5 Avg | Retail User-6 Avg | Done |",
-                "| --- | --- | --- | --- | --- | --- | --- | --- |",
+                "| Checkpoint | Airline Clean | Airline Tool-5 Avg | Airline User-6 Avg | Retail Clean | Retail Tool-5 Avg | Retail User-6 Avg | IE% | Done |",
+                "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
             ]
         )
         for ckpt in ckpts:
             name = ckpt["name"]
             done = 0
+            tot_sims = 0
+            ie_sims = 0
             res = {}
             for dom in NB_DOMAINS:
                 for c in NB_CONDITIONS:
@@ -1761,12 +1763,14 @@ def write_summary(nb_trials: int) -> None:
                                 and len(valid) > 0
                             ):
                                 done += 1
+                                tot_sims += len(sims)
+                                ie_sims += len(sims) - len(valid)
                                 rews = [
                                     float(
                                         (s.get("reward_info") or {}).get("reward", 0.0)
                                         or 0.0
                                     )
-                                    for s in sims
+                                    for s in valid
                                 ]
                                 res[(dom, c[0])] = (
                                     sum(rews) / len(rews) if rews else 0.0
@@ -1782,9 +1786,10 @@ def write_summary(nb_trials: int) -> None:
                     else f"{len(vs)}/{len(keys)}"
                 )
 
+            ie_str = f"{100.0 * ie_sims / tot_sims:.1f}%" if tot_sims > 0 else "-"
             lines.append(
                 f"| `{name}` | {fmt('airline', ['clean'])} | {fmt('airline', tool_names)} | {fmt('airline', user_names)} | "
-                f"{fmt('retail', ['clean'])} | {fmt('retail', tool_names)} | {fmt('retail', user_names)} | {done}/24 |"
+                f"{fmt('retail', ['clean'])} | {fmt('retail', tool_names)} | {fmt('retail', user_names)} | {ie_str} | {done}/24 |"
             )
 
     OUT_ROOT.mkdir(parents=True, exist_ok=True)
