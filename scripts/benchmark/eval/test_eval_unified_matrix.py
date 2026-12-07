@@ -305,3 +305,80 @@ def test_run_phase_b_v2_rejects_overlapping_gpus(monkeypatch):
             extra_4b_user_gpus=[3],
             policy_gpus=[4, 5],
         )
+
+
+def test_build_policy_server_cmd_qwen38_vs_areal():
+    ckpt = {"name": "w20-s80", "sglang_model": "/models/w20-s80", "parser": "qwen"}
+    cmd_0523 = ev.build_policy_server_cmd(
+        ckpt,
+        port=22040,
+        mem_fraction=0.42,
+        max_running_requests=128,
+        hicache_size_gb=96,
+        hicache_write_policy="write_back",
+        sglang_stack="qwen38",
+    )
+    assert cmd_0523[0] == ev.QWEN38_PYTHON
+    assert "--cuda-graph-max-bs-decode" in cmd_0523
+    assert "--cuda-graph-max-bs" not in cmd_0523
+    assert "--enable-hierarchical-cache" in cmd_0523
+    assert cmd_0523[cmd_0523.index("--hicache-size") + 1] == "96"
+    assert cmd_0523[cmd_0523.index("--hicache-write-policy") + 1] == "write_back"
+    assert cmd_0523[cmd_0523.index("--hicache-mem-layout") + 1] == "page_first"
+    assert cmd_0523[cmd_0523.index("--hicache-io-backend") + 1] == "kernel"
+
+    cmd_areal = ev.build_policy_server_cmd(
+        ckpt,
+        port=22040,
+        mem_fraction=0.42,
+        max_running_requests=128,
+        hicache_size_gb=0,
+        sglang_stack="areal",
+    )
+    assert cmd_areal[0] == ev.PYTHON
+    assert "--cuda-graph-max-bs" in cmd_areal
+    assert "--enable-hierarchical-cache" not in cmd_areal
+
+
+def test_prefix_affinity_pins_multiturn_episode_and_spills_on_overload():
+    turn1 = {
+        "model": "Qwen/Qwen3.8-27B-FP8",
+        "messages": [
+            {"role": "system", "content": "Task 42: return sweater"},
+            {"role": "user", "content": "Hi, how can I help?"},
+        ],
+    }
+    turn3 = {
+        "model": "Qwen/Qwen3.8-27B-FP8",
+        "messages": [
+            {"role": "system", "content": "Task 42: return sweater"},
+            {"role": "user", "content": "Hi, how can I help?"},
+            {"role": "assistant", "content": "I want to return order #123"},
+            {"role": "user", "content": "What is your email?"},
+        ],
+    }
+    k1 = ev.extract_prefix_affinity_key(turn1)
+    k3 = ev.extract_prefix_affinity_key(turn3)
+    assert k1 is not None and k1 == k3
+
+    pool = ev.WeightedBackendPool(
+        [
+            {"name": "gpu0", "url": "http://127.0.0.1:23000", "weight": 32},
+            {"name": "gpu2", "url": "http://127.0.0.1:30010", "weight": 32},
+        ],
+        affinity_slack=0.25,
+    )
+    ep1 = pool.acquire(affinity_key=k1)
+    pool.release(ep1)
+    ep2 = pool.acquire(affinity_key=k3)
+    assert ep2["name"] == ep1["name"]
+    pool.release(ep2)
+
+    # Overload preferred backend (calls 1..9 keep inflight <= 8/32 = 0.25; call 10 sees 9/32 > 0.25 -> spills over)
+    held = [pool.acquire(affinity_key=k1) for _ in range(10)]
+    assert all(ep["name"] == ep1["name"] for ep in held[:9])
+    assert held[9]["name"] != ep1["name"]
+    for ep in held:
+        pool.release(ep)
+    stats = {s["name"]: s for s in pool.stats()}
+    assert stats[ep1["name"]]["affinity_hits"] >= 2

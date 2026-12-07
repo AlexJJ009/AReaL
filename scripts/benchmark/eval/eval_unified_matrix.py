@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import http.client
 import json
 import os
@@ -577,13 +578,40 @@ def rewrite_chat_payload(
     return out
 
 
-class WeightedBackendPool:
-    """Thread-safe request-level least-loaded weighted router across N 27B backends."""
+def extract_prefix_affinity_key(body: dict) -> str | None:
+    """Derive a stable per-episode prefix-affinity key from chat-completion messages.
 
-    def __init__(self, backends: list[dict]) -> None:
+    In τ²-bench and AgentNoiseBench, messages[0] holds the per-task system/user_scenario
+    prompt and messages[1] holds the opening turn. Hashing (model, messages[:2]) pins all
+    subsequent turns of an episode to the same backend GPU (maximizing L1/L2 RadixCache
+    reuse), while spreading distinct tasks and single-turn judge calls evenly.
+    """
+    msgs = body.get("messages")
+    if not isinstance(msgs, list) or not msgs:
+        return None
+    parts = [str(body.get("model") or "")]
+    for m in msgs[:2]:
+        if isinstance(m, dict):
+            role = str(m.get("role") or "")
+            content = m.get("content")
+            if isinstance(content, list):
+                content_str = json.dumps(content, sort_keys=True, ensure_ascii=False)[
+                    :1024
+                ]
+            else:
+                content_str = str(content or "")[:1024]
+            parts.append(f"{role}:{content_str}")
+    return "|".join(parts)
+
+
+class WeightedBackendPool:
+    """Thread-safe weighted router with bounded-load prefix affinity across N backends."""
+
+    def __init__(self, backends: list[dict], affinity_slack: float = 0.25) -> None:
         if not backends:
             raise ValueError("WeightedBackendPool requires at least one backend")
         self._lock = threading.Lock()
+        self._affinity_slack = affinity_slack
         self._backends: list[dict] = []
         for b in backends:
             parsed = urllib.parse.urlparse(b["url"])
@@ -597,18 +625,23 @@ class WeightedBackendPool:
                     "weight": max(int(b.get("weight", 1)), 1),
                     "inflight": 0,
                     "requests": 0,
+                    "affinity_hits": 0,
                     "errors": 0,
                     "total_latency": 0.0,
                     "completion_tokens": 0,
                 }
             )
 
-    def acquire(self, exclude_name: str | None = None) -> dict:
+    def acquire(
+        self,
+        exclude_name: str | None = None,
+        affinity_key: str | None = None,
+    ) -> dict:
         with self._lock:
             cands = [
                 b for b in self._backends if b["name"] != exclude_name
             ] or self._backends
-            ep = min(
+            min_ep = min(
                 cands,
                 key=lambda b: (
                     b["inflight"] / b["weight"],
@@ -616,6 +649,26 @@ class WeightedBackendPool:
                     b["requests"],
                 ),
             )
+            ep = min_ep
+            if affinity_key is not None and len(cands) > 1:
+                digest = hashlib.blake2b(
+                    affinity_key.encode("utf-8", errors="ignore"), digest_size=8
+                ).digest()
+                h = int.from_bytes(digest, "big")
+                total_w = sum(b["weight"] for b in cands)
+                slot = h % total_w
+                acc = 0
+                pref = cands[0]
+                for b in cands:
+                    acc += b["weight"]
+                    if slot < acc:
+                        pref = b
+                        break
+                min_load = min_ep["inflight"] / min_ep["weight"]
+                pref_load = pref["inflight"] / pref["weight"]
+                if pref_load <= min_load + self._affinity_slack:
+                    ep = pref
+                    ep["affinity_hits"] += 1
             ep["inflight"] += 1
             return ep
 
@@ -645,6 +698,7 @@ class WeightedBackendPool:
                         "weight": b["weight"],
                         "inflight": b["inflight"],
                         "requests": reqs,
+                        "affinity_hits": b["affinity_hits"],
                         "errors": b["errors"],
                         "avg_latency_s": (b["total_latency"] / reqs) if reqs else 0.0,
                         "avg_comp_tokens": (b["completion_tokens"] / reqs)
@@ -744,10 +798,12 @@ class Local27BLBProxy:
                 clen = int(self.headers.get("Content-Length", "0"))
                 raw_body = self.rfile.read(clen) if clen > 0 else b""
                 out_body = raw_body
+                affinity_key: str | None = None
                 if self.path.rstrip("/").endswith("/chat/completions") and raw_body:
                     try:
                         parsed = json.loads(raw_body.decode("utf-8"))
                         if isinstance(parsed, dict):
+                            affinity_key = extract_prefix_affinity_key(parsed)
                             rewritten = rewrite_chat_payload(
                                 parsed,
                                 force_disable_thinking=proxy.force_disable_thinking,
@@ -761,7 +817,10 @@ class Local27BLBProxy:
                 last_exc: Exception | None = None
                 excluded: str | None = None
                 for _attempt in range(2):
-                    ep = proxy.pool.acquire(exclude_name=excluded)
+                    ep = proxy.pool.acquire(
+                        exclude_name=excluded,
+                        affinity_key=affinity_key if excluded is None else None,
+                    )
                     t0 = time.time()
                     err = False
                     comp_toks = 0
@@ -1180,53 +1239,73 @@ def smoke_chat_completion(
     return time.time() - t0
 
 
-def start_sglang_server(
+def build_policy_server_cmd(
     ckpt: dict,
-    gpu_id: int,
     port: int,
-    log_path: Path,
     mem_fraction: float = 0.27,
     max_running_requests: int = 64,
     hicache_size_gb: int = 0,
     hicache_write_policy: str = "write_back",
-) -> subprocess.Popen:
-    env = os.environ.copy()
-    for k in (
-        "HTTP_PROXY",
-        "HTTPS_PROXY",
-        "ALL_PROXY",
-        "http_proxy",
-        "https_proxy",
-        "all_proxy",
-    ):
-        env.pop(k, None)
-    env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
-    env["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
-    cuda_home = QWEN38_STACK / "toolchain-nvcc130/nvidia/cu13"
-    cu13_inc = QWEN38_STACK / "venv/lib/python3.12/site-packages/nvidia/cu13/include"
-    cu13_lib = QWEN38_STACK / "venv/lib/python3.12/site-packages/nvidia/cu13/lib"
-    env["CUDA_HOME"] = str(cuda_home)
-    env["NVCC_PREPEND_FLAGS"] = (
-        f"-Xcompiler -idirafter,{cu13_inc}/cccl -Xcompiler -idirafter,{cu13_inc}"
-    )
-    cuda_lib_dir = D / "_artifacts/sao/env/cuda-lib"
-    cuda_lib_dir.mkdir(parents=True, exist_ok=True)
-    libcudart_link = cuda_lib_dir / "libcudart.so"
-    if not libcudart_link.exists():
-        try:
-            libcudart_link.symlink_to(cu13_lib / "libcudart.so.13")
-        except FileExistsError:
-            pass
-    env["LIBRARY_PATH"] = (
-        f"{cuda_lib_dir}:{DRIVER_LIB_DIR}:{cu13_lib}:{env.get('LIBRARY_PATH', '')}"
-    ).rstrip(":")
-    env["LD_LIBRARY_PATH"] = (
-        f"{DRIVER_LIB_DIR}:{env.get('LD_LIBRARY_PATH', '')}".rstrip(":")
-    )
-    env["PATH"] = f"{REPO / '.venv/bin'}:{cuda_home / 'bin'}:{env.get('PATH', '')}"
-    env["HF_HUB_CACHE"] = str(D / "_artifacts/sao/env/hf/hub")
-    env["HF_HUB_OFFLINE"] = "1"
-    env["TRANSFORMERS_OFFLINE"] = "1"
+    sglang_stack: str = "qwen38",
+) -> list[str]:
+    """Build the `sglang.launch_server` command for an offline frozen 4B policy server.
+
+    `sglang_stack="qwen38"` uses SGLang 0.5.23 (Rust UnifiedRadixCache + stable
+    HiCache + native FA3 decode); `"areal"` falls back to AReaL's 0.5.10.post1 venv.
+    """
+    if sglang_stack not in ("qwen38", "areal"):
+        raise ValueError(f"Unsupported policy SGLang stack: {sglang_stack!r}")
+    if sglang_stack == "qwen38":
+        cmd = [
+            QWEN38_PYTHON,
+            "-m",
+            "sglang.launch_server",
+            "--model-path",
+            ckpt["sglang_model"],
+            "--served-model-name",
+            ckpt["name"],
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--tp-size",
+            "1",
+            "--dp-size",
+            "1",
+            "--tool-call-parser",
+            ckpt["parser"],
+            "--dtype",
+            "bfloat16",
+            "--kv-cache-dtype",
+            "auto",
+            "--mem-fraction-static",
+            f"{mem_fraction:.2f}",
+            "--max-running-requests",
+            str(max_running_requests),
+            "--cuda-graph-max-bs-decode",
+            str(max_running_requests),
+            "--context-length",
+            "32768",
+            "--log-level",
+            "warning",
+        ]
+        if hicache_size_gb > 0:
+            cmd.extend(
+                [
+                    "--enable-hierarchical-cache",
+                    "--hicache-size",
+                    str(hicache_size_gb),
+                    "--hicache-write-policy",
+                    hicache_write_policy,
+                    "--hicache-io-backend",
+                    "kernel",
+                    "--hicache-mem-layout",
+                    "page_first",
+                    "--enable-metrics",
+                ]
+            )
+        return cmd
+
     cmd = [
         PYTHON,
         "-m",
@@ -1263,20 +1342,87 @@ def start_sglang_server(
                 "--enable-metrics",
             ]
         )
+    return cmd
+
+
+def start_sglang_server(
+    ckpt: dict,
+    gpu_id: int,
+    port: int,
+    log_path: Path,
+    mem_fraction: float = 0.27,
+    max_running_requests: int = 64,
+    hicache_size_gb: int = 0,
+    hicache_write_policy: str = "write_back",
+    sglang_stack: str = "qwen38",
+) -> subprocess.Popen:
+    if sglang_stack == "qwen38":
+        env = build_qwen38_env(gpu_id)
+        env["HF_HUB_CACHE"] = str(D / "_artifacts/sao/env/hf/hub")
+    else:
+        env = os.environ.copy()
+        for k in (
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        ):
+            env.pop(k, None)
+        env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+        env["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
+        cuda_home = QWEN38_STACK / "toolchain-nvcc130/nvidia/cu13"
+        cu13_inc = (
+            QWEN38_STACK / "venv/lib/python3.12/site-packages/nvidia/cu13/include"
+        )
+        cu13_lib = QWEN38_STACK / "venv/lib/python3.12/site-packages/nvidia/cu13/lib"
+        env["CUDA_HOME"] = str(cuda_home)
+        env["NVCC_PREPEND_FLAGS"] = (
+            f"-Xcompiler -idirafter,{cu13_inc}/cccl -Xcompiler -idirafter,{cu13_inc}"
+        )
+        cuda_lib_dir = D / "_artifacts/sao/env/cuda-lib"
+        cuda_lib_dir.mkdir(parents=True, exist_ok=True)
+        libcudart_link = cuda_lib_dir / "libcudart.so"
+        if not libcudart_link.exists():
+            try:
+                libcudart_link.symlink_to(cu13_lib / "libcudart.so.13")
+            except FileExistsError:
+                pass
+        env["LIBRARY_PATH"] = (
+            f"{cuda_lib_dir}:{DRIVER_LIB_DIR}:{cu13_lib}:{env.get('LIBRARY_PATH', '')}"
+        ).rstrip(":")
+        env["LD_LIBRARY_PATH"] = (
+            f"{DRIVER_LIB_DIR}:{env.get('LD_LIBRARY_PATH', '')}"
+        ).rstrip(":")
+        env["PATH"] = f"{REPO / '.venv/bin'}:{cuda_home / 'bin'}:{env.get('PATH', '')}"
+        env["HF_HUB_CACHE"] = str(D / "_artifacts/sao/env/hf/hub")
+        env["HF_HUB_OFFLINE"] = "1"
+        env["TRANSFORMERS_OFFLINE"] = "1"
+
+    cmd = build_policy_server_cmd(
+        ckpt=ckpt,
+        port=port,
+        mem_fraction=mem_fraction,
+        max_running_requests=max_running_requests,
+        hicache_size_gb=hicache_size_gb,
+        hicache_write_policy=hicache_write_policy,
+        sglang_stack=sglang_stack,
+    )
     log_path.parent.mkdir(parents=True, exist_ok=True)
     lf = open(log_path, "w")
     proc = subprocess.Popen(
         cmd, env=env, stdout=lf, stderr=subprocess.STDOUT, start_new_session=True
     )
     register_proc(proc)
-    deadline = time.time() + 300
+    deadline = time.time() + (480 if hicache_size_gb > 0 else 300)
     url = f"http://127.0.0.1:{port}/v1/models"
     while time.time() < deadline:
         if proc.poll() is not None:
             lf.close()
             unregister_proc(proc)
             raise RuntimeError(
-                f"Policy SGLang on GPU {gpu_id} (:{port}) exited early rc={proc.returncode}, see {log_path}"
+                f"Policy SGLang ({sglang_stack}) on GPU {gpu_id} (:{port}) exited early rc={proc.returncode}, see {log_path}"
             )
         try:
             with urllib.request.urlopen(url, timeout=2) as resp:
@@ -1290,7 +1436,7 @@ def start_sglang_server(
                         else ""
                     )
                     log(
-                        f"[GPU {gpu_id}] Policy SGLang READY {ckpt['name']} "
+                        f"[GPU {gpu_id}] Policy SGLang READY ({sglang_stack}) {ckpt['name']} "
                         f"(:{port}, mem={mem_fraction:.2f}, bs={max_running_requests}{hc_tag}, probe={lat:.2f}s)"
                     )
                     return proc
@@ -1299,7 +1445,7 @@ def start_sglang_server(
     stop_process(proc)
     lf.close()
     raise RuntimeError(
-        f"Policy SGLang health timeout on GPU {gpu_id} (:{port}), see {log_path}"
+        f"Policy SGLang ({sglang_stack}) health timeout on GPU {gpu_id} (:{port}), see {log_path}"
     )
 
 
@@ -1792,6 +1938,7 @@ def launch_colocated_policy_wave(
     max_running_requests: int = 64,
     hicache_size_gb: int = 0,
     hicache_write_policy: str = "write_back",
+    sglang_stack: str = "qwen38",
 ) -> list[subprocess.Popen]:
     """Launch co-located 4B policy SGLang servers across policy GPUs.
 
@@ -1820,6 +1967,7 @@ def launch_colocated_policy_wave(
                 max_running_requests=max_running_requests,
                 hicache_size_gb=hicache_size_gb,
                 hicache_write_policy=hicache_write_policy,
+                sglang_stack=sglang_stack,
             )
             with procs_lock:
                 procs.append(proc)
@@ -2083,6 +2231,7 @@ def run_phase_b_v2(
     policy_max_running: int = 64,
     policy_hicache_gb: int = 0,
     policy_hicache_write_policy: str = "write_back",
+    policy_sglang_stack: str = "qwen38",
     perm_27b_weight: int = 16,
     ckpt_prefixes: list[str] | None = None,
 ) -> None:
@@ -2128,7 +2277,8 @@ def run_phase_b_v2(
         f"{len(waves)} wave(s) on policy GPUs {pol_gpus} + {1 + len(extra_specs)}x 27B "
         f"(GPU 0 w={perm_27b_weight} + GPUs {[g for g, _ in extra_specs]} bs={extra_27b_max_bs}) + "
         f"{1 + len(extra_4b_gpus)}x 4B-users (GPU 1 + GPUs {extra_4b_gpus} bs={extra_4b_user_max_bs}), "
-        f"policy_bs={policy_max_running}, hicache={policy_hicache_gb}GB/{policy_hicache_write_policy}."
+        f"policy_stack={policy_sglang_stack}, policy_bs={policy_max_running}, "
+        f"hicache={policy_hicache_gb}GB/{policy_hicache_write_policy}."
     )
 
     proxy: Local27BLBProxy | None = None
@@ -2281,6 +2431,7 @@ def run_phase_b_v2(
                 max_running_requests=policy_max_running,
                 hicache_size_gb=policy_hicache_gb,
                 hicache_write_policy=policy_hicache_write_policy,
+                sglang_stack=policy_sglang_stack,
             )
             try:
                 jobs = interleave_wave_jobs(placements, nb_trials)
@@ -2713,6 +2864,9 @@ def main() -> None:
     ap.add_argument("--policy-max-running", type=int, default=64)
     ap.add_argument("--policy-hicache-gb", type=int, default=0)
     ap.add_argument("--policy-hicache-write-policy", default="write_back")
+    ap.add_argument(
+        "--policy-sglang-stack", choices=("qwen38", "areal"), default="qwen38"
+    )
     ap.add_argument("--tau2-conc-4b", type=int, default=None)
     ap.add_argument("--tau2-conc-27b", type=int, default=None)
     ap.add_argument("--ckpt-prefix", default=None)
@@ -2810,7 +2964,8 @@ def main() -> None:
         )
         log(
             f"Dry-run Phase B V2 topology: extra_27b={eff_27b}, extra_4b_users={eff_4b}, "
-            f"policy_gpus={eff_pol}, waves={len(waves)}"
+            f"policy_gpus={eff_pol}, policy_stack={args.policy_sglang_stack}, "
+            f"policy_hicache={args.policy_hicache_gb}GB/{args.policy_hicache_write_policy}, waves={len(waves)}"
         )
         for idx, w in enumerate(waves, 1):
             log(
@@ -2874,6 +3029,7 @@ def main() -> None:
                 policy_max_running=args.policy_max_running,
                 policy_hicache_gb=args.policy_hicache_gb,
                 policy_hicache_write_policy=args.policy_hicache_write_policy,
+                policy_sglang_stack=args.policy_sglang_stack,
                 perm_27b_weight=args.perm_27b_weight,
                 ckpt_prefixes=ckpt_prefixes,
             )
