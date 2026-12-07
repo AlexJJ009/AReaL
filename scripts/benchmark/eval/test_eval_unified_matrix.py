@@ -195,3 +195,113 @@ def test_resolve_nb_output_paths_separates_ms50_and_ms200():
     )
     assert nb_custom == ev.OUT_ROOT / "noisebench-custom"
     assert sum_custom == ev.OUT_ROOT / "CUSTOM.md"
+
+
+def test_interleave_wave_jobs_cross_user_and_lpt_order(monkeypatch):
+    monkeypatch.setattr(ev, "is_tau2_done", lambda *args, **kwargs: True)
+    monkeypatch.setattr(ev, "is_nb_done", lambda *args, **kwargs: False)
+    placements = [
+        {"ckpt": {"name": "c0"}, "gpu": 4, "slot": 0, "port": 22040},
+        {"ckpt": {"name": "c1"}, "gpu": 5, "slot": 0, "port": 22050},
+    ]
+    jobs = ev.interleave_wave_jobs(placements, nb_trials=1)
+    assert len(jobs) == 2 * 3 * 2 * len(ev.NB_CONDITIONS)
+
+    # First 6 jobs: all 3 users x both checkpoints, all starting with slowest retail/user_cognition
+    first6 = [(pl["ckpt"]["name"], u, dom, cond[0]) for pl, u, dom, cond in jobs[:6]]
+    assert first6 == [
+        ("c0", "qwen38-27b", "retail", "user_cognition"),
+        ("c0", "qwen35-4b", "retail", "user_cognition"),
+        ("c0", "qwen3-4b", "retail", "user_cognition"),
+        ("c1", "qwen38-27b", "retail", "user_cognition"),
+        ("c1", "qwen35-4b", "retail", "user_cognition"),
+        ("c1", "qwen3-4b", "retail", "user_cognition"),
+    ]
+    # Next 6 jobs: retail/user_boundary across all 3 users x both checkpoints
+    next6 = [(dom, cond[0]) for _, _, dom, cond in jobs[6:12]]
+    assert all(x == ("retail", "user_boundary") for x in next6)
+    # Last 6 jobs: fastest airline/clean
+    last6 = [(dom, cond[0]) for _, _, dom, cond in jobs[-6:]]
+    assert all(x == ("airline", "clean") for x in last6)
+
+
+def test_write_nb_models_yaml_supports_4b_proxy_endpoints(tmp_path):
+    default_cfg = tmp_path / "default.yaml"
+    ev.write_nb_models_yaml(
+        default_cfg, "ckpt-a", 22040, "http://127.0.0.1:30099", "GW_SECRET"
+    )
+    txt = default_cfg.read_text()
+    assert f"base_url: {ev.LOCAL_35_4B_URL}/v1/chat/completions" in txt
+    assert f"base_url: {ev.LOCAL_3_4B_URL}/v1/chat/completions" in txt
+    assert 'Authorization: "Bearer GW_SECRET"' in txt
+
+    proxy_cfg = tmp_path / "proxy.yaml"
+    ev.write_nb_models_yaml(
+        proxy_cfg,
+        "ckpt-a",
+        22040,
+        "http://127.0.0.1:30099",
+        "GW_SECRET",
+        user_35_4b_url="http://127.0.0.1:30098",
+        user_3_4b_url="http://127.0.0.1:30097",
+        user_35_4b_key="EMPTY",
+        user_3_4b_key="EMPTY",
+    )
+    ptxt = proxy_cfg.read_text()
+    assert "base_url: http://127.0.0.1:30098/v1/chat/completions" in ptxt
+    assert "base_url: http://127.0.0.1:30097/v1/chat/completions" in ptxt
+    assert "GW_SECRET" not in ptxt
+
+
+def test_discover_checkpoints_includes_w20_best_and_latest(tmp_path, monkeypatch):
+    study = tmp_path / "ppo-runs/user-aware-ppo"
+    for rel in (
+        "retail-m2-uacritic-highsr-w20/checkpoints/root/exp/run/default/epoch15epochstep4globalstep79",
+        "retail-m2-uacritic-highsr-w20/checkpoints/root/exp/run/default/epoch23epochstep4globalstep119",
+        "retail-plain-ppo/checkpoints/root/exp/run/default/epoch15epochstep4globalstep79",
+        "retail-plain-ppo/checkpoints/root/exp/run/default/epoch23epochstep4globalstep119",
+    ):
+        d = study / rel
+        d.mkdir(parents=True)
+        (d / "config.json").write_text("{}")
+
+    monkeypatch.setattr(ev, "D", tmp_path)
+    ckpts = {
+        c["name"]: c
+        for c in ev.discover_checkpoints(
+            ckpt_prefixes=["retail-m2-uacritic-highsr-w20", "retail-plain-ppo"]
+        )
+    }
+    assert "retail-m2-uacritic-highsr-w20-step80" in ckpts
+    assert "retail-m2-uacritic-highsr-w20-step120" in ckpts
+    assert ckpts["retail-m2-uacritic-highsr-w20-step80"]["priority"] == 0
+    assert ckpts["retail-m2-uacritic-highsr-w20-step120"]["priority"] == 0
+    assert "retail-plain-ppo-step80" not in ckpts
+    assert "retail-plain-ppo-step120" in ckpts
+
+
+def test_run_phase_b_v2_rejects_overlapping_gpus(monkeypatch):
+    monkeypatch.setattr(
+        ev,
+        "discover_checkpoints",
+        lambda ckpt_prefixes=None: [{"name": "c0", "priority": 0}],
+    )
+    monkeypatch.setattr(
+        ev,
+        "pending_work",
+        lambda ckpt, nb_trials: ([], [("qwen38-27b", "retail", ev.NB_CONDITIONS[0])]),
+    )
+    with pytest.raises(ValueError, match="Overlapping GPU assignments"):
+        ev.run_phase_b_v2(
+            worker_id="w",
+            gw_key="k",
+            nb_trials=1,
+            nb_conc=40,
+            nb_global_parallel=18,
+            extra_27b_max_bs=32,
+            max_steps=200,
+            nb_max_priority=1,
+            extra_27b_gpus=[2, 3],
+            extra_4b_user_gpus=[3],
+            policy_gpus=[4, 5],
+        )

@@ -102,6 +102,12 @@ LOCAL_35_4B_URL = "http://127.0.0.1:23002"
 LOCAL_27B_MODEL = "Qwen/Qwen3.8-27B-FP8"
 LOCAL_3_4B_MODEL = "Qwen/Qwen3-4B-Instruct-2507"
 LOCAL_35_4B_MODEL = "Qwen/Qwen3.5-4B"
+LOCAL_3_4B_MODEL_PATH = os.environ.get(
+    "LOCAL_3_4B_MODEL_PATH", str(D / "models/Qwen3-4B-Instruct-2507")
+)
+LOCAL_35_4B_MODEL_PATH = os.environ.get(
+    "LOCAL_35_4B_MODEL_PATH", str(D / "models/Qwen3.5-4B")
+)
 
 # Qwen3.8-27B serving stack (mirrors /root/phai-dev/bin/sglang-serve/serve.env & launch.sh)
 QWEN38_STACK = Path("/root/phai-data/zjy/sglang-qwen38")
@@ -124,6 +130,8 @@ EXTRA_27B_SPECS = [
 ]
 NB_POLICY_GPUS = [6, 7]
 NB_MAX_CKPTS_PER_GPU = 3
+PROXY_3_4B_PORT = 30097
+PROXY_35_4B_PORT = 30098
 PROXY_27B_PORT = 30099
 PROTECTED_GPUS = {0, 1}
 CLEAN_VRAM_LIMIT_MIB = 1000
@@ -174,6 +182,26 @@ NB_CONDITIONS = [
     ("user_boundary", "others", "boundary", 1),
     ("user_cognition", "others", "cognition", 1),
 ]
+# Longest-Processing-Time-First (LPT) ordering measured on ms200:
+# retail (40 tasks) before airline (20 tasks), slowest stragglers (20-40 min) first.
+NB_DOMAIN_LPT_RANK = {
+    "retail": 0,
+    "airline": 1,
+}
+NB_COND_LPT_RANK = {
+    "user_cognition": 0,
+    "user_boundary": 1,
+    "tool_redundant": 2,
+    "user_topic_shift": 3,
+    "tool_induce": 4,
+    "tool_incomplete": 5,
+    "user_redundancy": 6,
+    "user_ambiguity": 7,
+    "user_conflict": 8,
+    "tool_wrong": 9,
+    "tool_fault": 10,
+    "clean": 11,
+}
 
 ARM_ALIASES = {
     "a1-single-27b-ppo": "a1",
@@ -927,16 +955,16 @@ def discover_checkpoints(ckpt_prefixes: list[str] | None = None) -> list[dict]:
             if not ckpt_dirs:
                 continue
             prefix = ARM_ALIASES.get(arm, arm)
-            is_grpo = arm.startswith("retail-grpo-")
+            is_best_latest = arm.startswith("retail-grpo-") or arm.endswith("-w20")
             for idx, cdir in enumerate(ckpt_dirs):
                 step_num = parse_step_num(cdir)
-                if step_num < 100 and not is_grpo:
+                if step_num < 100 and not is_best_latest:
                     continue
                 name = f"{prefix}-step{step_num}"
-                # P0: retail step120 + all retail-grpo best/latest + base; P1: old A+R step120; P2: step110
+                # P0: retail step120 + all retail-grpo/-w20 best & latest + base; P1: old A+R step120; P2: step110
                 prio = (
                     0
-                    if (is_grpo or (arm.startswith("retail-") and idx == 0))
+                    if (is_best_latest or (arm.startswith("retail-") and idx == 0))
                     else (1 if idx == 0 else 2)
                 )
                 ckpts.append(
@@ -1425,13 +1453,158 @@ def start_extra_27b_server(
     )
 
 
+def _start_extra_4b_user_server(
+    gpu_id: int,
+    port: int,
+    model_path: str,
+    served_name: str,
+    tool_parser: str,
+    reasoning_parser: str | None,
+    disable_thinking_probe: bool,
+    log_path: Path,
+    max_bs: int = 128,
+    mem_fraction: float = 0.44,
+    context_length: int = 65536,
+) -> subprocess.Popen:
+    """Launch a temporary 4B user-simulator SGLang replica using the Qwen3.8 stack."""
+    env = build_qwen38_env(gpu_id)
+    cmd = [
+        QWEN38_PYTHON,
+        "-m",
+        "sglang.launch_server",
+        "--model-path",
+        model_path,
+        "--served-model-name",
+        served_name,
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(port),
+        "--tp-size",
+        "1",
+        "--dp-size",
+        "1",
+        "--context-length",
+        str(context_length),
+        "--tool-call-parser",
+        tool_parser,
+        "--dtype",
+        "bfloat16",
+        "--kv-cache-dtype",
+        "auto",
+        "--mem-fraction-static",
+        str(mem_fraction),
+        "--max-running-requests",
+        str(max_bs),
+        "--cuda-graph-max-bs-decode",
+        str(max_bs),
+        "--log-level",
+        "warning",
+    ]
+    if reasoning_parser:
+        cmd.extend(["--reasoning-parser", reasoning_parser])
+
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    lf = open(log_path, "w")
+    t0 = time.time()
+    proc = subprocess.Popen(
+        cmd, env=env, stdout=lf, stderr=subprocess.STDOUT, start_new_session=True
+    )
+    register_proc(proc)
+    deadline = time.time() + 300
+    url = f"http://127.0.0.1:{port}/v1/models"
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            lf.close()
+            unregister_proc(proc)
+            raise RuntimeError(
+                f"Extra 4B user {served_name} on GPU {gpu_id} exited early rc={proc.returncode}, see {log_path}"
+            )
+        try:
+            with urllib.request.urlopen(url, timeout=2) as resp:
+                if resp.status == 200:
+                    lat = smoke_chat_completion(
+                        f"http://127.0.0.1:{port}",
+                        served_name,
+                        "EMPTY",
+                        disable_thinking_probe,
+                    )
+                    dt = time.time() - t0
+                    by_idx = {r["index"]: r for r in query_gpu_stats()}
+                    vram = by_idx.get(gpu_id, {}).get("mem_used", -1)
+                    log(
+                        f"[Phase B] Extra 4B user READY {served_name} on GPU {gpu_id} "
+                        f"(:{port}, mem={mem_fraction:.2f}, bs={max_bs}, startup={dt:.1f}s, probe={lat:.2f}s, vram={vram}MiB)"
+                    )
+                    return proc
+        except Exception:
+            time.sleep(2)
+    stop_process(proc)
+    lf.close()
+    raise RuntimeError(
+        f"Extra 4B user {served_name} health timeout on GPU {gpu_id} (:{port}), see {log_path}"
+    )
+
+
+def start_extra_4b_user_pair(
+    gpu_id: int,
+    log_dir: Path,
+    worker_id: str,
+    max_bs: int = 128,
+    mem_fraction: float = 0.44,
+    context_length: int = 65536,
+) -> tuple[subprocess.Popen, int, subprocess.Popen, int]:
+    """Launch co-located Qwen3-4B + Qwen3.5-4B user replicas sequentially on one H200 GPU."""
+    port_3_4b = 30100 + gpu_id * 10 + 1
+    port_35_4b = 30100 + gpu_id * 10 + 2
+    proc_3_4b = _start_extra_4b_user_server(
+        gpu_id=gpu_id,
+        port=port_3_4b,
+        model_path=LOCAL_3_4B_MODEL_PATH,
+        served_name=LOCAL_3_4B_MODEL,
+        tool_parser="qwen",
+        reasoning_parser=None,
+        disable_thinking_probe=False,
+        log_path=log_dir / f"extra_qwen3_4b_{worker_id}_gpu{gpu_id}.log",
+        max_bs=max_bs,
+        mem_fraction=mem_fraction,
+        context_length=context_length,
+    )
+    try:
+        proc_35_4b = _start_extra_4b_user_server(
+            gpu_id=gpu_id,
+            port=port_35_4b,
+            model_path=LOCAL_35_4B_MODEL_PATH,
+            served_name=LOCAL_35_4B_MODEL,
+            tool_parser="qwen3_coder",
+            reasoning_parser="qwen3",
+            disable_thinking_probe=True,
+            log_path=log_dir / f"extra_qwen35_4b_{worker_id}_gpu{gpu_id}.log",
+            max_bs=max_bs,
+            mem_fraction=mem_fraction,
+            context_length=context_length,
+        )
+    except Exception:
+        stop_process(proc_3_4b)
+        raise
+    return proc_3_4b, port_3_4b, proc_35_4b, port_35_4b
+
+
 def write_nb_models_yaml(
     cfg_path: Path,
     ckpt_name: str,
     policy_port: int,
     proxy_27b_url: str,
     gw_key: str,
+    user_35_4b_url: str | None = None,
+    user_3_4b_url: str | None = None,
+    user_35_4b_key: str | None = None,
+    user_3_4b_key: str | None = None,
 ) -> None:
+    u35_url = (user_35_4b_url or LOCAL_35_4B_URL).rstrip("/")
+    u3_url = (user_3_4b_url or LOCAL_3_4B_URL).rstrip("/")
+    u35_key = gw_key if user_35_4b_key is None else user_35_4b_key
+    u3_key = gw_key if user_3_4b_key is None else user_3_4b_key
     content = f"""default:
   temperature: 0.0
   max_input_tokens: 32768
@@ -1457,19 +1630,19 @@ models:
 
   - name: user_qwen35_4b
     model: {LOCAL_35_4B_MODEL}
-    base_url: {LOCAL_35_4B_URL}/v1/chat/completions
+    base_url: {u35_url}/v1/chat/completions
     max_tokens: 4096
     chat_template_kwargs:
       enable_thinking: false
     headers:
-      Authorization: "Bearer {gw_key}"
+      Authorization: "Bearer {u35_key}"
 
   - name: user_qwen3_4b
     model: {LOCAL_3_4B_MODEL}
-    base_url: {LOCAL_3_4B_URL}/v1/chat/completions
+    base_url: {u3_url}/v1/chat/completions
     max_tokens: 4096
     headers:
-      Authorization: "Bearer {gw_key}"
+      Authorization: "Bearer {u3_key}"
 
   - name: gpt-4o-mini
     model: {LOCAL_27B_MODEL}
@@ -1499,6 +1672,10 @@ def run_single_nb(
     max_steps: int,
     out_base: Path | None = None,
     task_limit: int | None = None,
+    user_35_4b_url: str | None = None,
+    user_3_4b_url: str | None = None,
+    user_35_4b_key: str | None = None,
+    user_3_4b_key: str | None = None,
 ) -> tuple[str, str, str, str, int, float, int]:
     cond_name, noise_cat, user_noise, max_stn = cond
     root = out_base if out_base is not None else (NB_OUT / ckpt_name)
@@ -1514,7 +1691,17 @@ def run_single_nb(
         task_ids = task_ids[:task_limit]
 
     cfg_path = logs_dir / f"models_{domain}_{cond_name}.yaml"
-    write_nb_models_yaml(cfg_path, ckpt_name, policy_port, proxy_27b_url, gw_key)
+    write_nb_models_yaml(
+        cfg_path,
+        ckpt_name,
+        policy_port,
+        proxy_27b_url,
+        gw_key,
+        user_35_4b_url=user_35_4b_url,
+        user_3_4b_url=user_3_4b_url,
+        user_35_4b_key=user_35_4b_key,
+        user_3_4b_key=user_3_4b_key,
+    )
     cmd = [
         NB_TAU2_BIN,
         "run",
@@ -1649,18 +1836,42 @@ def launch_colocated_policy_wave(
 def interleave_wave_jobs(
     placements: list[dict], nb_trials: int, nb_users: tuple[str, ...] = NB_USERS
 ) -> list[tuple[dict, str, str, tuple]]:
-    """Build an interleaved job list across co-located checkpoints & users for smooth GPU balance."""
-    per_ckpt: list[list[tuple[dict, str, str, tuple]]] = []
-    for pl in placements:
+    """Build an LPT-ordered, cross-user x cross-checkpoint interleaved job queue.
+
+    Ordering rules:
+      1. Within each (ckpt, user) stream, sort by LPT: retail (40 tasks) before airline
+         (20 tasks), and slowest straggler conditions (user_cognition, user_boundary,
+         tool_redundant, ...) first so long tails start at t=0 rather than stalling the end.
+      2. Interleave round-robin across BOTH users and co-located checkpoints so 27B,
+         Qwen3.5-4B, and Qwen3-4B user GPUs stay saturated simultaneously from minute 1.
+    """
+    streams: dict[tuple[int, str], list[tuple[dict, str, str, tuple]]] = {}
+    for pl_idx, pl in enumerate(placements):
         _, missing_nb = pending_work(pl["ckpt"], nb_trials, nb_users=nb_users)
-        per_ckpt.append([(pl, u, dom, cond) for (u, dom, cond) in missing_nb])
+        by_user: dict[str, list[tuple[dict, str, str, tuple]]] = {
+            u: [] for u in nb_users
+        }
+        for u, dom, cond in missing_nb:
+            by_user.setdefault(u, []).append((pl, u, dom, cond))
+        for u, lst in by_user.items():
+            lst.sort(
+                key=lambda item: (
+                    NB_DOMAIN_LPT_RANK.get(item[2], 99),
+                    NB_COND_LPT_RANK.get(item[3][0], 99),
+                    item[2],
+                    item[3][0],
+                )
+            )
+            streams[(pl_idx, u)] = lst
 
     jobs: list[tuple[dict, str, str, tuple]] = []
-    max_len = max((len(x) for x in per_ckpt), default=0)
+    max_len = max((len(x) for x in streams.values()), default=0)
     for idx in range(max_len):
-        for lst in per_ckpt:
-            if idx < len(lst):
-                jobs.append(lst[idx])
+        for pl_idx in range(len(placements)):
+            for u in nb_users:
+                lst = streams.get((pl_idx, u), [])
+                if idx < len(lst):
+                    jobs.append(lst[idx])
     return jobs
 
 
@@ -1866,6 +2077,8 @@ def run_phase_b_v2(
     max_steps: int,
     nb_max_priority: int,
     extra_27b_gpus: list[int] | None = None,
+    extra_4b_user_gpus: list[int] | None = None,
+    extra_4b_user_max_bs: int = 128,
     policy_gpus: list[int] | None = None,
     policy_max_running: int = 64,
     policy_hicache_gb: int = 0,
@@ -1873,7 +2086,7 @@ def run_phase_b_v2(
     perm_27b_weight: int = 16,
     ckpt_prefixes: list[str] | None = None,
 ) -> None:
-    """V2 Phase B: (1+N)x 27B behind request-level LB proxy + policy GPUs hosting co-located 4B policies."""
+    """V2 Phase B: (1+N)x 27B + (1+M)x 4B-user pools behind LB proxies + co-located 4B policies."""
     all_ckpts = discover_checkpoints(ckpt_prefixes=ckpt_prefixes)
     target_ckpts = filter_nb_checkpoints(all_ckpts, max_priority=nb_max_priority)
     pending_ckpts = [c for c in target_ckpts if pending_work(c, nb_trials)[1]]
@@ -1888,8 +2101,21 @@ def run_phase_b_v2(
         if extra_27b_gpus is not None
         else list(EXTRA_27B_SPECS)
     )
+    extra_4b_gpus = list(extra_4b_user_gpus) if extra_4b_user_gpus else []
     pol_gpus = list(policy_gpus) if policy_gpus is not None else list(NB_POLICY_GPUS)
-    managed_gpus = sorted({g for g, _ in extra_specs} | set(pol_gpus))
+    extra_27b_set = {g for g, _ in extra_specs}
+    extra_4b_set = set(extra_4b_gpus)
+    pol_set = set(pol_gpus)
+    overlap = (
+        (extra_27b_set & extra_4b_set)
+        | (extra_27b_set & pol_set)
+        | (extra_4b_set & pol_set)
+    )
+    if overlap:
+        raise ValueError(
+            f"Overlapping GPU assignments in Phase B V2: {sorted(overlap)}"
+        )
+    managed_gpus = sorted(extra_27b_set | extra_4b_set | pol_set)
 
     ensure_gpus_clean(managed_gpus, allow_kill=True, phase="Phase B V2 Pre-Flight")
     perm = check_permanent_services(gw_key)
@@ -1900,18 +2126,25 @@ def run_phase_b_v2(
     log(
         f"[Phase B V2] {len(pending_ckpts)} pending checkpoints (P0..P{nb_max_priority}) -> "
         f"{len(waves)} wave(s) on policy GPUs {pol_gpus} + {1 + len(extra_specs)}x 27B "
-        f"(GPU 0 w={perm_27b_weight} + GPUs {[g for g, _ in extra_specs]} bs={extra_27b_max_bs}, "
-        f"policy_bs={policy_max_running}, hicache={policy_hicache_gb}GB/{policy_hicache_write_policy})."
+        f"(GPU 0 w={perm_27b_weight} + GPUs {[g for g, _ in extra_specs]} bs={extra_27b_max_bs}) + "
+        f"{1 + len(extra_4b_gpus)}x 4B-users (GPU 1 + GPUs {extra_4b_gpus} bs={extra_4b_user_max_bs}), "
+        f"policy_bs={policy_max_running}, hicache={policy_hicache_gb}GB/{policy_hicache_write_policy}."
     )
 
     proxy: Local27BLBProxy | None = None
+    proxy_3_4b: Local27BLBProxy | None = None
+    proxy_35_4b: Local27BLBProxy | None = None
     extra_27b_procs: list[subprocess.Popen] = []
+    extra_4b_procs: list[subprocess.Popen] = []
+    extra_3_4b_endpoints: list[tuple[int, int]] = []
+    extra_35_4b_endpoints: list[tuple[int, int]] = []
     total_fail = 0
     try:
-        # Start extra 27B replicas in parallel
-        if extra_specs:
-            with ThreadPoolExecutor(max_workers=len(extra_specs)) as ex:
-                futs = {
+        # Start extra 27B replicas and extra 4B user pairs in parallel
+        boot_workers = len(extra_specs) + len(extra_4b_gpus)
+        if boot_workers > 0:
+            with ThreadPoolExecutor(max_workers=boot_workers) as ex:
+                futs_27b = {
                     ex.submit(
                         start_extra_27b_server,
                         g,
@@ -1921,12 +2154,31 @@ def run_phase_b_v2(
                         0.78,
                         65536,
                         True,
-                    ): (g, port)
+                    ): g
                     for g, port in extra_specs
                 }
-                for fut in as_completed(futs):
-                    proc, _, _ = fut.result()
-                    extra_27b_procs.append(proc)
+                futs_4b = {
+                    ex.submit(
+                        start_extra_4b_user_pair,
+                        g,
+                        OUT_ROOT,
+                        worker_id,
+                        extra_4b_user_max_bs,
+                        0.44,
+                        65536,
+                    ): g
+                    for g in extra_4b_gpus
+                }
+                for fut in as_completed(list(futs_27b) + list(futs_4b)):
+                    if fut in futs_27b:
+                        proc, _, _ = fut.result()
+                        extra_27b_procs.append(proc)
+                    else:
+                        g = futs_4b[fut]
+                        p3, port3, p35, port35 = fut.result()
+                        extra_4b_procs.extend([p3, p35])
+                        extra_3_4b_endpoints.append((g, port3))
+                        extra_35_4b_endpoints.append((g, port35))
 
         backends = [
             {
@@ -1953,6 +2205,68 @@ def run_phase_b_v2(
             default_temperature=0.0,
         )
         proxy.start()
+
+        u3_url: str | None = None
+        u35_url: str | None = None
+        u3_key: str | None = None
+        u35_key: str | None = None
+        if extra_4b_gpus:
+            backends_3_4b = [
+                {
+                    "name": "gpu1-3-4b",
+                    "url": LOCAL_3_4B_URL,
+                    "key": gw_key,
+                    "weight": 128,
+                }
+            ]
+            for g, port in sorted(extra_3_4b_endpoints):
+                backends_3_4b.append(
+                    {
+                        "name": f"gpu{g}-3-4b",
+                        "url": f"http://127.0.0.1:{port}",
+                        "key": "EMPTY",
+                        "weight": extra_4b_user_max_bs,
+                    }
+                )
+            proxy_3_4b = Local27BLBProxy(
+                backends=backends_3_4b,
+                port=PROXY_3_4B_PORT,
+                force_disable_thinking=False,
+                default_max_tokens=4096,
+                default_temperature=0.0,
+            )
+            proxy_3_4b.start()
+
+            backends_35_4b = [
+                {
+                    "name": "gpu1-35-4b",
+                    "url": LOCAL_35_4B_URL,
+                    "key": gw_key,
+                    "weight": 128,
+                }
+            ]
+            for g, port in sorted(extra_35_4b_endpoints):
+                backends_35_4b.append(
+                    {
+                        "name": f"gpu{g}-35-4b",
+                        "url": f"http://127.0.0.1:{port}",
+                        "key": "EMPTY",
+                        "weight": extra_4b_user_max_bs,
+                    }
+                )
+            proxy_35_4b = Local27BLBProxy(
+                backends=backends_35_4b,
+                port=PROXY_35_4B_PORT,
+                force_disable_thinking=True,
+                default_max_tokens=4096,
+                default_temperature=0.0,
+            )
+            proxy_35_4b.start()
+
+            u3_url = proxy_3_4b.base_url
+            u35_url = proxy_35_4b.base_url
+            u3_key = "EMPTY"
+            u35_key = "EMPTY"
 
         for wave_idx, placements in enumerate(waves, 1):
             wave_names = [
@@ -1990,6 +2304,12 @@ def run_phase_b_v2(
                             nb_trials,
                             nb_conc,
                             max_steps,
+                            None,
+                            None,
+                            u35_url,
+                            u3_url,
+                            u35_key,
+                            u3_key,
                         )
                         for pl, u, dom, cond in jobs
                     ]
@@ -2011,9 +2331,15 @@ def run_phase_b_v2(
                                 f"[Phase B V2] Wave {wave_idx} progress: {tot_done}/{len(jobs)} "
                                 f"(ok={done_ok}, fail={done_fail}, elapsed={elapsed_m:.1f}m)"
                             )
+                extra_stats = ""
+                if proxy_3_4b is not None and proxy_35_4b is not None:
+                    extra_stats = (
+                        f" | proxy_3_4b={proxy_3_4b.pool.stats()}"
+                        f" | proxy_35_4b={proxy_35_4b.pool.stats()}"
+                    )
                 log(
                     f"[Phase B V2] Wave {wave_idx} DONE: ok={done_ok} fail={done_fail} "
-                    f"({(time.time() - t0) / 60:.1f}m) | proxy_stats={proxy.pool.stats()}"
+                    f"({(time.time() - t0) / 60:.1f}m) | proxy_27b={proxy.pool.stats()}{extra_stats}"
                 )
                 total_fail += done_fail
             finally:
@@ -2026,8 +2352,14 @@ def run_phase_b_v2(
                     phase=f"Phase B Wave {wave_idx} Cleanup",
                 )
     finally:
+        if proxy_3_4b is not None:
+            proxy_3_4b.stop()
+        if proxy_35_4b is not None:
+            proxy_35_4b.stop()
         if proxy is not None:
             proxy.stop()
+        for p in extra_4b_procs:
+            stop_process(p)
         for p in extra_27b_procs:
             stop_process(p)
         stop_all_active_procs()
@@ -2374,6 +2706,8 @@ def main() -> None:
     ap.add_argument("--worker-id", default=socket.gethostname())
     ap.add_argument("--gpus", default="2,3,4,5,6,7")
     ap.add_argument("--extra-27b-gpus", default=None)
+    ap.add_argument("--extra-4b-user-gpus", default=None)
+    ap.add_argument("--extra-4b-user-max-bs", type=int, default=128)
     ap.add_argument("--policy-gpus", default=None)
     ap.add_argument("--perm-27b-weight", type=int, default=16)
     ap.add_argument("--policy-max-running", type=int, default=64)
@@ -2427,6 +2761,11 @@ def main() -> None:
         if args.extra_27b_gpus is not None
         else None
     )
+    extra_4b_user_gpus = (
+        [int(x) for x in args.extra_4b_user_gpus.split(",") if x.strip()]
+        if args.extra_4b_user_gpus is not None
+        else None
+    )
     policy_gpus = (
         [int(x) for x in args.policy_gpus.split(",") if x.strip()]
         if args.policy_gpus is not None
@@ -2457,12 +2796,22 @@ def main() -> None:
     )
 
     if args.dry_run:
+        eff_27b = (
+            extra_27b_gpus
+            if extra_27b_gpus is not None
+            else [g for g, _ in EXTRA_27B_SPECS]
+        )
+        eff_4b = extra_4b_user_gpus or []
+        eff_pol = policy_gpus if policy_gpus is not None else NB_POLICY_GPUS
         waves = plan_policy_colocation(
             nb_ckpts,
-            policy_gpus if policy_gpus is not None else NB_POLICY_GPUS,
+            eff_pol,
             NB_MAX_CKPTS_PER_GPU,
         )
-        log(f"Dry-run Phase B V2 waves ({len(waves)}):")
+        log(
+            f"Dry-run Phase B V2 topology: extra_27b={eff_27b}, extra_4b_users={eff_4b}, "
+            f"policy_gpus={eff_pol}, waves={len(waves)}"
+        )
         for idx, w in enumerate(waves, 1):
             log(
                 f"  Wave {idx}: "
@@ -2471,6 +2820,15 @@ def main() -> None:
                     for p in w
                 )
             )
+            sample_jobs = interleave_wave_jobs(w, args.nb_trials)[:6]
+            if sample_jobs:
+                log(
+                    "    First 6 scheduled jobs (LPT x cross-user): "
+                    + ", ".join(
+                        f"{pl['ckpt']['name']}:{u}/{dom}/{cond[0]}"
+                        for pl, u, dom, cond in sample_jobs
+                    )
+                )
         write_summary(args.nb_trials)
         return
 
@@ -2510,6 +2868,8 @@ def main() -> None:
                 max_steps=args.max_steps,
                 nb_max_priority=args.nb_max_priority,
                 extra_27b_gpus=extra_27b_gpus,
+                extra_4b_user_gpus=extra_4b_user_gpus,
+                extra_4b_user_max_bs=args.extra_4b_user_max_bs,
                 policy_gpus=policy_gpus,
                 policy_max_running=args.policy_max_running,
                 policy_hicache_gb=args.policy_hicache_gb,
