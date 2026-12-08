@@ -1,0 +1,98 @@
+"""Unit tests for 3-GPU unseen cross-family evaluator."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from scripts.benchmark.eval import eval_unseen_crossfamily as uc
+
+
+def test_resolve_hf_snapshot_prefers_refs_main(tmp_path):
+    hub = tmp_path / "models--zai-org--GLM-4.7-Flash"
+    (hub / "refs").mkdir(parents=True)
+    snap = hub / "snapshots" / "abc123"
+    snap.mkdir(parents=True)
+    (snap / "config.json").write_text("{}")
+    (hub / "refs" / "main").write_text("abc123\n")
+    assert uc.resolve_hf_snapshot(hub) == str(snap)
+
+
+def test_plan_3gpu_layout_external_and_local_fp8():
+    ext = uc.plan_3gpu_layout("external", [0, 1, 2])
+    assert ext["policy_gpu"] == 2
+    assert ext["judge_slot"] is None
+    assert [u for u, _, _ in ext["user_slots"][0]] == ["glm-4.7-flash"]
+    assert [u for u, _, _ in ext["user_slots"][1]] == [
+        "ministral-3-3b",
+        "gemma-4-e4b",
+    ]
+
+    loc = uc.plan_3gpu_layout("local-fp8", [0, 1, 2])
+    assert loc["policy_gpu"] == 2
+    assert loc["judge_slot"]["gpu"] == 0
+    assert [u for u, _, _ in loc["user_slots"][0]] == ["ministral-3-3b"]
+    assert [u for u, _, _ in loc["user_slots"][1]] == [
+        "glm-4.7-flash",
+        "gemma-4-e4b",
+    ]
+
+    with pytest.raises(ValueError, match="Expected exactly 3 GPUs"):
+        uc.plan_3gpu_layout("external", [0, 1])
+
+
+def test_resolve_external_judge_from_url_and_endpoint_json(tmp_path):
+    key_file = tmp_path / "gw.key"
+    key_file.write_text("secret-token\n")
+    url, model, key = uc.resolve_external_judge(
+        "http://100.96.66.203:23010/v1/",
+        None,
+        None,
+        str(key_file),
+    )
+    assert url == "http://100.96.66.203:23010"
+    assert model == "Qwen/Qwen3.8-27B-BF16"
+    assert key == "secret-token"
+
+    ep_json = tmp_path / "endpoint.json"
+    ep_json.write_text(
+        json.dumps(
+            {
+                "base_url": "http://100.96.1.2:23010/v1",
+                "model": "Qwen/Qwen3.8-27B-BF16",
+            }
+        )
+    )
+    url2, model2, key2 = uc.resolve_external_judge(
+        None, str(ep_json), None, str(key_file)
+    )
+    assert url2 == "http://100.96.1.2:23010"
+    assert model2 == "Qwen/Qwen3.8-27B-BF16"
+    assert key2 == "secret-token"
+
+    with pytest.raises(ValueError, match="requires --judge-url"):
+        uc.resolve_external_judge(None, None, None, None)
+
+
+def test_write_unseen_nb_models_yaml_omits_thinking_for_ministral(tmp_path):
+    cfg = tmp_path / "models.yaml"
+    specs = uc.get_unseen_user_specs()
+    uc.write_unseen_nb_models_yaml(
+        cfg,
+        "retail-m1-uacritic-bal-w20-step120",
+        22020,
+        specs,
+        "http://127.0.0.1:30099",
+        "Qwen/Qwen3.8-27B-BF16",
+    )
+    txt = cfg.read_text()
+    assert "user_ministral_3_3b" in txt
+    assert "user_gemma_4_e4b" in txt
+    assert "user_glm_4_7_flash" in txt
+    assert "model: Qwen/Qwen3.8-27B-BF16" in txt
+    # Ministral block sits before user_gemma_4_e4b and must not inject enable_thinking
+    min_block = txt.split("user_ministral_3_3b")[1].split("user_gemma_4_e4b")[0]
+    assert "enable_thinking" not in min_block
+    gemma_block = txt.split("user_gemma_4_e4b")[1].split("user_glm_4_7_flash")[0]
+    assert "enable_thinking: false" in gemma_block

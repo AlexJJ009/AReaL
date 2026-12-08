@@ -1,0 +1,1096 @@
+#!/usr/bin/env python3
+"""3-GPU unseen cross-family evaluation suite (τ²-bench + AgentNoiseBench).
+
+Evaluates trained checkpoints against 3 unseen non-Qwen user simulators:
+  - Weak:   mistralai/Ministral-3-3B-Instruct-2512
+  - Mid:    google/gemma-4-E4B-it
+  - Strong: zai-org/GLM-4.7-Flash
+
+Supports two NL-judge / NoiseBench-judge backends:
+  - external:  routes through a local normalizing proxy to a movable 27B-BF16
+               gateway URL (or endpoint JSON) with `enable_thinking=false`.
+               3-GPU layout: GPU 0 = GLM-4.7-Flash, GPU 1 = Ministral + Gemma,
+               GPU 2 = 4B policy.
+  - local-fp8: self-contained 3-GPU fallback hosting local Qwen3.8-27B-FP8
+               with Ministral on GPU 0, GLM + Gemma on GPU 1, Policy on GPU 2.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+
+from scripts.benchmark.eval import eval_unified_matrix as ev
+
+D = ev.D
+REPO = ev.REPO
+PYTHON = ev.PYTHON
+QWEN38_PYTHON = ev.QWEN38_PYTHON
+SHARED_HF_HUB = Path("/mnt/shared-storage-gpfs2/gpfs2-shared-public/huggingface/hub")
+DEFAULT_JUDGE_API_KEY_FILE = (
+    "/root/phai-data/root-config/phai-dev/home/.config/phai-keys/sglang-gateway.key"
+)
+DEFAULT_OUT_ROOT = D / "eval-runs/20261208-unseen-crossfamily"
+DEFAULT_CKPTS = (
+    "base-sft-step0",
+    "retail-base-1user-27b-whiten-step120",
+    "retail-base-3user-whiten-step120",
+    "retail-m1-uacritic-bal-w20-step120",
+)
+
+UNSEEN_USER_ORDER = ("ministral-3-3b", "gemma-4-e4b", "glm-4.7-flash")
+
+
+def resolve_hf_snapshot(hub_model_dir: Path) -> str:
+    """Resolve an HF hub model cache directory to its active snapshot directory."""
+    ref_main = hub_model_dir / "refs" / "main"
+    if ref_main.is_file():
+        rev = ref_main.read_text().strip()
+        cand = hub_model_dir / "snapshots" / rev
+        if (cand / "config.json").exists():
+            return str(cand)
+    snaps_dir = hub_model_dir / "snapshots"
+    if snaps_dir.is_dir():
+        for cand in sorted(snaps_dir.iterdir()):
+            if (cand / "config.json").exists() and (
+                (cand / "tokenizer.json").exists()
+                or (cand / "tokenizer.model").exists()
+            ):
+                return str(cand)
+    return str(snaps_dir)
+
+
+def get_unseen_user_specs() -> dict[str, dict]:
+    """Return canonical serving specs for the 3 unseen cross-family user simulators."""
+    return {
+        "ministral-3-3b": {
+            "model_path": str(D / "models/Ministral-3-3B-Instruct-2512"),
+            "served_name": "mistralai/Ministral-3-3B-Instruct-2512",
+            "nb_alias": "user_ministral_3_3b",
+            "tool_parser": "mistral",
+            "reasoning_parser": None,
+            "dtype": "auto",
+            "kv_cache_dtype": "auto",
+            "disable_thinking": False,
+            "tau2_concurrency": 48,
+            "context_length": 65536,
+            "port": 31001,
+        },
+        "gemma-4-e4b": {
+            "model_path": resolve_hf_snapshot(
+                SHARED_HF_HUB / "models--google--gemma-4-E4B-it"
+            ),
+            "served_name": "google/gemma-4-E4B-it",
+            "nb_alias": "user_gemma_4_e4b",
+            "tool_parser": "gemma4",
+            "reasoning_parser": "gemma4",
+            "dtype": "bfloat16",
+            "kv_cache_dtype": "auto",
+            "disable_thinking": True,
+            "tau2_concurrency": 48,
+            "context_length": 65536,
+            "port": 31002,
+        },
+        "glm-4.7-flash": {
+            "model_path": resolve_hf_snapshot(
+                SHARED_HF_HUB / "models--zai-org--GLM-4.7-Flash"
+            ),
+            "served_name": "zai-org/GLM-4.7-Flash",
+            "nb_alias": "user_glm_4_7_flash",
+            "tool_parser": "glm47",
+            "reasoning_parser": "glm45",
+            "dtype": "bfloat16",
+            "kv_cache_dtype": "auto",
+            "disable_thinking": True,
+            "tau2_concurrency": 24,
+            "context_length": 65536,
+            "port": 31003,
+        },
+    }
+
+
+def plan_3gpu_layout(judge_mode: str, gpus: list[int]) -> dict:
+    """Plan GPU placements for 3 GPUs: users + optional local judge + 1 policy GPU."""
+    if len(gpus) != 3:
+        raise ValueError(f"Expected exactly 3 GPUs, got {gpus}")
+    g0, g1, g2 = gpus
+    if judge_mode == "external":
+        user_slots = {
+            g0: [("glm-4.7-flash", 0.72, 32)],
+            g1: [("ministral-3-3b", 0.28, 64), ("gemma-4-e4b", 0.45, 64)],
+        }
+        judge_slot = None
+    elif judge_mode == "local-fp8":
+        user_slots = {
+            g0: [("ministral-3-3b", 0.26, 48)],
+            g1: [("glm-4.7-flash", 0.60, 24), ("gemma-4-e4b", 0.25, 48)],
+        }
+        judge_slot = {"gpu": g0, "port": 31010, "mem_fraction": 0.55, "max_bs": 24}
+    else:
+        raise ValueError(f"Unsupported judge_mode: {judge_mode!r}")
+    return {
+        "gpus": gpus,
+        "policy_gpu": g2,
+        "policy_port": 22020,
+        "judge_proxy_port": 30099,
+        "user_slots": user_slots,
+        "judge_slot": judge_slot,
+    }
+
+
+def normalize_base_url(url: str) -> str:
+    """Strip trailing slashes and optional /v1 suffix for Local27BLBProxy."""
+    u = url.strip().rstrip("/")
+    if u.endswith("/v1"):
+        u = u[:-3]
+    return u
+
+
+def resolve_external_judge(
+    judge_url: str | None,
+    judge_endpoint_json: str | None,
+    judge_model: str | None,
+    judge_api_key_file: str | None,
+) -> tuple[str, str, str]:
+    """Resolve external judge (base_url, served_model_name, api_key) without logging secrets."""
+    resolved_url = judge_url
+    resolved_model = judge_model
+    if judge_endpoint_json:
+        ep = json.loads(Path(judge_endpoint_json).read_text())
+        if not resolved_url:
+            resolved_url = ep.get("base_url") or ep.get("url")
+        if not resolved_model:
+            resolved_model = ep.get("model") or ep.get("served_model_name")
+    if not resolved_url:
+        raise ValueError(
+            "--judge-mode external requires --judge-url or --judge-endpoint-json"
+        )
+    if not resolved_model:
+        resolved_model = "Qwen/Qwen3.8-27B-BF16"
+    api_key = "EMPTY"
+    if judge_api_key_file:
+        kp = Path(judge_api_key_file)
+        if not kp.is_file():
+            raise FileNotFoundError(f"Judge API key file not found: {kp}")
+        api_key = kp.read_text().strip()
+    return normalize_base_url(resolved_url), resolved_model, api_key
+
+
+def read_endpoint_key(key_file: str | None) -> str:
+    if not key_file:
+        return "EMPTY"
+    p = Path(key_file)
+    return p.read_text().strip() if p.is_file() else "EMPTY"
+
+
+def smoke_probe_strict(
+    base_url: str,
+    model_name: str,
+    api_key: str = "EMPTY",
+    disable_thinking: bool = False,
+) -> float:
+    """Verify HTTP 200 chat completion has non-empty content and no leaked thinking."""
+    payload: dict = {
+        "model": model_name,
+        "messages": [{"role": "user", "content": "Reply with OK only."}],
+        "max_tokens": 16,
+        "temperature": 0.0,
+    }
+    if disable_thinking:
+        payload["chat_template_kwargs"] = {"enable_thinking": False}
+    req = urllib.request.Request(
+        f"{base_url.rstrip('/')}/v1/chat/completions",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+        },
+        method="POST",
+    )
+    t0 = time.time()
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(req, timeout=60) as resp:
+        body = json.loads(resp.read().decode("utf-8"))
+        if resp.status != 200 or not body.get("choices"):
+            raise RuntimeError(f"Probe failed on {base_url}: {body}")
+        msg = body["choices"][0].get("message") or {}
+        content = (msg.get("content") or "").strip()
+        reasoning = msg.get("reasoning_content")
+        if not content:
+            raise RuntimeError(f"Probe returned empty content on {model_name}: {msg}")
+        if disable_thinking and reasoning:
+            raise RuntimeError(
+                f"Probe leaked reasoning_content with enable_thinking=false on {model_name}"
+            )
+        if "<think>" in content:
+            raise RuntimeError(
+                f"Probe leaked <think> tag into content on {model_name}: {content!r}"
+            )
+    return time.time() - t0
+
+
+def start_user_sglang_server(
+    user_name: str,
+    spec: dict,
+    gpu_id: int,
+    mem_fraction: float,
+    max_bs: int,
+    log_path: Path,
+) -> subprocess.Popen:
+    """Launch an unseen user-simulator SGLang 0.5.23 instance on `gpu_id`."""
+    env = ev.build_qwen38_env(gpu_id)
+    cmd = [
+        QWEN38_PYTHON,
+        "-m",
+        "sglang.launch_server",
+        "--model-path",
+        spec["model_path"],
+        "--served-model-name",
+        spec["served_name"],
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(spec["port"]),
+        "--tp-size",
+        "1",
+        "--dp-size",
+        "1",
+        "--context-length",
+        str(spec["context_length"]),
+        "--tool-call-parser",
+        spec["tool_parser"],
+        "--dtype",
+        spec["dtype"],
+        "--kv-cache-dtype",
+        spec["kv_cache_dtype"],
+        "--mem-fraction-static",
+        f"{mem_fraction:.2f}",
+        "--max-running-requests",
+        str(max_bs),
+        "--cuda-graph-max-bs-decode",
+        str(max_bs),
+        "--log-level",
+        "warning",
+    ]
+    if spec["reasoning_parser"]:
+        cmd.extend(["--reasoning-parser", spec["reasoning_parser"]])
+
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    lf = open(log_path, "w")
+    t0 = time.time()
+    proc = subprocess.Popen(
+        cmd, env=env, stdout=lf, stderr=subprocess.STDOUT, start_new_session=True
+    )
+    ev.register_proc(proc)
+    url = f"http://127.0.0.1:{spec['port']}/v1/models"
+    deadline = time.time() + 420
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            lf.close()
+            ev.unregister_proc(proc)
+            raise RuntimeError(
+                f"User server {user_name} on GPU {gpu_id} exited rc={proc.returncode}, see {log_path}"
+            )
+        try:
+            with opener.open(url, timeout=2) as resp:
+                if resp.status == 200:
+                    lat = smoke_probe_strict(
+                        f"http://127.0.0.1:{spec['port']}",
+                        spec["served_name"],
+                        "EMPTY",
+                        spec["disable_thinking"],
+                    )
+                    dt = time.time() - t0
+                    ev.log(
+                        f"[GPU {gpu_id}] User READY {user_name} ({spec['served_name']}, "
+                        f":{spec['port']}, mem={mem_fraction:.2f}, bs={max_bs}, "
+                        f"startup={dt:.1f}s, probe={lat:.2f}s)"
+                    )
+                    return proc
+        except Exception:
+            time.sleep(3)
+    ev.stop_process(proc)
+    lf.close()
+    raise RuntimeError(
+        f"User server {user_name} health timeout on GPU {gpu_id}, see {log_path}"
+    )
+
+
+def write_unseen_nb_models_yaml(
+    cfg_path: Path,
+    ckpt_name: str,
+    policy_port: int,
+    user_specs: dict[str, dict],
+    judge_proxy_url: str,
+    judge_model_name: str,
+) -> None:
+    """Write AgentNoiseBench models.yaml mapping policy, 3 unseen users, and gpt-4o-mini."""
+    lines = [
+        "default:",
+        "  temperature: 0.0",
+        "  max_input_tokens: 32768",
+        "  headers:",
+        '    Content-Type: "application/json"',
+        "",
+        "models:",
+        "  - name: policy_agent",
+        f"    model: {ckpt_name}",
+        f"    base_url: http://127.0.0.1:{policy_port}/v1/chat/completions",
+        "    max_tokens: 4096",
+        "    headers:",
+        '      Authorization: "Bearer EMPTY"',
+        "",
+    ]
+    for uname in UNSEEN_USER_ORDER:
+        sp = user_specs[uname]
+        lines.extend(
+            [
+                f"  - name: {sp['nb_alias']}",
+                f"    model: {sp['served_name']}",
+                f"    base_url: http://127.0.0.1:{sp['port']}/v1/chat/completions",
+                "    max_tokens: 4096",
+            ]
+        )
+        if sp["disable_thinking"]:
+            lines.extend(
+                [
+                    "    chat_template_kwargs:",
+                    "      enable_thinking: false",
+                ]
+            )
+        lines.extend(
+            [
+                "    headers:",
+                '      Authorization: "Bearer EMPTY"',
+                "",
+            ]
+        )
+    lines.extend(
+        [
+            "  - name: gpt-4o-mini",
+            f"    model: {judge_model_name}",
+            f"    base_url: {judge_proxy_url}/v1/chat/completions",
+            "    max_tokens: 4096",
+            "    chat_template_kwargs:",
+            "      enable_thinking: false",
+            "    headers:",
+            '      Authorization: "Bearer EMPTY"',
+            "",
+        ]
+    )
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(cfg_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write("\n".join(lines))
+
+
+def make_pod_areal_env(gpu_id: int, port_base: int) -> dict[str, str]:
+    """Build AReaL subprocess environment inside a 3-GPU pod with local EMPTY key."""
+    env = os.environ.copy()
+    for k in (
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ):
+        env.pop(k, None)
+    cuda_home = ev.QWEN38_STACK / "toolchain-nvcc130/nvidia/cu13"
+    cu13_inc = ev.QWEN38_STACK / "venv/lib/python3.12/site-packages/nvidia/cu13/include"
+    env["CUDA_HOME"] = str(cuda_home)
+    env["NVCC_PREPEND_FLAGS"] = (
+        f"-Xcompiler -idirafter,{cu13_inc}/cccl -Xcompiler -idirafter,{cu13_inc}"
+    )
+    env["PATH"] = (
+        f"{REPO / '.venv/bin'}:{cuda_home / 'bin'}:{D / 'bin'}:{env.get('PATH', '')}"
+    )
+    env["VIRTUAL_ENV"] = str(REPO / ".venv")
+    env["LD_LIBRARY_PATH"] = (
+        f"{ev.DRIVER_LIB_DIR}:{env.get('LD_LIBRARY_PATH', '')}"
+    ).rstrip(":")
+    env["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
+    env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+    env["AREAL_PORT_RANGE"] = f"{port_base}:{port_base + 199}"
+    env["PYTHONPATH"] = str(REPO)
+    env["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
+    env["HF_HUB_CACHE"] = str(D / "_artifacts/sao/env/hf/hub")
+    env["HF_HUB_OFFLINE"] = "1"
+    env["TRANSFORMERS_OFFLINE"] = "1"
+    env["TAU2_DATA_DIR"] = str(D / "datasets/tau2-data-fixed-v3/data")
+    env["AREAL_ALLOW_DEFAULT_ADMIN_KEY"] = "1"
+    env["TAU2_LOCAL_USER_API_KEY"] = "EMPTY"
+    return env
+
+
+def is_tau2_done(tau2_out: Path, ckpt_name: str, user_name: str) -> bool:
+    sp = tau2_out / f"{ckpt_name}__{user_name}" / "summary.json"
+    if not sp.exists():
+        return False
+    try:
+        return json.loads(sp.read_text()).get("status") == "complete"
+    except Exception:
+        return False
+
+
+def is_nb_done(
+    nb_out: Path,
+    ckpt_name: str,
+    user_name: str,
+    domain: str,
+    cond_name: str,
+    nb_trials: int,
+) -> bool:
+    p = nb_out / ckpt_name / user_name / f"{domain}_{cond_name}.json"
+    if not p.exists():
+        return False
+    try:
+        sims = json.loads(p.read_text()).get("simulations", [])
+        valid = ev._valid_nb_sims(sims)
+        expected = len(ev.nb_split_ids(domain)) * nb_trials
+        return len(sims) >= expected and len(valid) > 0 and expected > 0
+    except Exception:
+        return False
+
+
+def run_tau2_attached(
+    ckpt: dict,
+    user_name: str,
+    spec: dict,
+    policy_gpu: int,
+    policy_port: int,
+    judge_proxy_url: str,
+    judge_model_name: str,
+    base_config: Path,
+    tau2_out: Path,
+    repeats: int,
+    port_base: int,
+    tasks_filter: str | None = None,
+) -> bool:
+    """Run scripts.tau2.evaluate attaching to the already-running policy server."""
+    out_dir = tau2_out / f"{ckpt['name']}__{user_name}"
+    if out_dir.exists() and not is_tau2_done(tau2_out, ckpt["name"], user_name):
+        shutil.rmtree(out_dir, ignore_errors=True)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    extra_user = (
+        "++econfig.user_llm_args.extra_body.chat_template_kwargs.enable_thinking=false"
+        if spec["disable_thinking"]
+        else "~econfig.user_llm_args.extra_body"
+    )
+    cmd = [
+        PYTHON,
+        "-m",
+        "scripts.tau2.evaluate",
+        "--config",
+        str(base_config),
+        "--model-path",
+        ckpt["tau2_model"],
+        "--output-root",
+        str(out_dir),
+        "--task-set",
+        "test",
+        "--repeats",
+        str(repeats),
+        "--temperature",
+        "0.0",
+        "--policy-url",
+        f"http://127.0.0.1:{policy_port}",
+    ]
+    if tasks_filter:
+        cmd.extend(["--tasks", tasks_filter])
+    cmd.extend(
+        [
+            f"cluster.fileroot={out_dir}",
+            f"cluster.name_resolve.nfs_record_root={out_dir / 'name-resolve'}",
+            "experiment_name=tau2-unseen-crossfamily",
+            f"trial_name={ckpt['name']}__{user_name}",
+            f"evaluation_rollout.agent.tool_call_parser={ckpt['parser']}",
+            f"econfig.user_llm=openai/{spec['served_name']}",
+            f"econfig.user_llm_base_url=http://127.0.0.1:{spec['port']}/v1",
+            f"econfig.nl_judge_llm=openai/{judge_model_name}",
+            f"econfig.nl_judge_llm_base_url={judge_proxy_url}/v1",
+            f"evaluation_rollout.max_concurrent_rollouts={spec['tau2_concurrency']}",
+            "++econfig.nl_judge_llm_args.extra_body.chat_template_kwargs.enable_thinking=false",
+            extra_user,
+        ]
+    )
+    t0 = time.time()
+    ev.log(f"[τ²] START {ckpt['name']} x {user_name}")
+    with open(out_dir / "runner.log", "w") as lf:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(REPO),
+            env=make_pod_areal_env(policy_gpu, port_base),
+            stdout=lf,
+            stderr=subprocess.STDOUT,
+        )
+    ok = proc.returncode == 0 and is_tau2_done(tau2_out, ckpt["name"], user_name)
+    ev.log(
+        f"[τ²] {'DONE' if ok else 'FAIL'} {ckpt['name']} x {user_name} "
+        f"rc={proc.returncode} ({time.time() - t0:.1f}s)"
+    )
+    return ok
+
+
+def run_nb_unseen(
+    ckpt_name: str,
+    user_name: str,
+    spec: dict,
+    user_specs: dict[str, dict],
+    domain: str,
+    cond: tuple[str, str, str, int],
+    policy_port: int,
+    judge_proxy_url: str,
+    judge_model_name: str,
+    nb_out: Path,
+    nb_trials: int,
+    nb_conc: int,
+    max_steps: int,
+    task_limit: int | None = None,
+) -> tuple[str, str, str, str, int, float, int]:
+    cond_name, noise_cat, user_noise, max_stn = cond
+    out_dir = nb_out / ckpt_name / user_name
+    logs_dir = out_dir / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    save_prefix = out_dir / f"{domain}_{cond_name}"
+    if save_prefix.with_suffix(".json").exists():
+        save_prefix.with_suffix(".json").unlink()
+
+    task_ids = ev.nb_split_ids(domain)
+    if task_limit is not None:
+        task_ids = task_ids[:task_limit]
+
+    cfg_path = logs_dir / f"models_{domain}_{cond_name}.yaml"
+    write_unseen_nb_models_yaml(
+        cfg_path,
+        ckpt_name,
+        policy_port,
+        user_specs,
+        judge_proxy_url,
+        judge_model_name,
+    )
+    cmd = [
+        ev.NB_TAU2_BIN,
+        "run",
+        "--domain",
+        domain,
+        "--task-ids",
+        *task_ids,
+        "--num-trials",
+        str(nb_trials),
+        "--max-concurrency",
+        str(nb_conc),
+        "--agent-llm",
+        "policy_agent",
+        "--user-llm",
+        spec["nb_alias"],
+        "--noise_category",
+        noise_cat,
+        "--noise_nums",
+        "100000",
+        "--max_single_tool_noise",
+        str(max_stn),
+        "--user-noise",
+        user_noise,
+        "--max-steps",
+        str(max_steps),
+        "--seed",
+        "300",
+        "--save-to",
+        str(save_prefix),
+        "--log-level",
+        "WARNING",
+    ]
+    env = os.environ.copy()
+    for k in (
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ):
+        env.pop(k, None)
+    env["TAU2_DATA_DIR"] = ev.NB_DATA_DIR
+    env["TAU2_MODEL_CONFIG_PATH"] = str(cfg_path)
+    env["NOISE_ENV_PATH"] = "/dev/null"
+    env["API_KEY"] = "EMPTY"
+    env["BASE_URL"] = f"{judge_proxy_url}/v1"
+    env["MODEL"] = judge_model_name
+    env["EVAL"] = judge_model_name
+    env["OPENAI_API_KEY"] = "EMPTY"
+    env["OPENAI_API_BASE"] = f"{judge_proxy_url}/v1"
+    env["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
+
+    t0 = time.time()
+    with open(logs_dir / f"{domain}_{cond_name}.log", "w") as lf:
+        proc = subprocess.run(
+            cmd,
+            env=env,
+            input="y\n" * 200,
+            text=True,
+            stdout=lf,
+            stderr=subprocess.STDOUT,
+        )
+    dt = time.time() - t0
+    n_sims = 0
+    n_valid = 0
+    res_json = save_prefix.with_suffix(".json")
+    if res_json.exists():
+        try:
+            sims = json.loads(res_json.read_text()).get("simulations", [])
+            n_sims = len(sims)
+            n_valid = len(ev._valid_nb_sims(sims))
+        except Exception:
+            n_sims = 0
+            n_valid = 0
+        expected = len(task_ids) * nb_trials
+        if proc.returncode != 0 or n_sims < expected or n_valid == 0:
+            try:
+                res_json.unlink()
+            except FileNotFoundError:
+                pass
+    return ckpt_name, user_name, domain, cond_name, proc.returncode, dt, n_sims
+
+
+def write_summary(
+    out_root: Path,
+    tau2_out: Path,
+    nb_out: Path,
+    ckpts: list[dict],
+    nb_trials: int,
+    max_steps: int,
+) -> Path:
+    """Write incremental Markdown summary across unseen 3-user τ² and AgentNoiseBench."""
+    lines = [
+        f"# Unseen Cross-Family 3-User Evaluation Summary (max_steps={max_steps})",
+        "",
+        f"Updated: {time.strftime('%Y-%m-%d %H:%M:%S')}",
+        "",
+        "## 1. τ²-bench Unseen 3-User Matrix (`mean@4`: Airline / Retail / All)",
+        "",
+        "| Checkpoint | ministral-3-3b (A / R / All) | gemma-4-e4b (A / R / All) | glm-4.7-flash (A / R / All) | Unseen Macro (A / R / All) |",
+        "| --- | --- | --- | --- | --- |",
+    ]
+    for c in ckpts:
+        name = c["name"]
+        cells = []
+        vals = {"a": [], "r": [], "all": []}
+        for u in UNSEEN_USER_ORDER:
+            sp = tau2_out / f"{name}__{u}" / "summary.json"
+            if sp.exists():
+                try:
+                    d = json.loads(sp.read_text())
+                    bd = d.get("by_domain", {})
+                    a = bd.get("airline", {}).get("pass1_mean")
+                    r = bd.get("retail", {}).get("pass1_mean")
+                    all_v = d.get("official", {}).get("pass1_mean")
+                    if a is not None and r is not None and all_v is not None:
+                        vals["a"].append(a)
+                        vals["r"].append(r)
+                        vals["all"].append(all_v)
+                        tag = "" if d.get("status") == "complete" else "*"
+                        cells.append(f"{a:.3f} / {r:.3f} / {all_v:.3f}{tag}")
+                        continue
+                except Exception:
+                    pass
+            cells.append("-")
+        if len(vals["all"]) == len(UNSEEN_USER_ORDER):
+            macro = (
+                f"**{sum(vals['a']) / 3:.3f} / {sum(vals['r']) / 3:.3f} / "
+                f"{sum(vals['all']) / 3:.3f}**"
+            )
+        else:
+            macro = "-"
+        lines.append(f"| `{name}` | {' | '.join(cells)} | {macro} |")
+
+    tool_names = [n for n, _, _, _ in ev.NB_CONDITIONS if n.startswith("tool_")]
+    user_names = [n for n, _, _, _ in ev.NB_CONDITIONS if n.startswith("user_")]
+    for u in UNSEEN_USER_ORDER:
+        lines.extend(
+            [
+                "",
+                f"## 2. AgentNoiseBench — Unseen User: `{u}` (Excl)",
+                "",
+                "| Checkpoint | Airline Clean | Airline Tool-5 | Airline User-6 | Retail Clean | Retail Tool-5 | Retail User-6 | IE% | Done |",
+                "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+            ]
+        )
+        for c in ckpts:
+            name = c["name"]
+            res = {}
+            done = tot_sims = ie_sims = 0
+            for dom in ev.NB_DOMAINS:
+                for cond_name, _, _, _ in ev.NB_CONDITIONS:
+                    p = nb_out / name / u / f"{dom}_{cond_name}.json"
+                    if is_nb_done(nb_out, name, u, dom, cond_name, nb_trials):
+                        done += 1
+                        sims = json.loads(p.read_text()).get("simulations", [])
+                        tot_sims += len(sims)
+                        valid = ev._valid_nb_sims(sims)
+                        ie_sims += len(sims) - len(valid)
+                        rews = [
+                            float((s.get("reward_info") or {}).get("reward") or 0.0)
+                            for s in valid
+                        ]
+                        res[(dom, cond_name)] = sum(rews) / len(rews) if rews else 0.0
+
+            def fmt(dom: str, keys: list[str]) -> str:
+                vs = [res[(dom, k)] for k in keys if (dom, k) in res]
+                return (
+                    f"{sum(vs) / len(vs):.3f}"
+                    if len(vs) == len(keys)
+                    else f"{len(vs)}/{len(keys)}"
+                )
+
+            ie_str = f"{100.0 * ie_sims / tot_sims:.1f}%" if tot_sims > 0 else "-"
+            lines.append(
+                f"| `{name}` | {fmt('airline', ['clean'])} | {fmt('airline', tool_names)} | {fmt('airline', user_names)} | "
+                f"{fmt('retail', ['clean'])} | {fmt('retail', tool_names)} | {fmt('retail', user_names)} | {ie_str} | {done}/24 |"
+            )
+
+    out_path = out_root / "SUMMARY.md"
+    out_root.mkdir(parents=True, exist_ok=True)
+    out_path.write_text("\n".join(lines) + "\n")
+    return out_path
+
+
+def resolve_checkpoints(ckpt_names: list[str]) -> list[dict]:
+    found = {c["name"]: c for c in ev.discover_checkpoints()}
+    selected = []
+    for name in ckpt_names:
+        if name not in found:
+            raise KeyError(f"Checkpoint {name!r} not found under {D / 'ppo-runs'}")
+        selected.append(found[name])
+    return selected
+
+
+def ensure_target_gpus_clean(target_gpus: list[int]) -> None:
+    """Assert every pod GPU in `target_gpus` starts below CLEAN_VRAM_LIMIT_MIB."""
+    by_idx = {r["index"]: r for r in ev.query_gpu_stats()}
+    dirty = [
+        (g, by_idx[g]["mem_used"])
+        for g in target_gpus
+        if g in by_idx and by_idx[g]["mem_used"] >= ev.CLEAN_VRAM_LIMIT_MIB
+    ]
+    if dirty:
+        raise RuntimeError(f"Pod GPUs not clean before start: {dirty}")
+
+
+def install_handlers() -> None:
+    def _sig(signum: int, _frame: object) -> None:
+        ev.log(f"Signal {signum}; stopping spawned processes...")
+        ev.stop_all_active_procs()
+        sys.exit(128 + signum)
+
+    signal.signal(signal.SIGTERM, _sig)
+    signal.signal(signal.SIGINT, _sig)
+
+
+def main() -> None:
+    install_handlers()
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--out-root", type=Path, default=DEFAULT_OUT_ROOT)
+    ap.add_argument(
+        "--ckpts",
+        default=",".join(DEFAULT_CKPTS),
+        help="Comma-separated checkpoint names to evaluate.",
+    )
+    ap.add_argument("--gpus", default="0,1,2", help="Three GPU indices inside pod.")
+    ap.add_argument(
+        "--judge-mode",
+        choices=("external", "local-fp8"),
+        default="local-fp8",
+        help="external: connect to remote 27B-BF16 gateway; local-fp8: host FP8 27B on GPU 0.",
+    )
+    ap.add_argument("--judge-url", default=None, help="External 27B gateway URL.")
+    ap.add_argument(
+        "--judge-endpoint-json",
+        default=None,
+        help="Optional JSON file containing base_url & model for external 27B judge.",
+    )
+    ap.add_argument("--judge-model", default=None, help="External judge model name.")
+    ap.add_argument(
+        "--judge-api-key-file",
+        default=DEFAULT_JUDGE_API_KEY_FILE,
+        help="File containing bearer token for external judge gateway.",
+    )
+    ap.add_argument("--tau2-repeats", type=int, default=4)
+    ap.add_argument("--tau2-tasks", default=None, help="Optional subset for smoke.")
+    ap.add_argument("--nb-trials", type=int, default=1)
+    ap.add_argument("--nb-conc", type=int, default=12)
+    ap.add_argument("--nb-parallel", type=int, default=6)
+    ap.add_argument("--nb-task-limit", type=int, default=None)
+    ap.add_argument("--max-steps", type=int, default=200)
+    ap.add_argument("--skip-tau2", action="store_true")
+    ap.add_argument("--skip-nb", action="store_true")
+    ap.add_argument("--dry-run", action="store_true")
+    args = ap.parse_args()
+
+    gpus = [int(x) for x in args.gpus.split(",") if x.strip()]
+    layout = plan_3gpu_layout(args.judge_mode, gpus)
+    user_specs = get_unseen_user_specs()
+    ckpt_names = [x.strip() for x in args.ckpts.split(",") if x.strip()]
+
+    if args.judge_mode == "external":
+        ext_url, judge_model_name, ext_key = resolve_external_judge(
+            args.judge_url,
+            args.judge_endpoint_json,
+            args.judge_model,
+            args.judge_api_key_file,
+        )
+        judge_backend_spec = {
+            "name": "external-27b",
+            "url": ext_url,
+            "key": ext_key,
+            "weight": 32,
+        }
+    else:
+        judge_model_name = ev.LOCAL_27B_MODEL
+        judge_backend_spec = {
+            "name": "local-fp8-27b",
+            "url": f"http://127.0.0.1:{layout['judge_slot']['port']}",
+            "key": "EMPTY",
+            "weight": layout["judge_slot"]["max_bs"],
+        }
+
+    ev.log(
+        f"Plan judge_mode={args.judge_mode} model={judge_model_name} layout={layout}"
+    )
+    for u in UNSEEN_USER_ORDER:
+        sp = user_specs[u]
+        ev.log(
+            f"  User {u:15s}: served={sp['served_name']} path={sp['model_path']} "
+            f"disable_thinking={sp['disable_thinking']}"
+        )
+
+    ckpts = resolve_checkpoints(ckpt_names)
+    tau2_out = args.out_root / "tau2"
+    nb_out = args.out_root / f"noisebench-ms{args.max_steps}"
+    for c in ckpts:
+        m_t2 = [
+            u for u in UNSEEN_USER_ORDER if not is_tau2_done(tau2_out, c["name"], u)
+        ]
+        m_nb = [
+            (u, d, cond[0])
+            for u in UNSEEN_USER_ORDER
+            for d in ev.NB_DOMAINS
+            for cond in ev.NB_CONDITIONS
+            if not is_nb_done(nb_out, c["name"], u, d, cond[0], args.nb_trials)
+        ]
+        ev.log(
+            f"  Ckpt {c['name']:36s}: pending_tau2={len(m_t2)}/3 pending_nb={len(m_nb)}/72"
+        )
+
+    if args.dry_run:
+        return
+
+    ensure_target_gpus_clean(gpus)
+    args.out_root.mkdir(parents=True, exist_ok=True)
+    tau2_out.mkdir(parents=True, exist_ok=True)
+    nb_out.mkdir(parents=True, exist_ok=True)
+    base_config = args.out_root / "eval_base_config.yaml"
+    if not base_config.exists():
+        shutil.copy2(ev.PREV_TAU2_ROOT / "eval_base_config.yaml", base_config)
+
+    # Probe external judge before starting GPU user servers
+    if args.judge_mode == "external":
+        smoke_probe_strict(
+            judge_backend_spec["url"],
+            judge_model_name,
+            judge_backend_spec["key"],
+            disable_thinking=True,
+        )
+
+    logs_dir = args.out_root / "_server_logs"
+    judge_proxy: ev.Local27BLBProxy | None = None
+    try:
+        # Boot user servers (+ local FP8 judge if selected) sequentially per GPU, parallel across GPUs
+        def _boot_gpu(g: int) -> None:
+            if layout["judge_slot"] and layout["judge_slot"]["gpu"] == g:
+                js = layout["judge_slot"]
+                ev.start_extra_27b_server(
+                    gpu_id=g,
+                    port=js["port"],
+                    log_path=logs_dir / f"judge_27b_fp8_gpu{g}.log",
+                    max_bs=js["max_bs"],
+                    mem_fraction=js["mem_fraction"],
+                    context_length=65536,
+                    use_nextn=True,
+                )
+            for uname, frac, bs in layout["user_slots"].get(g, []):
+                start_user_sglang_server(
+                    uname,
+                    user_specs[uname],
+                    g,
+                    frac,
+                    bs,
+                    logs_dir / f"user_{uname}_gpu{g}.log",
+                )
+
+        with ThreadPoolExecutor(max_workers=2) as boot_ex:
+            futs = [boot_ex.submit(_boot_gpu, g) for g in sorted(layout["user_slots"])]
+            for f in as_completed(futs):
+                f.result()
+
+        judge_proxy = ev.Local27BLBProxy(
+            backends=[judge_backend_spec],
+            port=layout["judge_proxy_port"],
+            force_disable_thinking=True,
+            default_max_tokens=4096,
+            default_temperature=0.0,
+        )
+        judge_proxy.start()
+
+        pol_gpu = layout["policy_gpu"]
+        pol_port = layout["policy_port"]
+        for c in ckpts:
+            need_t2 = [
+                u
+                for u in UNSEEN_USER_ORDER
+                if not args.skip_tau2 and not is_tau2_done(tau2_out, c["name"], u)
+            ]
+            need_nb = [
+                (u, dom, cond)
+                for u in UNSEEN_USER_ORDER
+                for dom in ev.NB_DOMAINS
+                for cond in ev.NB_CONDITIONS
+                if not args.skip_nb
+                and not is_nb_done(nb_out, c["name"], u, dom, cond[0], args.nb_trials)
+            ]
+            if not need_t2 and not need_nb:
+                continue
+
+            pol_proc = ev.start_sglang_server(
+                c,
+                pol_gpu,
+                pol_port,
+                logs_dir / f"policy_{c['name']}_gpu{pol_gpu}.log",
+                mem_fraction=0.80,
+                max_running_requests=96,
+                sglang_stack="qwen38",
+            )
+            try:
+                if need_t2:
+                    # Run the 3 unseen users sequentially per checkpoint so policy & users keep high cache hit rates
+                    for idx, u in enumerate(need_t2):
+                        ok = run_tau2_attached(
+                            ckpt=c,
+                            user_name=u,
+                            spec=user_specs[u],
+                            policy_gpu=pol_gpu,
+                            policy_port=pol_port,
+                            judge_proxy_url=judge_proxy.base_url,
+                            judge_model_name=judge_model_name,
+                            base_config=base_config,
+                            tau2_out=tau2_out,
+                            repeats=args.tau2_repeats,
+                            port_base=21000 + idx * 200,
+                            tasks_filter=args.tau2_tasks,
+                        )
+                        write_summary(
+                            args.out_root,
+                            tau2_out,
+                            nb_out,
+                            ckpts,
+                            args.nb_trials,
+                            args.max_steps,
+                        )
+                        if not ok:
+                            raise RuntimeError(f"τ² failed for {c['name']} x {u}")
+
+                if need_nb:
+                    # LPT order: retail before airline, slowest conditions first, interleaved across 3 unseen users
+                    by_user: dict[str, list[tuple[str, str, tuple]]] = {
+                        u: [] for u in UNSEEN_USER_ORDER
+                    }
+                    for u, dom, cond in need_nb:
+                        by_user[u].append((u, dom, cond))
+                    for u, lst in by_user.items():
+                        lst.sort(
+                            key=lambda item: (
+                                ev.NB_DOMAIN_LPT_RANK.get(item[1], 99),
+                                ev.NB_COND_LPT_RANK.get(item[2][0], 99),
+                            )
+                        )
+                    ordered: list[tuple[str, str, tuple]] = []
+                    max_n = max((len(v) for v in by_user.values()), default=0)
+                    for i in range(max_n):
+                        for u in UNSEEN_USER_ORDER:
+                            if i < len(by_user[u]):
+                                ordered.append(by_user[u][i])
+
+                    ev.log(
+                        f"[NB] Running {len(ordered)} jobs for {c['name']} "
+                        f"(parallel={args.nb_parallel}, conc={args.nb_conc})"
+                    )
+                    fails = 0
+                    with ThreadPoolExecutor(max_workers=args.nb_parallel) as ex:
+                        futs = [
+                            ex.submit(
+                                run_nb_unseen,
+                                c["name"],
+                                u,
+                                user_specs[u],
+                                user_specs,
+                                dom,
+                                cond,
+                                pol_port,
+                                judge_proxy.base_url,
+                                judge_model_name,
+                                nb_out,
+                                args.nb_trials,
+                                args.nb_conc,
+                                args.max_steps,
+                                args.nb_task_limit,
+                            )
+                            for u, dom, cond in ordered
+                        ]
+                        for done_i, fut in enumerate(as_completed(futs), 1):
+                            cname, u, dom, cond_name, rc, dt, n_sims = fut.result()
+                            if rc != 0 or not is_nb_done(
+                                nb_out, cname, u, dom, cond_name, args.nb_trials
+                            ):
+                                fails += 1
+                                ev.log(
+                                    f"[NB] FAIL {cname} {u}/{dom}/{cond_name} rc={rc} sims={n_sims} ({dt:.1f}s)"
+                                )
+                            if done_i % 6 == 0 or done_i == len(ordered):
+                                write_summary(
+                                    args.out_root,
+                                    tau2_out,
+                                    nb_out,
+                                    ckpts,
+                                    args.nb_trials,
+                                    args.max_steps,
+                                )
+                    if fails:
+                        raise RuntimeError(
+                            f"{fails} AgentNoiseBench runs failed for {c['name']}"
+                        )
+            finally:
+                ev.stop_process(pol_proc)
+                time.sleep(3)
+
+        sp = write_summary(
+            args.out_root, tau2_out, nb_out, ckpts, args.nb_trials, args.max_steps
+        )
+        ev.log(f"ALL DONE. Summary written to {sp}")
+    finally:
+        if judge_proxy is not None:
+            judge_proxy.stop()
+        ev.stop_all_active_procs()
+
+
+if __name__ == "__main__":
+    main()
