@@ -79,7 +79,7 @@ export AREAL_PORT_RANGE=10000:29999
 export PYTHONPATH=\$REPO
 mkdir -p $OUT_ROOT
 cd \$REPO
-exec \$REPO/.venv/bin/python -u \$REPO/scripts/benchmark/eval/eval_unseen_crossfamily.py $QUOTED_EVAL_ARGS 2>&1 | tee -a $OUT_ROOT/rjob.log
+\$REPO/.venv/bin/python -u \$REPO/scripts/benchmark/eval/eval_unseen_crossfamily.py $QUOTED_EVAL_ARGS 2>&1 | tee -a $OUT_ROOT/rjob.log
 EOF
 )
 
