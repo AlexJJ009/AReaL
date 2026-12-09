@@ -67,6 +67,27 @@ export PYTHONPATH=\$REPO
 mkdir -p "$COLBENCH_OUT" "$UNSEEN_OUT"
 cd \$REPO
 
+echo "=== [Precheck] Pod GPU devices & VRAM cleanliness ==="
+ls -la /dev/nvidia* 2>/dev/null || true
+_gpu_clean=0
+for _g in \$(seq 1 13); do
+  _smi="\$(/usr/bin/nvidia-smi --query-gpu=index,pci.bus_id,uuid,memory.used,memory.free,memory.total --format=csv,noheader,nounits 2>&1 || true)"
+  echo "[\$(date +%T)] nvidia-smi (\$_g/13): \$_smi"
+  _used="\$(echo "\$_smi" | head -n 1 | awk -F',' '{gsub(/ /,"",\$4); print \$4}')"
+  if [[ "\$_used" =~ ^[0-9]+$ ]] && (( _used < 2048 )); then
+    _gpu_clean=1
+    break
+  fi
+  /usr/bin/nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_memory --format=csv 2>&1 || true
+  if (( _g < 13 )); then
+    sleep 10
+  fi
+done
+if (( _gpu_clean == 0 )); then
+  echo "ERROR: Assigned GPU still has >=2048 MiB VRAM occupied after 120s wait; aborting before SGLang startup." >&2
+  exit 1
+fi
+
 # Verify gemma-4-12B-it finished downloading if selected (wait up to 30 min if .part exists)
 if [[ ",$UNSEEN_USERS," == *",gemma-4-12b,"* ]]; then
   for _w in \$(seq 1 60); do
