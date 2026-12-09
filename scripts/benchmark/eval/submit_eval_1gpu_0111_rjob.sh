@@ -2,8 +2,8 @@
 # Submit a 1-GPU serial offline evaluation RJob on host 0111 (priority=6) so it can
 # immediately claim the single free H200 slot (~247 GiB free RAM) on 0111.
 #
-# Execution order (all checkpointed & resumable; L1 RadixCache ON for all SGLang 0.5.23
-# servers; 32 GiB write_back HiCache enabled for tight 4B Policy during 3-model unseen eval):
+# Execution order (all checkpointed & resumable; strictly L1 RadixCache ON, HiCache OFF
+# across all SGLang 0.5.23 servers for consistent evaluation configuration):
 #   Phase 1: ColBench-Backend (n=1000, T=0, max_steps=10) on base-sft-step0 x 6 users
 #            (3 unseen cross-family + 3 Qwen with local FP8 strong user).
 #   Phase 2: Unseen cross-family τ²-bench (mean@4) on 4 core checkpoints:
@@ -45,7 +45,7 @@ COLBENCH_CONC="${COLBENCH_CONC:-64}"
 
 UNSEEN_OUT="${UNSEEN_OUT:-/root/phai-data/lgx/eval-runs/20261208-unseen-crossfamily}"
 UNSEEN_CKPTS="${UNSEEN_CKPTS:-base-sft-step0,retail-base-1user-27b-whiten-step120,retail-m1-uacritic-bal-step120,retail-grpo-3user-groupmixed-step120}"
-POLICY_HICACHE_GB="${POLICY_HICACHE_GB:-24}"
+POLICY_HICACHE_GB="${POLICY_HICACHE_GB:-0}"
 
 POD_CMD=$(cat <<EOF
 set -euo pipefail

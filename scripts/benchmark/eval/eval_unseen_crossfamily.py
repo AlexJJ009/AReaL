@@ -1026,8 +1026,8 @@ def main() -> None:
     ap.add_argument(
         "--policy-hicache-gb",
         type=int,
-        default=None,
-        help="Optional L2 Host-RAM HiCache GB for 4B policy (default: 32 in 1-GPU serial, 0 in 3-GPU).",
+        default=0,
+        help="Optional L2 Host-RAM HiCache GB for 4B policy (default: 0 = L1 RadixCache only).",
     )
     ap.add_argument("--policy-hicache-policy", default="write_back")
     ap.add_argument(
@@ -1062,11 +1062,7 @@ def main() -> None:
 
     gpus = [int(x) for x in args.gpus.split(",") if x.strip()]
     layout = plan_eval_layout(args.judge_mode, gpus)
-    policy_hicache_gb = (
-        args.policy_hicache_gb
-        if args.policy_hicache_gb is not None
-        else (32 if layout["serial_1gpu"] else 0)
-    )
+    policy_hicache_gb = int(args.policy_hicache_gb or 0)
     user_specs = get_unseen_user_specs()
     ckpt_names = [x.strip() for x in args.ckpts.split(",") if x.strip()]
 

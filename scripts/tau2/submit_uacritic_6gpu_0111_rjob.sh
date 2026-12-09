@@ -124,8 +124,7 @@ echo "=== [4/4] Offline Step-120 Eval (3-User τ²-bench + AgentNoiseBench ms200
   --ckpt-prefix "\$EVAL_CKPTS" \
   --nb-max-priority 9 \
   --max-steps 200 \
-  --policy-hicache-gb 48 \
-  --policy-hicache-write-policy write_back
+  --policy-hicache-gb 0
 EOF
 )
 
