@@ -1050,9 +1050,17 @@ def write_summary(
                 try:
                     d = json.loads(sp.read_text())
                     bd = d.get("by_domain", {})
+                    off = d.get("official", {})
+                    off_bd = off.get("by_domain", {})
                     a = bd.get("airline", {}).get("pass1_mean")
+                    if a is None:
+                        a = off_bd.get("airline", {}).get("avg_reward")
                     r = bd.get("retail", {}).get("pass1_mean")
-                    all_v = d.get("official", {}).get("pass1_mean")
+                    if r is None:
+                        r = off_bd.get("retail", {}).get("avg_reward")
+                    all_v = off.get("overall", {}).get("avg_reward")
+                    if all_v is None:
+                        all_v = off.get("pass1_mean")
                     if a is not None and r is not None and all_v is not None:
                         vals["a"].append(a)
                         vals["r"].append(r)

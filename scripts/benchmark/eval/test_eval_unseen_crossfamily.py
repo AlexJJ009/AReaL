@@ -200,3 +200,40 @@ def test_compute_tau2_heterogeneity_profile(tmp_path):
     assert prof["zero_write_pct"] == 50.0
     assert prof["empty_msg_pct"] == 50.0
     assert prof["transfer_pct"] == 50.0
+
+
+def test_write_summary_reads_official_overall_avg_reward(tmp_path):
+    tau2_out = tmp_path / "tau2"
+    nb_out = tmp_path / "noisebench-ms200"
+    cell = tau2_out / "base-sft-step0__ministral-3-3b"
+    cell.mkdir(parents=True)
+    (cell / "summary.json").write_text(
+        json.dumps(
+            {
+                "status": "complete",
+                "by_domain": {
+                    "airline": {"pass1_mean": 0.175},
+                    "retail": {"pass1_mean": 0.29375},
+                },
+                "official": {
+                    "by_domain": {
+                        "airline": {"avg_reward": 0.175},
+                        "retail": {"avg_reward": 0.29375},
+                    },
+                    "overall": {"avg_reward": 0.25416666666666665},
+                },
+            }
+        )
+    )
+    out = uc.write_summary(
+        tmp_path,
+        tau2_out,
+        nb_out,
+        [{"name": "base-sft-step0"}],
+        nb_trials=1,
+        max_steps=200,
+        user_order=("ministral-3-3b",),
+    )
+    txt = out.read_text()
+    assert "0.175 / 0.294 / 0.254" in txt
+    assert "**0.175 / 0.294 / 0.254**" in txt
