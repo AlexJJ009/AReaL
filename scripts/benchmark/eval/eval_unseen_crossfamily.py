@@ -272,6 +272,40 @@ _SERIAL_1GPU_USER_PLANS: dict[str, dict] = {
 }
 
 
+_SERIAL_1GPU_EXTERNAL_JUDGE_PLANS: dict[str, dict] = {
+    "ministral-3-3b": {
+        "user_mem": 0.28,
+        "user_bs": 64,
+        "user_ctx": 65536,
+        "judge_mem": 0.0,
+        "judge_bs": 0,
+        "judge_ctx": 0,
+        "policy_mem": 0.58,
+        "policy_bs": 96,
+    },
+    "gemma-4-e4b": {
+        "user_mem": 0.36,
+        "user_bs": 64,
+        "user_ctx": 65536,
+        "judge_mem": 0.0,
+        "judge_bs": 0,
+        "judge_ctx": 0,
+        "policy_mem": 0.50,
+        "policy_bs": 96,
+    },
+    "glm-4.7-flash": {
+        "user_mem": 0.56,
+        "user_bs": 32,
+        "user_ctx": 65536,
+        "judge_mem": 0.0,
+        "judge_bs": 0,
+        "judge_ctx": 0,
+        "policy_mem": 0.34,
+        "policy_bs": 64,
+    },
+}
+
+
 def plan_eval_layout(judge_mode: str, gpus: list[int]) -> dict:
     """Plan GPU placements for 1-GPU serial or 3-GPU parallel unseen cross-family eval."""
     if len(gpus) == 1:
@@ -283,6 +317,11 @@ def plan_eval_layout(judge_mode: str, gpus: list[int]) -> dict:
             if judge_mode == "local-fp8"
             else None
         )
+        plan_src = (
+            _SERIAL_1GPU_EXTERNAL_JUDGE_PLANS
+            if judge_mode == "external"
+            else _SERIAL_1GPU_USER_PLANS
+        )
         return {
             "gpus": [g0],
             "serial_1gpu": True,
@@ -291,9 +330,7 @@ def plan_eval_layout(judge_mode: str, gpus: list[int]) -> dict:
             "judge_proxy_port": 30099,
             "user_slots": {},
             "judge_slot": judge_slot,
-            "serial_user_plans": {
-                u: dict(_SERIAL_1GPU_USER_PLANS[u]) for u in UNSEEN_USER_ORDER
-            },
+            "serial_user_plans": {u: dict(plan_src[u]) for u in UNSEEN_USER_ORDER},
         }
     return plan_3gpu_layout(judge_mode, gpus)
 
@@ -1257,9 +1294,18 @@ def main() -> None:
                                         ev.NB_COND_LPT_RANK.get(item[2][0], 99),
                                     ),
                                 )
-                                nb_par = min(args.nb_parallel, 4)
-                                nb_c = min(
-                                    args.nb_conc, 8 if u == "glm-4.7-flash" else 12
+                                nb_par = (
+                                    min(args.nb_parallel, 6)
+                                    if layout["judge_slot"] is None
+                                    else min(args.nb_parallel, 4)
+                                )
+                                nb_c = (
+                                    min(args.nb_conc, 12)
+                                    if layout["judge_slot"] is None
+                                    else min(
+                                        args.nb_conc,
+                                        8 if u == "glm-4.7-flash" else 12,
+                                    )
                                 )
                                 ev.log(
                                     f"[1-GPU NB] Running {len(ordered)} jobs for {c['name']} x {u} "

@@ -47,6 +47,8 @@ USER_SEQ_MIN_TOKENS="${USER_SEQ_MIN_TOKENS:-128}"
 GRAD_COS_FREQ="${GRAD_COS_FREQ:-10}"
 CHECKPOINT_KEEP="${CHECKPOINT_KEEP:-2}"
 RUN_BAL_CONTROL="${RUN_BAL_CONTROL:-1}"
+EXTERNAL_JUDGE_URL="${EXTERNAL_JUDGE_URL:-http://100.96.66.33:23010/v1}"
+EXTERNAL_JUDGE_MODEL="${EXTERNAL_JUDGE_MODEL:-Qwen/Qwen3.8-27B-BF16}"
 
 POD_CMD=$(cat <<EOF
 set -euo pipefail
@@ -92,6 +94,19 @@ TRAIN_4GPU_OVRS=(
   rollout.backend=sglang:d1p1t1
   actor.backend=fsdp:d3p1t1
 )
+
+if [[ -n "$EXTERNAL_JUDGE_URL" ]]; then
+  _jkey="\$(cat "\$SGLANG_API_KEY_FILE" 2>/dev/null || echo EMPTY)"
+  if curl -fsS --max-time 5 -H "Authorization: Bearer \${_jkey}" "${EXTERNAL_JUDGE_URL%/}/models" >/dev/null 2>&1; then
+    echo "=== Offloading training NL_ASSERTION judge to external $EXTERNAL_JUDGE_URL ($EXTERNAL_JUDGE_MODEL) ==="
+    TRAIN_4GPU_OVRS+=(
+      "econfig.nl_judge_llm=openai/$EXTERNAL_JUDGE_MODEL"
+      "econfig.nl_judge_llm_base_url=$EXTERNAL_JUDGE_URL"
+    )
+  else
+    echo "=== External judge unreachable at $EXTERNAL_JUDGE_URL; keeping local GPU 0 FP8 judge ==="
+  fi
+fi
 
 STUDY_ROOT="\$D/ppo-runs/user-aware-ppo"
 WARMUP_MEM="\$STUDY_ROOT/$WARMUP_ARM/user_memory_state.json"

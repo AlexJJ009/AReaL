@@ -46,6 +46,10 @@ COLBENCH_CONC="${COLBENCH_CONC:-64}"
 UNSEEN_OUT="${UNSEEN_OUT:-/root/phai-data/lgx/eval-runs/20261208-unseen-crossfamily}"
 UNSEEN_CKPTS="${UNSEEN_CKPTS:-base-sft-step0,retail-base-1user-27b-whiten-step120,retail-m1-uacritic-bal-step120,retail-grpo-3user-groupmixed-step120}"
 POLICY_HICACHE_GB="${POLICY_HICACHE_GB:-0}"
+JUDGE_MODE="${JUDGE_MODE:-external}"
+JUDGE_URL="${JUDGE_URL:-http://100.96.66.33:23010/v1}"
+JUDGE_MODEL="${JUDGE_MODEL:-Qwen/Qwen3.8-27B-BF16}"
+JUDGE_API_KEY_FILE="${JUDGE_API_KEY_FILE:-/root/phai-data/root-config/phai-dev/home/.config/phai-keys/sglang-gateway.key}"
 
 POD_CMD=$(cat <<EOF
 set -euo pipefail
@@ -74,14 +78,29 @@ echo "=== [Phase 1/3] ColBench-Backend 1-GPU serial (all 6 users, FP8 strong) ==
   --policy-hicache-gb 0 \
   2>&1 | tee -a "$COLBENCH_OUT/rjob.log"
 
+JUDGE_ARGS=(--judge-mode local-fp8)
+if [[ "$JUDGE_MODE" == "external" && -n "$JUDGE_URL" ]]; then
+  _jkey="\$(cat "$JUDGE_API_KEY_FILE" 2>/dev/null || echo EMPTY)"
+  if curl -fsS --max-time 5 -H "Authorization: Bearer \${_jkey}" "${JUDGE_URL%/}/models" >/dev/null 2>&1; then
+    echo "=== External 27B-BF16 Judge healthy at $JUDGE_URL ($JUDGE_MODEL); offloading judge off GPU 0 ==="
+    JUDGE_ARGS=(
+      --judge-mode external
+      --judge-url "$JUDGE_URL"
+      --judge-model "$JUDGE_MODEL"
+      --judge-api-key-file "$JUDGE_API_KEY_FILE"
+    )
+  else
+    echo "=== WARNING: External judge unreachable at $JUDGE_URL; falling back to local-fp8 ==="
+  fi
+fi
+
 echo "=== [Phase 2/3] Unseen Cross-Family τ²-bench (4 ckpts x 3 unseen users, 1-GPU serial) ==="
 \$REPO/.venv/bin/python -u \$REPO/scripts/benchmark/eval/eval_unseen_crossfamily.py \
   --out-root "$UNSEEN_OUT" \
   --ckpts "$UNSEEN_CKPTS" \
   --gpus 0 \
-  --judge-mode local-fp8 \
+  "\${JUDGE_ARGS[@]}" \
   --policy-hicache-gb "$POLICY_HICACHE_GB" \
-  --policy-hicache-policy write_back \
   --skip-nb \
   2>&1 | tee -a "$UNSEEN_OUT/rjob.log"
 
@@ -90,9 +109,8 @@ echo "=== [Phase 3/3] Unseen Cross-Family AgentNoiseBench ms200 (4 ckpts x 3 uns
   --out-root "$UNSEEN_OUT" \
   --ckpts "$UNSEEN_CKPTS" \
   --gpus 0 \
-  --judge-mode local-fp8 \
+  "\${JUDGE_ARGS[@]}" \
   --policy-hicache-gb "$POLICY_HICACHE_GB" \
-  --policy-hicache-policy write_back \
   --skip-tau2 \
   2>&1 | tee -a "$UNSEEN_OUT/rjob.log"
 EOF

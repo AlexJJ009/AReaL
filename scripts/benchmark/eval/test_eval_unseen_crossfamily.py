@@ -47,6 +47,15 @@ def test_plan_3gpu_and_1gpu_layout_external_and_local_fp8():
         tot = plan["user_mem"] + plan["judge_mem"] + plan["policy_mem"]
         assert tot <= 0.93, f"VRAM budget too tight for {u}: {tot}"
 
+    s1_ext = uc.plan_eval_layout("external", [0])
+    assert s1_ext["serial_1gpu"] is True
+    assert s1_ext["judge_slot"] is None
+    for u, plan in s1_ext["serial_user_plans"].items():
+        assert plan["judge_mem"] == 0.0
+        tot = plan["user_mem"] + plan["policy_mem"]
+        assert tot <= 0.91, f"External-judge 1-GPU budget too tight for {u}: {tot}"
+        assert plan["policy_mem"] >= 0.34
+
     with pytest.raises(ValueError, match="Expected 1 or 3 GPUs"):
         uc.plan_3gpu_layout("external", [0, 1])
 
