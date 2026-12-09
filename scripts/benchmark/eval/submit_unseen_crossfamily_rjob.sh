@@ -73,6 +73,9 @@ printf -v QUOTED_EVAL_ARGS '%q ' "${EVAL_CMD_ARGS[@]}"
 POD_CMD=$(cat <<EOF
 set -euo pipefail
 ln -sfn /mnt/shared-storage-gpfs2/gpfs2-agent-sle/phai-labs /root/phai-data
+ln -sfn /root/phai-data/root-config/phai-dev /root/phai-dev
+mkdir -p /root/.local/share/uv
+ln -sfn /root/phai-data/lgx/.uv-python /root/.local/share/uv/python
 D=/root/phai-data/lgx
 REPO=\$D/Areal
 if [[ -f \$D/bin/lib.sh ]]; then source \$D/bin/lib.sh; fi

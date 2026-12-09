@@ -35,8 +35,8 @@ done
 JOB_NAME="${JOB_NAME:-lgx-eval-1gpu-0111}"
 NODE_TAG="${NODE_TAG:-node/gpu-lg-cmc-h-h200-0111.host.h.pjlab.org.cn}"
 PRIORITY="${PRIORITY:-6}"
-NUM_CPUS="${NUM_CPUS:-20}"
-MEM_MIB="${MEM_MIB:-196608}"
+NUM_CPUS="${NUM_CPUS:-16}"
+MEM_MIB="${MEM_MIB:-131072}"
 
 COLBENCH_OUT="${COLBENCH_OUT:-/root/phai-data/lgx/eval-runs/20261209-colbench-backend-all}"
 COLBENCH_CKPTS="${COLBENCH_CKPTS:-base-sft-step0}"
@@ -45,12 +45,14 @@ COLBENCH_CONC="${COLBENCH_CONC:-64}"
 
 UNSEEN_OUT="${UNSEEN_OUT:-/root/phai-data/lgx/eval-runs/20261208-unseen-crossfamily}"
 UNSEEN_CKPTS="${UNSEEN_CKPTS:-base-sft-step0,retail-base-1user-27b-whiten-step120,retail-m1-uacritic-bal-step120,retail-grpo-3user-groupmixed-step120}"
-POLICY_HICACHE_GB="${POLICY_HICACHE_GB:-32}"
+POLICY_HICACHE_GB="${POLICY_HICACHE_GB:-24}"
 
 POD_CMD=$(cat <<EOF
 set -euo pipefail
 ln -sfn /mnt/shared-storage-gpfs2/gpfs2-agent-sle/phai-labs /root/phai-data
 ln -sfn /root/phai-data/root-config/phai-dev /root/phai-dev
+mkdir -p /root/.local/share/uv
+ln -sfn /root/phai-data/lgx/.uv-python /root/.local/share/uv/python
 D=/root/phai-data/lgx
 REPO=\$D/Areal
 if [[ -f \$D/bin/lib.sh ]]; then source \$D/bin/lib.sh; fi
