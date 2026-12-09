@@ -48,6 +48,7 @@ DEFAULT_CKPTS = (
 )
 
 UNSEEN_USER_ORDER = ("ministral-3-3b", "gemma-4-e4b", "glm-4.7-flash")
+EXTRA3_USER_ORDER = ("glm-4.6v-flash", "gpt-oss-20b", "gemma-4-12b")
 _NON_WRITE_TOOLS = frozenset(
     {
         "calculate",
@@ -238,6 +239,62 @@ def get_unseen_user_specs() -> dict[str, dict]:
     }
 
 
+def get_all_candidate_user_specs() -> dict[str, dict]:
+    """Return serving specs for the primary 3 unseen users plus extra candidate models."""
+    specs = get_unseen_user_specs()
+    specs.update(
+        {
+            "gemma-4-12b": {
+                "model_path": str(D / "models/gemma-4-12B-it"),
+                "served_name": "google/gemma-4-12B-it",
+                "nb_alias": "user_gemma_4_12b",
+                "tool_parser": "gemma4",
+                "reasoning_parser": "gemma4",
+                "dtype": "bfloat16",
+                "kv_cache_dtype": "auto",
+                "disable_thinking": True,
+                "reasoning_effort": None,
+                "tau2_concurrency": 64,
+                "context_length": 65536,
+                "port": 31004,
+            },
+            "glm-4.6v-flash": {
+                "model_path": resolve_hf_snapshot(
+                    SHARED_HF_HUB / "models--zai-org--GLM-4.6V-Flash"
+                ),
+                "served_name": "zai-org/GLM-4.6V-Flash",
+                "nb_alias": "user_glm_4_6v_flash",
+                "tool_parser": "glm45",
+                "reasoning_parser": "glm45",
+                "dtype": "bfloat16",
+                "kv_cache_dtype": "auto",
+                "disable_thinking": True,
+                "reasoning_effort": None,
+                "tau2_concurrency": 64,
+                "context_length": 65536,
+                "port": 31005,
+            },
+            "gpt-oss-20b": {
+                "model_path": resolve_hf_snapshot(
+                    SHARED_HF_HUB / "models--openai--gpt-oss-20b"
+                ),
+                "served_name": "openai/gpt-oss-20b",
+                "nb_alias": "user_gpt_oss_20b",
+                "tool_parser": "gpt-oss",
+                "reasoning_parser": "gpt-oss",
+                "dtype": "auto",
+                "kv_cache_dtype": "auto",
+                "disable_thinking": False,
+                "reasoning_effort": "low",
+                "tau2_concurrency": 48,
+                "context_length": 65536,
+                "port": 31006,
+            },
+        }
+    )
+    return specs
+
+
 _SERIAL_1GPU_USER_PLANS: dict[str, dict] = {
     "ministral-3-3b": {
         "user_mem": 0.20,
@@ -268,6 +325,36 @@ _SERIAL_1GPU_USER_PLANS: dict[str, dict] = {
         "judge_ctx": 16384,
         "policy_mem": 0.15,
         "policy_bs": 32,
+    },
+    "gemma-4-12b": {
+        "user_mem": 0.30,
+        "user_bs": 48,
+        "user_ctx": 32768,
+        "judge_mem": 0.38,
+        "judge_bs": 12,
+        "judge_ctx": 32768,
+        "policy_mem": 0.22,
+        "policy_bs": 48,
+    },
+    "glm-4.6v-flash": {
+        "user_mem": 0.28,
+        "user_bs": 48,
+        "user_ctx": 32768,
+        "judge_mem": 0.40,
+        "judge_bs": 12,
+        "judge_ctx": 32768,
+        "policy_mem": 0.22,
+        "policy_bs": 48,
+    },
+    "gpt-oss-20b": {
+        "user_mem": 0.28,
+        "user_bs": 32,
+        "user_ctx": 32768,
+        "judge_mem": 0.40,
+        "judge_bs": 12,
+        "judge_ctx": 32768,
+        "policy_mem": 0.22,
+        "policy_bs": 48,
     },
 }
 
@@ -303,10 +390,44 @@ _SERIAL_1GPU_EXTERNAL_JUDGE_PLANS: dict[str, dict] = {
         "policy_mem": 0.34,
         "policy_bs": 64,
     },
+    "gemma-4-12b": {
+        "user_mem": 0.40,
+        "user_bs": 64,
+        "user_ctx": 65536,
+        "judge_mem": 0.0,
+        "judge_bs": 0,
+        "judge_ctx": 0,
+        "policy_mem": 0.48,
+        "policy_bs": 96,
+    },
+    "glm-4.6v-flash": {
+        "user_mem": 0.38,
+        "user_bs": 64,
+        "user_ctx": 65536,
+        "judge_mem": 0.0,
+        "judge_bs": 0,
+        "judge_ctx": 0,
+        "policy_mem": 0.50,
+        "policy_bs": 96,
+    },
+    "gpt-oss-20b": {
+        "user_mem": 0.36,
+        "user_bs": 48,
+        "user_ctx": 65536,
+        "judge_mem": 0.0,
+        "judge_bs": 0,
+        "judge_ctx": 0,
+        "policy_mem": 0.50,
+        "policy_bs": 96,
+    },
 }
 
 
-def plan_eval_layout(judge_mode: str, gpus: list[int]) -> dict:
+def plan_eval_layout(
+    judge_mode: str,
+    gpus: list[int],
+    user_order: tuple[str, ...] = UNSEEN_USER_ORDER,
+) -> dict:
     """Plan GPU placements for 1-GPU serial or 3-GPU parallel unseen cross-family eval."""
     if len(gpus) == 1:
         g0 = gpus[0]
@@ -330,7 +451,7 @@ def plan_eval_layout(judge_mode: str, gpus: list[int]) -> dict:
             "judge_proxy_port": 30099,
             "user_slots": {},
             "judge_slot": judge_slot,
-            "serial_user_plans": {u: dict(plan_src[u]) for u in UNSEEN_USER_ORDER},
+            "serial_user_plans": {u: dict(plan_src[u]) for u in user_order},
         }
     return plan_3gpu_layout(judge_mode, gpus)
 
@@ -415,16 +536,19 @@ def smoke_probe_strict(
     model_name: str,
     api_key: str = "EMPTY",
     disable_thinking: bool = False,
+    reasoning_effort: str | None = None,
 ) -> float:
     """Verify HTTP 200 chat completion has non-empty content and no leaked thinking."""
     payload: dict = {
         "model": model_name,
         "messages": [{"role": "user", "content": "Reply with OK only."}],
-        "max_tokens": 16,
+        "max_tokens": 128 if reasoning_effort else 16,
         "temperature": 0.0,
     }
     if disable_thinking:
         payload["chat_template_kwargs"] = {"enable_thinking": False}
+    if reasoning_effort:
+        payload["reasoning_effort"] = reasoning_effort
     req = urllib.request.Request(
         f"{base_url.rstrip('/')}/v1/chat/completions",
         data=json.dumps(payload).encode("utf-8"),
@@ -529,6 +653,7 @@ def start_user_sglang_server(
                         spec["served_name"],
                         "EMPTY",
                         spec["disable_thinking"],
+                        spec.get("reasoning_effort"),
                     )
                     dt = time.time() - t0
                     ev.log(
@@ -553,8 +678,10 @@ def write_unseen_nb_models_yaml(
     user_specs: dict[str, dict],
     judge_proxy_url: str,
     judge_model_name: str,
+    user_order: tuple[str, ...] | None = None,
 ) -> None:
-    """Write AgentNoiseBench models.yaml mapping policy, 3 unseen users, and gpt-4o-mini."""
+    """Write AgentNoiseBench models.yaml mapping policy, selected users, and gpt-4o-mini."""
+    u_ord = user_order or tuple(user_specs.keys())
     lines = [
         "default:",
         "  temperature: 0.0",
@@ -571,7 +698,7 @@ def write_unseen_nb_models_yaml(
         '      Authorization: "Bearer EMPTY"',
         "",
     ]
-    for uname in UNSEEN_USER_ORDER:
+    for uname in u_ord:
         sp = user_specs[uname]
         lines.extend(
             [
@@ -588,6 +715,8 @@ def write_unseen_nb_models_yaml(
                     "      enable_thinking: false",
                 ]
             )
+        if sp.get("reasoning_effort"):
+            lines.append(f"    reasoning_effort: {sp['reasoning_effort']}")
         lines.extend(
             [
                 "    headers:",
@@ -702,11 +831,17 @@ def run_tau2_attached(
     if out_dir.exists() and not is_tau2_done(tau2_out, ckpt["name"], user_name):
         shutil.rmtree(out_dir, ignore_errors=True)
     out_dir.mkdir(parents=True, exist_ok=True)
-    extra_user = (
-        "++econfig.user_llm_args.extra_body.chat_template_kwargs.enable_thinking=false"
-        if spec["disable_thinking"]
-        else "~econfig.user_llm_args.extra_body"
-    )
+    extra_user_args: list[str] = []
+    if spec["disable_thinking"]:
+        extra_user_args.append(
+            "++econfig.user_llm_args.extra_body.chat_template_kwargs.enable_thinking=false"
+        )
+    else:
+        extra_user_args.append("~econfig.user_llm_args.extra_body")
+    if spec.get("reasoning_effort"):
+        extra_user_args.append(
+            f"++econfig.user_llm_args.reasoning_effort={spec['reasoning_effort']}"
+        )
     cmd = [
         PYTHON,
         "-m",
@@ -741,7 +876,7 @@ def run_tau2_attached(
             f"econfig.nl_judge_llm_base_url={judge_proxy_url}/v1",
             f"evaluation_rollout.max_concurrent_rollouts={spec['tau2_concurrency']}",
             "++econfig.nl_judge_llm_args.extra_body.chat_template_kwargs.enable_thinking=false",
-            extra_user,
+            *extra_user_args,
         ]
     )
     t0 = time.time()
@@ -890,23 +1025,26 @@ def write_summary(
     ckpts: list[dict],
     nb_trials: int,
     max_steps: int,
+    user_order: tuple[str, ...] = UNSEEN_USER_ORDER,
 ) -> Path:
-    """Write incremental Markdown summary across unseen 3-user τ² and AgentNoiseBench."""
+    """Write incremental Markdown summary across unseen τ² and AgentNoiseBench users."""
+    hdr_cols = " | ".join(f"{u} (A / R / All)" for u in user_order)
+    sep_cols = " | ".join("---" for _ in user_order)
     lines = [
-        f"# Unseen Cross-Family 3-User Evaluation Summary (max_steps={max_steps})",
+        f"# Unseen Cross-Family {len(user_order)}-User Evaluation Summary (max_steps={max_steps})",
         "",
         f"Updated: {time.strftime('%Y-%m-%d %H:%M:%S')}",
         "",
-        "## 1. τ²-bench Unseen 3-User Matrix (`mean@4`: Airline / Retail / All)",
+        f"## 1. τ²-bench Unseen {len(user_order)}-User Matrix (`mean@4`: Airline / Retail / All)",
         "",
-        "| Checkpoint | ministral-3-3b (A / R / All) | gemma-4-e4b (A / R / All) | glm-4.7-flash (A / R / All) | Unseen Macro (A / R / All) |",
-        "| --- | --- | --- | --- | --- |",
+        f"| Checkpoint | {hdr_cols} | Unseen Macro (A / R / All) |",
+        f"| --- | {sep_cols} | --- |",
     ]
     for c in ckpts:
         name = c["name"]
         cells = []
         vals = {"a": [], "r": [], "all": []}
-        for u in UNSEEN_USER_ORDER:
+        for u in user_order:
             sp = tau2_out / f"{name}__{u}" / "summary.json"
             if sp.exists():
                 try:
@@ -925,10 +1063,11 @@ def write_summary(
                 except Exception:
                     pass
             cells.append("-")
-        if len(vals["all"]) == len(UNSEEN_USER_ORDER):
+        if len(vals["all"]) == len(user_order) and len(user_order) > 0:
+            nu = len(user_order)
             macro = (
-                f"**{sum(vals['a']) / 3:.3f} / {sum(vals['r']) / 3:.3f} / "
-                f"{sum(vals['all']) / 3:.3f}**"
+                f"**{sum(vals['a']) / nu:.3f} / {sum(vals['r']) / nu:.3f} / "
+                f"{sum(vals['all']) / nu:.3f}**"
             )
         else:
             macro = "-"
@@ -945,7 +1084,7 @@ def write_summary(
     )
     for c in ckpts:
         name = c["name"]
-        for u in UNSEEN_USER_ORDER:
+        for u in user_order:
             prof = compute_tau2_heterogeneity_profile(tau2_out / f"{name}__{u}")
             if prof is None:
                 continue
@@ -965,7 +1104,7 @@ def write_summary(
 
     tool_names = [n for n, _, _, _ in ev.NB_CONDITIONS if n.startswith("tool_")]
     user_names = [n for n, _, _, _ in ev.NB_CONDITIONS if n.startswith("user_")]
-    for u in UNSEEN_USER_ORDER:
+    for u in user_order:
         lines.extend(
             [
                 "",
@@ -1085,6 +1224,14 @@ def main() -> None:
         default=DEFAULT_JUDGE_API_KEY_FILE,
         help="File containing bearer token for external judge gateway.",
     )
+    ap.add_argument(
+        "--users",
+        default=",".join(UNSEEN_USER_ORDER),
+        help=(
+            "Comma-separated user simulator names to evaluate "
+            "(available: ministral-3-3b,gemma-4-e4b,glm-4.7-flash,gemma-4-12b,glm-4.6v-flash,gpt-oss-20b)."
+        ),
+    )
     ap.add_argument("--tau2-repeats", type=int, default=4)
     ap.add_argument("--tau2-tasks", default=None, help="Optional subset for smoke.")
     ap.add_argument("--nb-trials", type=int, default=1)
@@ -1098,9 +1245,16 @@ def main() -> None:
     args = ap.parse_args()
 
     gpus = [int(x) for x in args.gpus.split(",") if x.strip()]
-    layout = plan_eval_layout(args.judge_mode, gpus)
+    all_specs = get_all_candidate_user_specs()
+    user_order = tuple(x.strip() for x in args.users.split(",") if x.strip())
+    unknown_u = [u for u in user_order if u not in all_specs]
+    if unknown_u:
+        raise ValueError(
+            f"Unknown users: {unknown_u}; available: {sorted(all_specs.keys())}"
+        )
+    user_specs = {u: all_specs[u] for u in user_order}
+    layout = plan_eval_layout(args.judge_mode, gpus, user_order=user_order)
     policy_hicache_gb = int(args.policy_hicache_gb or 0)
-    user_specs = get_unseen_user_specs()
     ckpt_names = [x.strip() for x in args.ckpts.split(",") if x.strip()]
 
     if args.judge_mode == "external":
@@ -1128,29 +1282,28 @@ def main() -> None:
     ev.log(
         f"Plan judge_mode={args.judge_mode} model={judge_model_name} layout={layout}"
     )
-    for u in UNSEEN_USER_ORDER:
+    for u in user_order:
         sp = user_specs[u]
         ev.log(
             f"  User {u:15s}: served={sp['served_name']} path={sp['model_path']} "
-            f"disable_thinking={sp['disable_thinking']}"
+            f"disable_thinking={sp['disable_thinking']} reasoning_effort={sp.get('reasoning_effort')}"
         )
 
     ckpts = resolve_checkpoints(ckpt_names)
     tau2_out = args.out_root / "tau2"
     nb_out = args.out_root / f"noisebench-ms{args.max_steps}"
     for c in ckpts:
-        m_t2 = [
-            u for u in UNSEEN_USER_ORDER if not is_tau2_done(tau2_out, c["name"], u)
-        ]
+        m_t2 = [u for u in user_order if not is_tau2_done(tau2_out, c["name"], u)]
         m_nb = [
             (u, d, cond[0])
-            for u in UNSEEN_USER_ORDER
+            for u in user_order
             for d in ev.NB_DOMAINS
             for cond in ev.NB_CONDITIONS
             if not is_nb_done(nb_out, c["name"], u, d, cond[0], args.nb_trials)
         ]
         ev.log(
-            f"  Ckpt {c['name']:36s}: pending_tau2={len(m_t2)}/3 pending_nb={len(m_nb)}/72"
+            f"  Ckpt {c['name']:36s}: pending_tau2={len(m_t2)}/{len(user_order)} "
+            f"pending_nb={len(m_nb)}/{len(user_order) * 24}"
         )
 
     if args.dry_run:
@@ -1191,7 +1344,7 @@ def main() -> None:
         if layout["serial_1gpu"]:
             # 1-GPU serial mode: outer loop by user so heavy User + local FP8 Judge boot once
             # per user while lightweight 4B Policy checkpoints swap across all pending ckpts.
-            for u_idx, u in enumerate(UNSEEN_USER_ORDER):
+            for u_idx, u in enumerate(user_order):
                 user_ckpts: list[tuple[dict, bool, list[tuple[str, str, tuple]]]] = []
                 for c in ckpts:
                     need_t2 = not args.skip_tau2 and not is_tau2_done(
@@ -1281,6 +1434,7 @@ def main() -> None:
                                     ckpts,
                                     args.nb_trials,
                                     args.max_steps,
+                                    user_order=user_order,
                                 )
                                 if not ok:
                                     raise RuntimeError(
@@ -1358,6 +1512,7 @@ def main() -> None:
                                                 ckpts,
                                                 args.nb_trials,
                                                 args.max_steps,
+                                                user_order=user_order,
                                             )
                                 if fails:
                                     raise RuntimeError(
@@ -1458,6 +1613,7 @@ def main() -> None:
                                 ckpts,
                                 args.nb_trials,
                                 args.max_steps,
+                                user_order=user_order,
                             )
                             if not ok:
                                 raise RuntimeError(f"τ² failed for {c['name']} x {u}")
@@ -1526,6 +1682,7 @@ def main() -> None:
                                         ckpts,
                                         args.nb_trials,
                                         args.max_steps,
+                                        user_order=user_order,
                                     )
                         if fails:
                             raise RuntimeError(
@@ -1536,7 +1693,13 @@ def main() -> None:
                     time.sleep(3)
 
         sp = write_summary(
-            args.out_root, tau2_out, nb_out, ckpts, args.nb_trials, args.max_steps
+            args.out_root,
+            tau2_out,
+            nb_out,
+            ckpts,
+            args.nb_trials,
+            args.max_steps,
+            user_order=user_order,
         )
         ev.log(f"ALL DONE. Summary written to {sp}")
     finally:

@@ -75,6 +75,14 @@ def test_plan_colbench_layout_3gpu_2gpu_and_1gpu_serial():
         for frac, _ in l1["serial_user_budgets"].values()
     )
 
+    l1_extra = cb.plan_colbench_layout("extra3", [0])
+    assert l1_extra["serial_1gpu"] is True
+    assert set(l1_extra["serial_user_budgets"]) == {
+        "glm-4.6v-flash",
+        "gpt-oss-20b",
+        "gemma-4-12b",
+    }
+
     with pytest.raises(ValueError, match=">=3 GPUs"):
         cb.plan_colbench_layout("unseen", [0, 1])
 

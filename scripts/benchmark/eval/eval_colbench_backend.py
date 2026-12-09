@@ -227,6 +227,9 @@ def get_user_pool_specs(pool_name: str) -> tuple[tuple[str, ...], dict[str, dict
             },
         }
         return order, specs
+    if pool_name == "extra3":
+        all_sp = uc.get_all_candidate_user_specs()
+        return uc.EXTRA3_USER_ORDER, {u: all_sp[u] for u in uc.EXTRA3_USER_ORDER}
     if pool_name == "all":
         u_ord, u_sp = get_user_pool_specs("unseen")
         q_ord, q_sp = get_user_pool_specs("qwen")
@@ -243,6 +246,9 @@ _SERIAL_1GPU_USER_BUDGETS: dict[str, tuple[float, int]] = {
     "ministral-3-3b": (0.30, 64),
     "gemma-4-e4b": (0.40, 64),
     "glm-4.7-flash": (0.62, 48),
+    "gemma-4-12b": (0.44, 64),
+    "glm-4.6v-flash": (0.40, 64),
+    "gpt-oss-20b": (0.40, 48),
     "qwen3-4b": (0.40, 64),
     "qwen35-4b": (0.40, 64),
     "qwen38-27b": (0.62, 48),
@@ -325,6 +331,7 @@ def _chat_complete(
     max_tokens: int = 2048,
     temperature: float = 0.0,
     disable_thinking: bool = False,
+    reasoning_effort: str | None = None,
     timeout_s: float = 120.0,
 ) -> tuple[str, int, int]:
     """Call OpenAI-compatible /v1/chat/completions, returning (content, prompt_toks, comp_toks)."""
@@ -336,6 +343,8 @@ def _chat_complete(
     }
     if disable_thinking:
         payload["chat_template_kwargs"] = {"enable_thinking": False}
+    if reasoning_effort:
+        payload["reasoning_effort"] = reasoning_effort
     data = json.dumps(payload).encode("utf-8")
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     last_exc: Exception | None = None
@@ -376,6 +385,7 @@ def run_single_episode(
     user_model: str,
     user_api_key: str,
     user_disable_thinking: bool,
+    user_reasoning_effort: str | None = None,
     max_steps: int = 10,
     temperature: float = 0.0,
 ) -> dict:
@@ -437,9 +447,10 @@ def run_single_episode(
                 {"role": "user", "content": user_prompt},
             ],
             api_key=user_api_key,
-            max_tokens=512,
+            max_tokens=1024 if user_reasoning_effort else 512,
             temperature=0.0,
             disable_thinking=user_disable_thinking,
+            reasoning_effort=user_reasoning_effort,
         )
         user_tokens += u_comp_t
         u_trunc = u_reply[:HUMAN_RESPONSE_CHAR_LIMIT]
@@ -575,9 +586,9 @@ def main() -> None:
     )
     ap.add_argument(
         "--user-pool",
-        choices=("unseen", "qwen", "all"),
+        choices=("unseen", "qwen", "extra3", "all"),
         default="unseen",
-        help="User simulator pool (`unseen`, `qwen`, or `all` in 1-GPU serial mode).",
+        help="User simulator pool (`unseen`, `qwen`, `extra3`, or `all` in 1-GPU serial mode).",
     )
     ap.add_argument(
         "--gpus",
@@ -754,6 +765,7 @@ def main() -> None:
                                     user_model=sp["served_name"],
                                     user_api_key=u_key,
                                     user_disable_thinking=sp["disable_thinking"],
+                                    user_reasoning_effort=sp.get("reasoning_effort"),
                                     max_steps=args.max_steps,
                                     temperature=args.temperature,
                                 ): idx

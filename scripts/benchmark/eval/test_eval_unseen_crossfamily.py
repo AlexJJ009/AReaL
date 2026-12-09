@@ -56,6 +56,15 @@ def test_plan_3gpu_and_1gpu_layout_external_and_local_fp8():
         assert tot <= 0.91, f"External-judge 1-GPU budget too tight for {u}: {tot}"
         assert plan["policy_mem"] >= 0.34
 
+    s1_extra = uc.plan_eval_layout("external", [0], user_order=uc.EXTRA3_USER_ORDER)
+    assert set(s1_extra["serial_user_plans"]) == {
+        "glm-4.6v-flash",
+        "gpt-oss-20b",
+        "gemma-4-12b",
+    }
+    for u, plan in s1_extra["serial_user_plans"].items():
+        assert plan["user_mem"] + plan["policy_mem"] <= 0.90
+
     with pytest.raises(ValueError, match="Expected 1 or 3 GPUs"):
         uc.plan_3gpu_layout("external", [0, 1])
 
@@ -114,6 +123,25 @@ def test_write_unseen_nb_models_yaml_omits_thinking_for_ministral(tmp_path):
     assert "enable_thinking" not in min_block
     gemma_block = txt.split("user_gemma_4_e4b")[1].split("user_glm_4_7_flash")[0]
     assert "enable_thinking: false" in gemma_block
+
+    cfg2 = tmp_path / "models_extra3.yaml"
+    all_specs = uc.get_all_candidate_user_specs()
+    uc.write_unseen_nb_models_yaml(
+        cfg2,
+        "base-sft-step0",
+        22020,
+        {u: all_specs[u] for u in uc.EXTRA3_USER_ORDER},
+        "http://127.0.0.1:30099",
+        "Qwen/Qwen3.8-27B-BF16",
+        user_order=uc.EXTRA3_USER_ORDER,
+    )
+    txt2 = cfg2.read_text()
+    assert "user_glm_4_6v_flash" in txt2
+    assert "user_gpt_oss_20b" in txt2
+    assert "user_gemma_4_12b" in txt2
+    gpt_block = txt2.split("user_gpt_oss_20b")[1].split("user_gemma_4_12b")[0]
+    assert "reasoning_effort: low" in gpt_block
+    assert "enable_thinking" not in gpt_block
 
 
 def test_compute_tau2_heterogeneity_profile(tmp_path):
