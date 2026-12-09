@@ -13,12 +13,14 @@ Implements the RL-native User-Aware PPO method for heterogeneous user pools:
 
 from __future__ import annotations
 
+import json
 import math
 import random
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -209,6 +211,7 @@ class OnlineUserMemory:
         loss_agg_mode: str = "none",
         eta_in_denom: bool = False,
         default_prior_sr: float = 0.5,
+        seq_min_tokens: int = 0,
     ) -> None:
         if not user_names:
             raise ValueError("user_names must be non-empty")
@@ -225,6 +228,12 @@ class OnlineUserMemory:
             raise ValueError("Invalid OnlineUserMemory hyperparameters")
         if eta_warmup_steps < 0:
             raise ValueError("eta_warmup_steps must be non-negative")
+        if (
+            isinstance(seq_min_tokens, bool)
+            or not isinstance(seq_min_tokens, int)
+            or seq_min_tokens < 0
+        ):
+            raise ValueError("seq_min_tokens must be a non-negative integer")
         if loss_agg_mode not in VALID_USER_LOSS_AGG_MODES:
             raise ValueError(
                 f"Unsupported loss_agg_mode={loss_agg_mode!r}, expected one of "
@@ -243,6 +252,7 @@ class OnlineUserMemory:
         self.loss_agg_mode = loss_agg_mode
         self.eta_in_denom = bool(eta_in_denom)
         self.default_prior_sr = float(default_prior_sr)
+        self.seq_min_tokens = int(seq_min_tokens)
 
         self.step: int = 0
         self.states: dict[int, UserMemoryState] = {
@@ -520,7 +530,8 @@ class OnlineUserMemory:
             if self.loss_agg_mode == "user_seq":
                 m_u = len(idxs)
                 for i in idxs:
-                    c_weights[i] = w_u * (1.0 / m_u) * (n_total / token_counts[i])
+                    eff_t = max(token_counts[i], self.seq_min_tokens)
+                    c_weights[i] = w_u * (1.0 / m_u) * (n_total / eff_t)
             else:
                 if self.eta_in_denom:
                     d_u = sum(eta_by_idx[i] * token_counts[i] for i in idxs)
@@ -539,9 +550,18 @@ class OnlineUserMemory:
         """Observe fresh critic values, update OnlineUserMemory, and attach actor weights."""
         flat_user_ids: list[int] = []
         flat_rewards: list[float] = []
+        flat_mean_v: list[float] = []
         flat_residuals: list[float] = []
         flat_tokens: list[int] = []
+        flat_total_tokens: list[int] = []
         flat_valid: list[bool] = []
+        flat_behavior: dict[str, list[float]] = {
+            "zero_write": [],
+            "empty_msg": [],
+            "non_stop": [],
+            "transfer": [],
+        }
+        has_behavior: dict[str, bool] = {k: False for k in flat_behavior}
         group_rows: list[tuple[dict[str, Any], int, int]] = []
 
         by_user_obs: dict[int, list[tuple[float, float]]] = defaultdict(list)
@@ -558,24 +578,45 @@ class OnlineUserMemory:
                     for _ in range(bs):
                         flat_user_ids.append(0)
                         flat_rewards.append(0.0)
+                        flat_mean_v.append(0.0)
                         flat_residuals.append(0.0)
                         flat_tokens.append(0)
+                        flat_total_tokens.append(0)
                         flat_valid.append(False)
+                        for bk in flat_behavior:
+                            flat_behavior[bk].append(0.0)
                     continue
             else:
                 is_pad = [False] * bs
 
             keys = ["rewards", "loss_mask"]
+            if "attention_mask" in group:
+                keys.append("attention_mask")
             if "values" in group:
                 keys.append("values")
             if "user_id" in group:
                 keys.append("user_id")
+            for bk, tkey in (
+                ("zero_write", "ep_zero_write"),
+                ("empty_msg", "ep_empty_msg"),
+                ("non_stop", "ep_non_stop"),
+                ("transfer", "ep_transfer"),
+            ):
+                if tkey in group:
+                    keys.append(tkey)
+                    has_behavior[bk] = True
             local = RTensor.localize({k: group[k] for k in keys})
 
             # Align with PPOActor._compute_advantages: loss_mask is rolled left by 1
             # so position t marks the token whose value estimate is values[:, t].
             rolled_mask = torch.roll(local["loss_mask"].float(), shifts=-1, dims=-1)
             tok_counts = rolled_mask.sum(-1)
+            if "attention_mask" in local:
+                tot_counts = local["attention_mask"].float().sum(-1)
+            else:
+                tot_counts = torch.full(
+                    (bs,), float(local["loss_mask"].shape[-1]), dtype=torch.float32
+                )
             rewards_t = local["rewards"].float().reshape(-1)
             uids_t = (
                 local["user_id"].long().reshape(-1)
@@ -588,17 +629,35 @@ class OnlineUserMemory:
             else:
                 mean_v = torch.zeros(bs, dtype=torch.float32)
 
+            beh_tensors = {}
+            for bk, tkey in (
+                ("zero_write", "ep_zero_write"),
+                ("empty_msg", "ep_empty_msg"),
+                ("non_stop", "ep_non_stop"),
+                ("transfer", "ep_transfer"),
+            ):
+                if tkey in local:
+                    beh_tensors[bk] = local[tkey].float().reshape(-1)
+
             for r in range(bs):
                 uid = int(uids_t[r].item())
                 rew = float(rewards_t[r].item())
+                mv = float(mean_v[r].item())
                 tc = int(round(float(tok_counts[r].item())))
-                res = rew - float(mean_v[r].item())
+                tot_c = int(round(float(tot_counts[r].item())))
+                res = rew - mv
                 valid = (not is_pad[r]) and (tc > 0)
                 flat_user_ids.append(uid)
                 flat_rewards.append(rew)
+                flat_mean_v.append(mv)
                 flat_residuals.append(res)
                 flat_tokens.append(tc)
+                flat_total_tokens.append(tot_c)
                 flat_valid.append(valid)
+                for bk in flat_behavior:
+                    flat_behavior[bk].append(
+                        float(beh_tensors[bk][r].item()) if bk in beh_tensors else 0.0
+                    )
                 if valid:
                     by_user_obs[uid].append((rew, res * res))
 
@@ -632,8 +691,13 @@ class OnlineUserMemory:
         stats = self._build_stats(
             by_user_obs=by_user_obs,
             flat_user_ids=flat_user_ids,
+            flat_rewards=flat_rewards,
+            flat_mean_v=flat_mean_v,
             flat_tokens=flat_tokens,
+            flat_total_tokens=flat_total_tokens,
             flat_valid=flat_valid,
+            flat_behavior=flat_behavior,
+            has_behavior=has_behavior,
             w_by_user=w_by_user,
             etas_by_user=etas_by_user,
         )
@@ -645,15 +709,54 @@ class OnlineUserMemory:
         *,
         by_user_obs: Mapping[int, list[tuple[float, float]]],
         flat_user_ids: Sequence[int],
+        flat_rewards: Sequence[float],
+        flat_mean_v: Sequence[float],
         flat_tokens: Sequence[int],
+        flat_total_tokens: Sequence[int],
         flat_valid: Sequence[bool],
+        flat_behavior: Mapping[str, Sequence[float]],
+        has_behavior: Mapping[str, bool],
         w_by_user: Mapping[int, float],
         etas_by_user: Mapping[int, list[float]],
     ) -> dict[str, float]:
         toks_by_user: dict[int, int] = defaultdict(int)
-        for uid, tc, ok in zip(flat_user_ids, flat_tokens, flat_valid, strict=True):
-            if ok:
-                toks_by_user[uid] += tc
+        asst_all: dict[int, list[int]] = defaultdict(list)
+        asst_win: dict[int, list[int]] = defaultdict(list)
+        asst_loss: dict[int, list[int]] = defaultdict(list)
+        tot_all: dict[int, list[int]] = defaultdict(list)
+        tot_win: dict[int, list[int]] = defaultdict(list)
+        tot_loss: dict[int, list[int]] = defaultdict(list)
+        val_bias_by_user: dict[int, list[float]] = defaultdict(list)
+        beh_by_user: dict[str, dict[int, list[float]]] = {
+            k: defaultdict(list) for k in flat_behavior
+        }
+
+        for idx, (uid, rew, mv, tc, tot_c, ok) in enumerate(
+            zip(
+                flat_user_ids,
+                flat_rewards,
+                flat_mean_v,
+                flat_tokens,
+                flat_total_tokens,
+                flat_valid,
+                strict=True,
+            )
+        ):
+            if not ok:
+                continue
+            toks_by_user[uid] += tc
+            asst_all[uid].append(tc)
+            tot_all[uid].append(tot_c)
+            val_bias_by_user[uid].append(mv - rew)
+            if rew >= _SUCCESS_THRESHOLD:
+                asst_win[uid].append(tc)
+                tot_win[uid].append(tot_c)
+            else:
+                asst_loss[uid].append(tc)
+                tot_loss[uid].append(tot_c)
+            for bk in flat_behavior:
+                if has_behavior.get(bk):
+                    beh_by_user[bk][uid].append(flat_behavior[bk][idx])
 
         stats: dict[str, float] = {
             "user_memory/global_mean_sr": self.global_mean_sr(),
@@ -692,25 +795,63 @@ class OnlineUserMemory:
                 stats[f"{prefix}/batch_ev"] = max(
                     0.0, min(1.0, 1.0 - batch_mse / batch_var)
                 )
+                vb = val_bias_by_user[uid]
+                stats[f"critic/{uname}/val_bias"] = sum(vb) / len(vb)
+                stats[f"{prefix}/val_bias"] = sum(vb) / len(vb)
+                stats[f"{prefix}/asst_tokens_mean"] = sum(asst_all[uid]) / len(
+                    asst_all[uid]
+                )
+                stats[f"{prefix}/total_tokens_mean"] = sum(tot_all[uid]) / len(
+                    tot_all[uid]
+                )
+                if asst_win[uid]:
+                    w_mean = sum(asst_win[uid]) / len(asst_win[uid])
+                    stats[f"{prefix}/asst_tokens_win_mean"] = w_mean
+                    stats[f"{prefix}/total_tokens_win_mean"] = sum(tot_win[uid]) / len(
+                        tot_win[uid]
+                    )
+                if asst_loss[uid]:
+                    l_mean = sum(asst_loss[uid]) / len(asst_loss[uid])
+                    stats[f"{prefix}/asst_tokens_loss_mean"] = l_mean
+                    stats[f"{prefix}/total_tokens_loss_mean"] = sum(
+                        tot_loss[uid]
+                    ) / len(tot_loss[uid])
+                if asst_win[uid] and asst_loss[uid]:
+                    w_m = sum(asst_win[uid]) / len(asst_win[uid])
+                    l_m = sum(asst_loss[uid]) / len(asst_loss[uid])
+                    if w_m > 0:
+                        stats[f"{prefix}/asst_tokens_loss_win_ratio"] = l_m / w_m
+                for bk, metric_name in (
+                    ("zero_write", "zero_write_rate"),
+                    ("empty_msg", "empty_msg_rate"),
+                    ("non_stop", "non_stop_rate"),
+                    ("transfer", "transfer_rate"),
+                ):
+                    vals = beh_by_user[bk].get(uid, [])
+                    if vals:
+                        stats[f"rollout/{uname}/{metric_name}"] = sum(vals) / len(vals)
         return stats
 
     def state_dict(self) -> dict[str, Any]:
+        cfg: dict[str, Any] = {
+            "window_long": self.window_long,
+            "window_short": self.window_short,
+            "shrink_n0": self.shrink_n0,
+            "ev_eps": self.ev_eps,
+            "lambda_p": self.lambda_p,
+            "weight_delta": self.weight_delta,
+            "eta_warmup_steps": self.eta_warmup_steps,
+            "loss_agg_mode": self.loss_agg_mode,
+            "eta_in_denom": self.eta_in_denom,
+            "default_prior_sr": self.default_prior_sr,
+        }
+        if self.seq_min_tokens != 0:
+            cfg["seq_min_tokens"] = self.seq_min_tokens
         return {
             "version": 1,
             "user_names": list(self.user_names),
             "step": self.step,
-            "config": {
-                "window_long": self.window_long,
-                "window_short": self.window_short,
-                "shrink_n0": self.shrink_n0,
-                "ev_eps": self.ev_eps,
-                "lambda_p": self.lambda_p,
-                "weight_delta": self.weight_delta,
-                "eta_warmup_steps": self.eta_warmup_steps,
-                "loss_agg_mode": self.loss_agg_mode,
-                "eta_in_denom": self.eta_in_denom,
-                "default_prior_sr": self.default_prior_sr,
-            },
+            "config": cfg,
             "states": {
                 str(uid): {
                     "long_sr": st.long_sr,
@@ -743,3 +884,123 @@ class OnlineUserMemory:
                 long_res_var=float(raw["long_res_var"]),
                 n=int(raw["n"]),
             )
+
+    def load_stats_from_state_dict(self, state: Mapping[str, Any]) -> None:
+        """Warm-start per-user statistics from a prior run (e.g., critic-only warmup).
+
+        Unlike ``load_state_dict`` (strict same-run crash recovery), this imports
+        calibrated ``(long_sr, short_sr, long_res_var, n)`` across different
+        ``loss_agg_mode`` / ``seq_min_tokens`` settings and leaves ``self.step = 0``.
+        """
+        if state.get("version") != 1:
+            raise ValueError(f"Unsupported OnlineUserMemory state version: {state}")
+        if list(state.get("user_names", [])) != self.user_names:
+            raise ValueError(
+                "Incompatible OnlineUserMemory user_names on warm-start init: "
+                f"{state.get('user_names')} != {self.user_names}"
+            )
+        raw_states = state.get("states")
+        if not isinstance(raw_states, Mapping) or not raw_states:
+            raise ValueError("Warm-start OnlineUserMemory state has no user states")
+        loaded: dict[int, UserMemoryState] = {}
+        for uid_str, raw in raw_states.items():
+            loaded[int(uid_str)] = UserMemoryState(
+                long_sr=float(raw["long_sr"]),
+                short_sr=float(raw["short_sr"]),
+                long_res_var=float(raw["long_res_var"]),
+                n=int(raw["n"]),
+            )
+        self.states = loaded
+
+    def save_state_file(self, path: str | Path) -> Path:
+        """Atomically persist OnlineUserMemory state to a standalone JSON file."""
+        out = Path(path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        tmp = out.with_suffix(out.suffix + ".tmp")
+        tmp.write_text(json.dumps(self.state_dict(), indent=2, sort_keys=True) + "\n")
+        tmp.replace(out)
+        return out
+
+
+def load_user_memory_init_file(path: str | Path) -> dict[str, Any]:
+    """Load an OnlineUserMemory state dict from either user_memory_state.json or trainer_state.json."""
+    p = Path(path)
+    if not p.is_file():
+        raise FileNotFoundError(f"user_memory_init_path not found: {p}")
+    data = json.loads(p.read_text())
+    if (
+        isinstance(data, Mapping)
+        and "user_memory" in data
+        and isinstance(data["user_memory"], Mapping)
+    ):
+        return dict(data["user_memory"])
+    if isinstance(data, Mapping) and "version" in data and "states" in data:
+        return dict(data)
+    raise ValueError(f"Unrecognized user_memory state format in {p}")
+
+
+_TAU2_NON_WRITE_TOOLS = frozenset(
+    {
+        "calculate",
+        "think",
+        "transfer_to_human_agents",
+        "find_user_id_by_email",
+        "find_user_id_by_name_zip",
+        "get_flight_status",
+        "get_item_details",
+        "get_order_details",
+        "get_product_details",
+        "get_reservation_details",
+        "get_user_details",
+        "list_all_airports",
+        "list_all_product_types",
+        "search_direct_flight",
+        "search_onestop_flight",
+    }
+)
+_TAU2_NON_STOP_REASONS = frozenset(
+    {"timeout", "max_steps", "context_limit", "too_many_errors"}
+)
+
+
+def episode_behavior_flags(
+    messages: Sequence[Any], stop_reason: str | None
+) -> dict[str, int]:
+    """Compute lightweight 0/1 behavioral flags directly from completed episode messages."""
+    has_write = False
+    has_empty_msg = False
+    has_transfer = False
+    for msg in messages:
+        role = getattr(msg, "role", None)
+        if role is None and isinstance(msg, Mapping):
+            role = msg.get("role")
+        if role != "assistant":
+            continue
+        content = getattr(msg, "content", None)
+        if content is None and isinstance(msg, Mapping):
+            content = msg.get("content")
+        tool_calls = getattr(msg, "tool_calls", None)
+        if tool_calls is None and isinstance(msg, Mapping):
+            tool_calls = msg.get("tool_calls")
+        tool_calls = tool_calls or []
+        if not (isinstance(content, str) and content.strip()) and not tool_calls:
+            has_empty_msg = True
+        for tc in tool_calls:
+            name = getattr(tc, "name", None)
+            if name is None and isinstance(tc, Mapping):
+                fn = tc.get("function")
+                name = fn.get("name") if isinstance(fn, Mapping) else tc.get("name")
+            if not name:
+                continue
+            if name == "transfer_to_human_agents":
+                has_transfer = True
+            elif name not in _TAU2_NON_WRITE_TOOLS and not str(name).startswith(
+                ("get_", "find_", "list_", "search_")
+            ):
+                has_write = True
+    return {
+        "ep_zero_write": 0 if has_write else 1,
+        "ep_empty_msg": 1 if has_empty_msg else 0,
+        "ep_non_stop": 1 if (stop_reason in _TAU2_NON_STOP_REASONS) else 0,
+        "ep_transfer": 1 if has_transfer else 0,
+    }

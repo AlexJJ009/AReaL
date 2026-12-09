@@ -1004,6 +1004,8 @@ class Tau2AgentWorkflow:
             reliability_metadata["user_reliability_id"] = scenario_id(
                 {**data, "domain": domain, "task_id": task_id}
             )
+        from examples.tau2.user_memory import episode_behavior_flags
+
         return AgentWorkflowResult(
             reward=float(run_info.reward),
             terminated=run_info.terminated,
@@ -1018,6 +1020,7 @@ class Tau2AgentWorkflow:
                 "official_score": float(run_info.reward),
                 "reward_info": reward_info,
                 "failure_class": run_info.error_type,
+                **episode_behavior_flags(run_info.messages, run_info.stop_reason),
                 **runner.llm_route_evidence(),
                 **boundary_metadata,
                 **scenario_metadata,

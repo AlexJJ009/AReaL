@@ -109,6 +109,10 @@ def pad_groups_for_dispatch(groups: list[dict], dp_size: int) -> tuple[list[dict
             "user_boundary_gate_suppressed",
             "user_reliability_weight",
             "user_aware_weight",
+            "ep_zero_write",
+            "ep_empty_msg",
+            "ep_non_stop",
+            "ep_transfer",
         ):
             if key in dummy:
                 dummy[key] = _filled_like(dummy[key], 0)

@@ -33,6 +33,12 @@ user_memory_weight_floor: 0.20
 user_memory_weight_tau: 0.10
 user_memory_eta_warmup_steps: 10
 user_memory_eta_in_denom: false
+# Trajectory-level length floor T_min for user_loss_agg_mode=user_seq (0 disables floor).
+user_seq_min_tokens: 0
+# Optional warmup memory JSON (user_memory_state.json or trainer_state.json) for warm-start.
+user_memory_init_path: null
+# Measure exact full-parameter per-user gradient cosine every N actor steps (0 disables).
+user_grad_cosine_freq: 0
 
 # Independent Privileged Critic switches for clean 2x2 ablations:
 #   critic_user_memory: online per-user memory statistics (auto-formatted template)

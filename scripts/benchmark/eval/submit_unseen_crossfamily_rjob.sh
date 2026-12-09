@@ -3,10 +3,13 @@
 # Default mode runs `rjob submit --dry-run True`; pass `--submit` to actually submit.
 #
 # Examples:
-#   # 1) Dry-run (default) with self-contained local 27B-FP8 judge:
+#   # 1) Step-1 heterogeneity gate (~25-30 min, pre-training base actor only, τ² only):
+#   CKPTS=base-sft-step0 ./scripts/benchmark/eval/submit_unseen_crossfamily_rjob.sh --skip-nb --submit
+#
+#   # 2) Dry-run (default) full matrix with self-contained local 27B-FP8 judge:
 #   ./scripts/benchmark/eval/submit_unseen_crossfamily_rjob.sh
 #
-#   # 2) Submit pointing at the movable 27B-BF16 service once restarted:
+#   # 3) Submit full matrix pointing at the movable 27B-BF16 service once restarted:
 #   JUDGE_MODE=external JUDGE_URL=http://100.x.x.x:23010/v1 \
 #     ./scripts/benchmark/eval/submit_unseen_crossfamily_rjob.sh --submit
 set -euo pipefail
@@ -44,7 +47,7 @@ JUDGE_ENDPOINT_JSON="${JUDGE_ENDPOINT_JSON:-}"
 JUDGE_MODEL="${JUDGE_MODEL:-}"
 JUDGE_API_KEY_FILE="${JUDGE_API_KEY_FILE:-/root/phai-data/root-config/phai-dev/home/.config/phai-keys/sglang-gateway.key}"
 OUT_ROOT="${OUT_ROOT:-/root/phai-data/lgx/eval-runs/20261208-unseen-crossfamily}"
-CKPTS="${CKPTS:-base-sft-step0,retail-base-1user-27b-whiten-step120,retail-base-3user-whiten-step120,retail-m1-uacritic-bal-w20-step120}"
+CKPTS="${CKPTS:-base-sft-step0,retail-base-1user-27b-whiten-step120,retail-base-3user-whiten-step120,retail-grpo-3user-groupmixed-step120,retail-m1-uacritic-bal-w20-step120}"
 
 EVAL_CMD_ARGS=(
   --out-root "$OUT_ROOT"

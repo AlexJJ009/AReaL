@@ -345,6 +345,9 @@ class Tau2PPOConfig(AsyncEvalPPOConfig):
     user_memory_weight_tau: float = 0.10
     user_memory_eta_warmup_steps: int = 10
     user_memory_eta_in_denom: bool = False
+    user_seq_min_tokens: int = 0
+    user_memory_init_path: str | None = None
+    user_grad_cosine_freq: int = 0
     # Past-epoch terminal R-U variance weights PPO policy advantages only.
     user_reliability_weight: bool = False
     user_reliability_shrink_k: float = 2.0
@@ -481,6 +484,23 @@ class Tau2PPOConfig(AsyncEvalPPOConfig):
             raise ValueError(
                 "user_memory_eta_warmup_steps must be a non-negative integer"
             )
+        if (
+            isinstance(self.user_seq_min_tokens, bool)
+            or not isinstance(self.user_seq_min_tokens, int)
+            or self.user_seq_min_tokens < 0
+        ):
+            raise ValueError("user_seq_min_tokens must be a non-negative integer")
+        if (
+            isinstance(self.user_grad_cosine_freq, bool)
+            or not isinstance(self.user_grad_cosine_freq, int)
+            or self.user_grad_cosine_freq < 0
+        ):
+            raise ValueError("user_grad_cosine_freq must be a non-negative integer")
+        if (
+            self.user_memory_init_path is not None
+            and not str(self.user_memory_init_path).strip()
+        ):
+            raise ValueError("user_memory_init_path must be a non-empty path or None")
         validate_user_td_settings(
             train_user_boundary_values=self.train_user_boundary_values,
             user_td_beta=self.user_td_beta,

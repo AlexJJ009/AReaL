@@ -44,10 +44,131 @@ DEFAULT_CKPTS = (
     "base-sft-step0",
     "retail-base-1user-27b-whiten-step120",
     "retail-base-3user-whiten-step120",
+    "retail-grpo-3user-groupmixed-step120",
     "retail-m1-uacritic-bal-w20-step120",
 )
 
 UNSEEN_USER_ORDER = ("ministral-3-3b", "gemma-4-e4b", "glm-4.7-flash")
+_NON_WRITE_TOOLS = frozenset(
+    {
+        "calculate",
+        "think",
+        "transfer_to_human_agents",
+        "find_user_id_by_email",
+        "find_user_id_by_name_zip",
+        "get_flight_status",
+        "get_item_details",
+        "get_order_details",
+        "get_product_details",
+        "get_reservation_details",
+        "get_user_details",
+        "list_all_airports",
+        "list_all_product_types",
+        "search_direct_flight",
+        "search_onestop_flight",
+    }
+)
+_NON_STOP_REASONS = frozenset(
+    {"timeout", "max_steps", "context_limit", "too_many_errors"}
+)
+
+
+def compute_tau2_heterogeneity_profile(cell_dir: Path) -> dict[str, float] | None:
+    """Compute per-user heterogeneity stats directly from saved τ² trajectories."""
+    traj_dir = cell_dir / "trajectories"
+    if not traj_dir.is_dir():
+        return None
+    n_eps = 0
+    turns_all: list[int] = []
+    asst_chars_all: list[int] = []
+    asst_chars_win: list[int] = []
+    asst_chars_loss: list[int] = []
+    asst_toks_all: list[int] = []
+    asst_toks_win: list[int] = []
+    asst_toks_loss: list[int] = []
+    non_stop = 0
+    zero_write = 0
+    empty_msg = 0
+    transfer = 0
+    for f in sorted(traj_dir.rglob("*.json")):
+        try:
+            rec = json.loads(f.read_text())
+        except Exception:
+            continue
+        if rec.get("status") != "completed":
+            continue
+        msgs = rec.get("messages") or []
+        n_eps += 1
+        score = float(rec.get("official_score") or 0.0)
+        win = score >= 0.5
+        if rec.get("stop_reason") in _NON_STOP_REASONS:
+            non_stop += 1
+        turns_all.append(int(rec.get("policy_turns") or 0))
+        ep_chars = 0
+        ep_toks = 0
+        has_tok_usage = False
+        has_write = False
+        has_empty = False
+        has_transfer = False
+        for m in msgs:
+            if not isinstance(m, dict) or m.get("role") != "assistant":
+                continue
+            c = m.get("content") or ""
+            tcs = m.get("tool_calls") or []
+            if not (isinstance(c, str) and c.strip()) and not tcs:
+                has_empty = True
+            ep_chars += len(c) if isinstance(c, str) else 0
+            usage = m.get("usage")
+            if isinstance(usage, dict) and usage.get("completion_tokens") is not None:
+                ep_toks += int(usage["completion_tokens"])
+                has_tok_usage = True
+            for tc in tcs:
+                if not isinstance(tc, dict):
+                    continue
+                fn = tc.get("function")
+                tname = fn.get("name") if isinstance(fn, dict) else tc.get("name")
+                if not tname:
+                    continue
+                if tname == "transfer_to_human_agents":
+                    has_transfer = True
+                elif tname not in _NON_WRITE_TOOLS and not str(tname).startswith(
+                    ("get_", "find_", "list_", "search_")
+                ):
+                    has_write = True
+        asst_chars_all.append(ep_chars)
+        (asst_chars_win if win else asst_chars_loss).append(ep_chars)
+        if has_tok_usage:
+            asst_toks_all.append(ep_toks)
+            (asst_toks_win if win else asst_toks_loss).append(ep_toks)
+        if not has_write:
+            zero_write += 1
+        if has_empty:
+            empty_msg += 1
+        if has_transfer:
+            transfer += 1
+    if n_eps == 0:
+        return None
+    w_ch = sum(asst_chars_win) / len(asst_chars_win) if asst_chars_win else 0.0
+    l_ch = sum(asst_chars_loss) / len(asst_chars_loss) if asst_chars_loss else 0.0
+    w_tk = sum(asst_toks_win) / len(asst_toks_win) if asst_toks_win else 0.0
+    l_tk = sum(asst_toks_loss) / len(asst_toks_loss) if asst_toks_loss else 0.0
+    return {
+        "episodes": float(n_eps),
+        "avg_turns": sum(turns_all) / n_eps,
+        "asst_chars_mean": sum(asst_chars_all) / n_eps,
+        "asst_chars_win": w_ch,
+        "asst_chars_loss": l_ch,
+        "asst_chars_lw_ratio": (l_ch / w_ch) if w_ch > 0 else 0.0,
+        "asst_toks_mean": (sum(asst_toks_all) / len(asst_toks_all))
+        if asst_toks_all
+        else 0.0,
+        "asst_toks_win": w_tk,
+        "asst_toks_loss": l_tk,
+        "non_stop_pct": 100.0 * non_stop / n_eps,
+        "zero_write_pct": 100.0 * zero_write / n_eps,
+        "empty_msg_pct": 100.0 * empty_msg / n_eps,
+        "transfer_pct": 100.0 * transfer / n_eps,
+    }
 
 
 def resolve_hf_snapshot(hub_model_dir: Path) -> str:
@@ -713,6 +834,35 @@ def write_summary(
         else:
             macro = "-"
         lines.append(f"| `{name}` | {' | '.join(cells)} | {macro} |")
+
+    lines.extend(
+        [
+            "",
+            "## 1b. Unseen User Heterogeneity Profile (τ² trajectories: Turns, Asst Len Win/Loss, Failures)",
+            "",
+            "| Checkpoint | User | Eps | Avg Turns | Asst Tok (All / W / L) | Asst Chars (All / L:W) | Non-Stop% | Zero-Write% | Empty-Msg% | Transfer% |",
+            "| --- | --- | ---: | ---: | --- | --- | ---: | ---: | ---: | ---: |",
+        ]
+    )
+    for c in ckpts:
+        name = c["name"]
+        for u in UNSEEN_USER_ORDER:
+            prof = compute_tau2_heterogeneity_profile(tau2_out / f"{name}__{u}")
+            if prof is None:
+                continue
+            tok_str = (
+                f"{prof['asst_toks_mean']:.0f} / {prof['asst_toks_win']:.0f} / {prof['asst_toks_loss']:.0f}"
+                if prof["asst_toks_mean"] > 0
+                else "-"
+            )
+            ch_str = (
+                f"{prof['asst_chars_mean']:.0f} / {prof['asst_chars_lw_ratio']:.2f}x"
+            )
+            lines.append(
+                f"| `{name}` | `{u}` | {int(prof['episodes'])} | {prof['avg_turns']:.1f} | "
+                f"{tok_str} | {ch_str} | {prof['non_stop_pct']:.1f}% | "
+                f"{prof['zero_write_pct']:.1f}% | {prof['empty_msg_pct']:.1f}% | {prof['transfer_pct']:.1f}% |"
+            )
 
     tool_names = [n for n, _, _, _ in ev.NB_CONDITIONS if n.startswith("tool_")]
     user_names = [n for n, _, _, _ in ev.NB_CONDITIONS if n.startswith("user_")]

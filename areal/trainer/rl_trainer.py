@@ -972,7 +972,17 @@ class PPOTrainer:
                         critic_updates_before_actor=float(len(update_report["critic"]))
                     )
                 elif not critic_only:
-                    actor_report = self.actor.ppo_update(adv_batch)
+                    grad_cos_freq = int(
+                        getattr(config, "user_grad_cosine_freq", 0) or 0
+                    )
+                    do_grad_cos = (
+                        grad_cos_freq > 0 and (global_step + 1) % grad_cos_freq == 0
+                    )
+                    actor_report = (
+                        self.actor.ppo_update(adv_batch, compute_user_grad_cosine=True)
+                        if do_grad_cos
+                        else self.actor.ppo_update(adv_batch)
+                    )
                     if config.actor.use_direct_dis_loss:
                         from areal.trainer.ppo.update import actor_update_completed
 

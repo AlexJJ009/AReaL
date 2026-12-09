@@ -519,10 +519,236 @@ class PPOActor:
 
     @trace_perf("ppo_actor.ppo_update", category="compute")
     @stats_tracker.scope_func_wrapper("ppo_actor")
-    def ppo_update(self, data: list[dict[str, Any]]) -> dict[str, float]:
+    def ppo_update(
+        self,
+        data: list[dict[str, Any]],
+        *,
+        compute_user_grad_cosine: bool = False,
+    ) -> dict[str, float]:
+        if compute_user_grad_cosine:
+            return batched_call(
+                functools.partial(self._ppo_update, compute_user_grad_cosine=True),
+                data,
+                unpack=False,
+            )
         return batched_call(self._ppo_update, data, unpack=False)
 
-    def _ppo_update(self, data: dict[str, Any]) -> dict[str, float]:
+    def _compute_user_grad_cosine(
+        self,
+        data: dict[str, Any],
+        *,
+        current_version: int | None,
+    ) -> dict[str, float]:
+        """Measure exact pairwise full-parameter gradient cosine similarity across users.
+
+        Runs one masked forward-backward pass per user on the current batch without
+        calling optimizer_step(), offloading each user's local sharded gradient vector
+        to CPU immediately so GPU VRAM overhead is zero. Every DP rank runs the exact
+        same ordered user list to prevent FSDP collective mismatches.
+        """
+        engine = self.engine
+        if not (
+            hasattr(engine, "forward_backward_batch")
+            and hasattr(engine, "optimizer_zero_grad")
+            and hasattr(engine, "_prepare_mb_list")
+            and hasattr(engine, "_compute_logprobs_and_loss")
+            and hasattr(engine, "model")
+        ):
+            return {}
+        if "user_id" not in data:
+            return {}
+
+        import copy
+
+        import torch.distributed as dist
+
+        from areal.engine.core.train_engine import compute_total_loss_weight
+        from areal.engine.fsdp_engine import FSDPTrainContext
+        from areal.engine.fsdp_utils.grad import (
+            get_main_grads_for_grad_norm,
+            to_local_if_dtensor,
+        )
+
+        real = training_sequence_mask(data)
+        local_uids = sorted(
+            {int(x) for x in data["user_id"].reshape(-1)[real].tolist()}
+        )
+        dp_group = getattr(engine, "dp_group", None)
+        if dist.is_initialized() and dp_group is not None:
+            gathered: list[list[int]] = [None] * dist.get_world_size(dp_group)  # type: ignore[list-item]
+            dist.all_gather_object(gathered, local_uids, group=dp_group)
+            all_uids = sorted({u for sub in gathered for u in sub})
+        else:
+            all_uids = local_uids
+
+        if len(all_uids) < 2:
+            return {}
+
+        mb_list = engine._prepare_mb_list(data).to(engine.device)
+        loss_weight_fn = lambda x: loss_reduction_weight(  # noqa: E731
+            x["loss_mask"],
+            self.config.loss_reduction,
+            x.get("cu_seqlens"),
+        )
+
+        def _probe_loss_fn(logprobs, entropy, input_data, **_kw):
+            del entropy
+            old_lp = input_data["logprobs"]
+            adv = input_data["advantages"]
+            lm = input_data["loss_mask"].bool()
+            prox_lp = _resolve_proximal_logp(
+                prox_logp_gt=(
+                    logprobs.detach()
+                    if ProxLogpMethod(self.config.prox_logp_method)
+                    == ProxLogpMethod.REUSE_TRAIN_LOGP
+                    else input_data.get("prox_logp")
+                ),
+                prox_logp_method=self.config.prox_logp_method,
+                old_logp=old_lp,
+                logprobs=logprobs.detach(),
+                versions=input_data.get("versions"),
+                current_version=current_version,
+            )
+            loss, _ = ppo_actor_loss_fn(
+                logprobs=logprobs,
+                old_logprobs=old_lp,
+                advantages=adv,
+                eps_clip=self.config.eps_clip,
+                eps_clip_higher=self.config.eps_clip_higher,
+                loss_mask=lm,
+                c_clip=self.config.c_clip,
+                proximal_logprobs=prox_lp,
+                rejection_sampling=self.config.rejection_sampling,
+                importance_sampling_level=self.config.importance_sampling_level,
+                cu_seqlens=input_data.get("cu_seqlens"),
+                loss_reduction=self.config.loss_reduction,
+            )
+            return loss
+
+        world_mesh = getattr(engine, "world_mesh", None)
+        tp_rank = 0
+        tp_group = None
+        fsdp_group = dp_group
+        if world_mesh is not None:
+            if "tp" in world_mesh.mesh_dim_names:
+                tp_group = world_mesh["tp"].get_group()
+                tp_rank = dist.get_rank(tp_group)
+            if "dp_sp" in world_mesh.mesh_dim_names:
+                fsdp_group = world_mesh["dp_sp"].get_group()
+
+        user_vecs: dict[int, torch.Tensor] = {}
+        dp_mult = float(getattr(getattr(engine, "parallel_helper", None), "dp_size", 1))
+        try:
+            for uid in all_uids:
+                masked_mbs = []
+                for mb in mb_list.mbs:
+                    mb_copy = dict(mb)
+                    lm = mb["loss_mask"].bool()
+                    tok_uids = _expand_token_user_ids(mb, lm)
+                    if tok_uids is None:
+                        mb_copy["loss_mask"] = torch.zeros_like(lm)
+                    else:
+                        mb_copy["loss_mask"] = lm & (tok_uids == uid)
+                    masked_mbs.append(mb_copy)
+                u_mb_list = copy.copy(mb_list)
+                u_mb_list.mbs = masked_mbs
+
+                if dist.is_initialized() and dp_group is not None:
+                    total_w = compute_total_loss_weight(
+                        u_mb_list, loss_weight_fn, dp_group
+                    )
+                else:
+                    total_w = sum(
+                        (
+                            loss_weight_fn(m).to(
+                                dtype=torch.float32, device=engine.device
+                            )
+                            for m in u_mb_list.mbs
+                        ),
+                        torch.zeros((), dtype=torch.float32, device=engine.device),
+                    )
+                if float(total_w.item()) <= 0.0:
+                    continue
+
+                engine.optimizer_zero_grad()
+
+                def _process_output(
+                    logits: torch.Tensor,
+                    ctx_dict: dict[str, Any],
+                    _tw: torch.Tensor = total_w,
+                ) -> torch.Tensor:
+                    ctx = FSDPTrainContext(**ctx_dict)
+                    return engine._compute_logprobs_and_loss(
+                        logits,
+                        ctx,
+                        _probe_loss_fn,
+                        loss_weight_fn,
+                        _tw,
+                        loss_multiplier=dp_mult,
+                    )
+
+                engine.forward_backward_batch(
+                    u_mb_list, _process_output, forward_only=False
+                )
+                grads = get_main_grads_for_grad_norm(
+                    list(engine.model.parameters()), tp_rank
+                )
+                if grads:
+                    user_vecs[uid] = torch.cat(
+                        [
+                            to_local_if_dtensor(g).detach().float().reshape(-1).cpu()
+                            for g in grads
+                        ]
+                    )
+                engine.optimizer_zero_grad()
+        finally:
+            engine.optimizer_zero_grad()
+
+        present = sorted(user_vecs.keys())
+        if len(present) < 2:
+            return {}
+        pairs = [
+            (present[i], present[j])
+            for i in range(len(present))
+            for j in range(i, len(present))
+        ]
+        local_dots = [
+            float(
+                torch.dot(
+                    user_vecs[a].to(torch.float64), user_vecs[b].to(torch.float64)
+                ).item()
+            )
+            for a, b in pairs
+        ]
+        dot_t = torch.tensor(local_dots, dtype=torch.float64, device=engine.device)
+        if dist.is_initialized():
+            if fsdp_group is not None:
+                dist.all_reduce(dot_t, op=dist.ReduceOp.SUM, group=fsdp_group)
+            if tp_group is not None and dist.get_world_size(tp_group) > 1:
+                dist.all_reduce(dot_t, op=dist.ReduceOp.SUM, group=tp_group)
+
+        dot_map = {pair: float(dot_t[idx].item()) for idx, pair in enumerate(pairs)}
+        out: dict[str, float] = {}
+        norms: dict[int, float] = {}
+        for u in present:
+            n = math.sqrt(max(dot_map[(u, u)], 0.0))
+            norms[u] = n
+            out[f"grad_norm/u{u}"] = n
+        for i, a in enumerate(present):
+            for b in present[i + 1 :]:
+                denom = norms[a] * norms[b]
+                if denom > 0.0:
+                    out[f"grad_cos/u{a}_vs_u{b}"] = max(
+                        -1.0, min(1.0, dot_map[(a, b)] / denom)
+                    )
+        return out
+
+    def _ppo_update(
+        self,
+        data: dict[str, Any],
+        *,
+        compute_user_grad_cosine: bool = False,
+    ) -> dict[str, float]:
         data = actor_input(data)
         attn_mask = data["attention_mask"]
         loss_mask = data["loss_mask"]
@@ -571,6 +797,25 @@ class PPOActor:
             final_reward=data["tot_rewards"],
         )
         stats_tracker.stat(**stats, denominator="n_valid_tokens")
+
+        if "user_id" in data:
+            uids_1d = data["user_id"].reshape(-1).to(loss_mask.device)
+            uid_tok = uids_1d.unsqueeze(1).expand_as(loss_mask)
+            real_2d = real.unsqueeze(1).expand_as(loss_mask)
+            adv_f = data["advantages"].float()
+            for u in sorted({int(x) for x in uids_1d[real].tolist()}):
+                u_mask = loss_mask.bool() & (uid_tok == u) & real_2d
+                denom_name = f"n_valid_tokens_u{u}"
+                stats_tracker.denominator(**{denom_name: u_mask})
+                stats_tracker.stat(
+                    **{
+                        f"adv_u{u}": adv_f,
+                        f"adv_pos_u{u}": (adv_f > 0).float(),
+                        f"adv_neg_u{u}": (adv_f < 0).float(),
+                        f"adv_sq_u{u}": adv_f * adv_f,
+                    },
+                    denominator=denom_name,
+                )
 
         prompt_lens = _infer_prompt_lens(data["attention_mask"], data["loss_mask"])
         seq_stats = dict(
@@ -628,6 +873,13 @@ class PPOActor:
         with stats_tracker.scope("update"):
             # Get current version for proximal approximation metrics
             current_version = self.engine.get_version()
+
+            if compute_user_grad_cosine and "user_id" in data:
+                grad_cos_stats = self._compute_user_grad_cosine(
+                    data, current_version=current_version
+                )
+                if grad_cos_stats:
+                    stats_tracker.scalar(**grad_cos_stats)
 
             for mb in mb_inputs.mbs:
                 loss_fn = (
@@ -712,6 +964,25 @@ class PPOActorControllerV2(GatewayTrainController):
             "kwargs": serialize_value(kwargs),
         }
         return self._gateway_post_result("/ppo/actor/update", payload)
+
+
+def _expand_token_user_ids(
+    input_data: dict[str, Any], loss_mask: torch.Tensor
+) -> torch.Tensor | None:
+    """Expand per-sequence ``user_id`` [B] to match packed 1D or padded 2D ``loss_mask``."""
+    raw_uids = input_data.get("user_id")
+    if raw_uids is None:
+        return None
+    uids = raw_uids.reshape(-1).to(loss_mask.device)
+    if loss_mask.ndim == 1 and "cu_seqlens" in input_data:
+        cu = input_data["cu_seqlens"].to(loss_mask.device)
+        lens = (cu[1:] - cu[:-1]).to(torch.long)
+        if uids.numel() != lens.numel():
+            return None
+        return torch.repeat_interleave(uids, lens)
+    if loss_mask.ndim == 2 and uids.numel() == loss_mask.shape[0]:
+        return uids.unsqueeze(1).expand_as(loss_mask)
+    return None
 
 
 def grpo_loss_fn(
@@ -890,6 +1161,18 @@ def grpo_loss_fn(
         logp_abs_diff=logp_diff.abs(),
         denominator="n_valid_tokens",
     )
+
+    tok_uids = _expand_token_user_ids(input_data, loss_mask)
+    if tok_uids is not None and bool(loss_mask.any().item()):
+        ent_f = entropy.float()
+        for u in sorted({int(x) for x in tok_uids[loss_mask].unique().tolist()}):
+            u_mask = loss_mask & (tok_uids == u)
+            denom_name = f"n_valid_tokens_u{u}"
+            stats_tracker.denominator(**{denom_name: u_mask})
+            stats_tracker.stat(
+                **{f"entropy_u{u}": ent_f},
+                denominator=denom_name,
+            )
 
     if "behave_imp_weight" in stat:
         stats_tracker.denominator(unclipped_behave_tokens=stat["behave_mask"])

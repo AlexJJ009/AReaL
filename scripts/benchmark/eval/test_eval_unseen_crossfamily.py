@@ -96,3 +96,61 @@ def test_write_unseen_nb_models_yaml_omits_thinking_for_ministral(tmp_path):
     assert "enable_thinking" not in min_block
     gemma_block = txt.split("user_gemma_4_e4b")[1].split("user_glm_4_7_flash")[0]
     assert "enable_thinking: false" in gemma_block
+
+
+def test_compute_tau2_heterogeneity_profile(tmp_path):
+    traj = tmp_path / "base-sft-step0__ministral-3-3b" / "trajectories"
+    traj.mkdir(parents=True)
+    (traj / "ep0.json").write_text(
+        json.dumps(
+            {
+                "status": "completed",
+                "official_score": 1.0,
+                "stop_reason": "user_stop",
+                "policy_turns": 6,
+                "messages": [
+                    {
+                        "role": "assistant",
+                        "content": "Done!",
+                        "usage": {"completion_tokens": 50},
+                        "tool_calls": [{"name": "modify_pending_order_items"}],
+                    }
+                ],
+            }
+        )
+    )
+    (traj / "ep1.json").write_text(
+        json.dumps(
+            {
+                "status": "completed",
+                "official_score": 0.0,
+                "stop_reason": "timeout",
+                "policy_turns": 20,
+                "messages": [
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "usage": {"completion_tokens": 150},
+                        "tool_calls": [],
+                    },
+                    {
+                        "role": "assistant",
+                        "content": "Transferring...",
+                        "tool_calls": [{"name": "transfer_to_human_agents"}],
+                    },
+                ],
+            }
+        )
+    )
+    prof = uc.compute_tau2_heterogeneity_profile(
+        tmp_path / "base-sft-step0__ministral-3-3b"
+    )
+    assert prof is not None
+    assert prof["episodes"] == 2.0
+    assert prof["avg_turns"] == 13.0
+    assert prof["asst_toks_win"] == 50.0
+    assert prof["asst_toks_loss"] == 150.0
+    assert prof["non_stop_pct"] == 50.0
+    assert prof["zero_write_pct"] == 50.0
+    assert prof["empty_msg_pct"] == 50.0
+    assert prof["transfer_pct"] == 50.0

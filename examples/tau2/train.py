@@ -649,8 +649,13 @@ def main(
     if not 0 < config.total_train_steps <= available_steps:
         raise ValueError("total_train_steps exceeds the configured dataset and epochs")
     if matched_pool:
+        pure_critic_warmup = (
+            config.num_critic_only_steps > 0
+            and config.num_critic_only_steps == config.total_train_steps
+        )
         if (
             config.experiment_mode == "formal"
+            and not pure_critic_warmup
             and config.total_train_steps != available_steps
         ):
             raise ValueError(
@@ -663,8 +668,8 @@ def main(
             raise ValueError(
                 "PPO smoke evaluates only at final step; cadence must cover all smoke steps"
             )
-        if config.num_critic_only_steps >= config.total_train_steps:
-            raise ValueError("PPO warmup must leave at least one actor update")
+        if config.num_critic_only_steps > config.total_train_steps:
+            raise ValueError("PPO warmup steps cannot exceed total_train_steps")
     resolve_effective_episodes(config, len(train_dataset))
     valid_dataset = None
     if config.valid_dataset is not None:

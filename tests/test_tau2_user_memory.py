@@ -483,3 +483,225 @@ def test_checkpoint_sweeper_best_latest_and_fallback(tmp_path):
         "epoch7epochstep4globalstep39",
         "epoch9epochstep4globalstep49",
     ]
+
+
+def test_user_seq_min_tokens_floor_clamps_short_trajectories():
+    mem = OnlineUserMemory(["u0", "u1"], loss_agg_mode="user_seq", seq_min_tokens=128)
+    # u0 has one very short failure (T=16 < 128) and one normal traj (T=256 >= 128);
+    # u1 has one normal traj (T=200). Total N = 472.
+    c_weights, w_by_user, _ = mem.compute_weights(
+        user_ids=[0, 0, 1],
+        rewards=[0.0, 1.0, 1.0],
+        residuals=[-0.4, 0.6, 0.5],
+        token_counts=[16, 256, 200],
+        is_valid=[True, True, True],
+    )
+    n_total = 16 + 256 + 200
+    assert math.isclose(w_by_user[0], 0.5)
+    assert math.isclose(w_by_user[1], 0.5)
+    # Short traj denominator clamped to 128 instead of 16
+    assert math.isclose(c_weights[0], 0.5 * 0.5 * (n_total / 128))
+    # Normal trajs use exact length T_i
+    assert math.isclose(c_weights[1], 0.5 * 0.5 * (n_total / 256))
+    assert math.isclose(c_weights[2], 0.5 * 1.0 * (n_total / 200))
+
+
+def test_warmup_memory_warm_start_allows_loss_agg_mode_change(tmp_path):
+    from examples.tau2.user_memory import load_user_memory_init_file
+
+    warmup_mem = OnlineUserMemory(
+        ["qwen3-4b", "qwen35-4b", "qwen38-27b"], loss_agg_mode="none"
+    )
+    warmup_mem.update_user(0, [0.0, 1.0, 0.0, 1.0], [0.2, 0.1, 0.2, 0.1])
+    warmup_mem.update_user(1, [1.0, 1.0, 0.0, 1.0], [0.1, 0.1, 0.2, 0.1])
+    warmup_mem.update_user(2, [1.0, 1.0, 1.0, 0.0], [0.05, 0.05, 0.05, 0.25])
+    warmup_mem.step = 30
+
+    # Standalone user_memory_state.json
+    standalone = warmup_mem.save_state_file(tmp_path / "user_memory_state.json")
+    loaded_standalone = load_user_memory_init_file(standalone)
+
+    # Also supports recover trainer_state.json wrapper
+    trainer_state = tmp_path / "trainer_state.json"
+    import json
+
+    trainer_state.write_text(json.dumps({"user_memory": warmup_mem.state_dict()}))
+    loaded_wrapped = load_user_memory_init_file(trainer_state)
+    assert loaded_standalone == loaded_wrapped
+
+    # RL run with different loss_agg_mode & seq_min_tokens loads calibrated stats cleanly
+    rl_mem = OnlineUserMemory(
+        ["qwen3-4b", "qwen35-4b", "qwen38-27b"],
+        loss_agg_mode="user_seq",
+        seq_min_tokens=128,
+    )
+    rl_mem.load_stats_from_state_dict(loaded_standalone)
+    assert rl_mem.step == 0
+    assert rl_mem.states[0].n == 4
+    assert math.isclose(rl_mem.states[2].long_sr, 0.75)
+
+    # Strict crash recovery still rejects config mismatch
+    with pytest.raises(ValueError, match="Incompatible OnlineUserMemory config"):
+        rl_mem.load_state_dict(loaded_standalone)
+
+
+def test_user_memory_process_batch_logs_val_bias_tokens_win_loss_and_behavior():
+    # Two episodes for u0: one win (len=2, V=0.4 -> bias=-0.6) and one loss (len=4, V=0.6 -> bias=+0.6)
+    g_win = _make_group(
+        0, reward=1.0, values=[0.4, 0.4, 0.4, 0.4, 0.4], loss_mask=[0, 1, 1, 0, 0]
+    )
+    g_win["ep_zero_write"] = torch.tensor([0], dtype=torch.int64)
+    g_win["ep_empty_msg"] = torch.tensor([0], dtype=torch.int64)
+    g_win["ep_non_stop"] = torch.tensor([0], dtype=torch.int64)
+    g_win["ep_transfer"] = torch.tensor([0], dtype=torch.int64)
+
+    g_loss = _make_group(
+        0, reward=0.0, values=[0.6, 0.6, 0.6, 0.6, 0.6], loss_mask=[0, 1, 1, 1, 1]
+    )
+    g_loss["ep_zero_write"] = torch.tensor([1], dtype=torch.int64)
+    g_loss["ep_empty_msg"] = torch.tensor([1], dtype=torch.int64)
+    g_loss["ep_non_stop"] = torch.tensor([1], dtype=torch.int64)
+    g_loss["ep_transfer"] = torch.tensor([1], dtype=torch.int64)
+
+    mem = OnlineUserMemory(["u0"], loss_agg_mode="user_seq", seq_min_tokens=2)
+    stats = mem.process_batch([g_win, g_loss])
+
+    assert math.isclose(stats["critic/u0/val_bias"], 0.0, abs_tol=1e-6)
+    assert math.isclose(stats["user_memory/u0/asst_tokens_win_mean"], 2.0)
+    assert math.isclose(stats["user_memory/u0/asst_tokens_loss_mean"], 4.0)
+    assert math.isclose(stats["user_memory/u0/asst_tokens_loss_win_ratio"], 2.0)
+    assert math.isclose(stats["user_memory/u0/total_tokens_mean"], 5.0)
+    assert math.isclose(stats["rollout/u0/zero_write_rate"], 0.5)
+    assert math.isclose(stats["rollout/u0/empty_msg_rate"], 0.5)
+    assert math.isclose(stats["rollout/u0/non_stop_rate"], 0.5)
+    assert math.isclose(stats["rollout/u0/transfer_rate"], 0.5)
+
+
+def test_episode_behavior_flags_detects_write_empty_nonstop_and_transfer():
+    from types import SimpleNamespace
+
+    from examples.tau2.user_memory import episode_behavior_flags
+
+    msgs_good = [
+        SimpleNamespace(
+            role="assistant",
+            content="Checking order",
+            tool_calls=[SimpleNamespace(name="get_order_details")],
+        ),
+        SimpleNamespace(
+            role="assistant",
+            content="Updated",
+            tool_calls=[SimpleNamespace(name="modify_pending_order_items")],
+        ),
+    ]
+    assert episode_behavior_flags(msgs_good, "user_stop") == {
+        "ep_zero_write": 0,
+        "ep_empty_msg": 0,
+        "ep_non_stop": 0,
+        "ep_transfer": 0,
+    }
+
+    msgs_bad = [
+        SimpleNamespace(role="assistant", content="   ", tool_calls=[]),
+        SimpleNamespace(
+            role="assistant",
+            content="",
+            tool_calls=[SimpleNamespace(name="transfer_to_human_agents")],
+        ),
+    ]
+    assert episode_behavior_flags(msgs_bad, "timeout") == {
+        "ep_zero_write": 1,
+        "ep_empty_msg": 1,
+        "ep_non_stop": 1,
+        "ep_transfer": 1,
+    }
+
+
+def test_actor_per_user_grad_cosine_acute_and_obtuse():
+    from types import SimpleNamespace
+
+    from areal.api.cli_args import MicroBatchSpec, PPOActorConfig
+    from areal.trainer.ppo.actor import PPOActor, _expand_token_user_ids
+    from areal.utils.data import MicroBatchList
+
+    # 1. Verify _expand_token_user_ids on packed & padded layouts
+    packed_uids = _expand_token_user_ids(
+        {
+            "user_id": torch.tensor([0, 2]),
+            "cu_seqlens": torch.tensor([0, 2, 5], dtype=torch.int32),
+        },
+        torch.ones(5, dtype=torch.bool),
+    )
+    assert packed_uids is not None and packed_uids.tolist() == [0, 0, 2, 2, 2]
+
+    # 2. Verify exact cosine (+1.0 for same-sign advantages, -1.0 for opposite-sign advantages)
+    class _ToyEngine:
+        def __init__(self):
+            self.device = torch.device("cpu")
+            self.dp_group = None
+            self.world_mesh = None
+            self.parallel_helper = SimpleNamespace(dp_size=1)
+            self.model = torch.nn.Linear(2, 4, bias=False)
+            torch.nn.init.ones_(self.model.weight)
+
+        def optimizer_zero_grad(self):
+            self.model.zero_grad(set_to_none=True)
+
+        def _prepare_mb_list(self, data):
+            return MicroBatchList(
+                data=data,
+                mb_spec=MicroBatchSpec(n_mbs=1),
+                mbs=[data],
+                group_lens=[data["input_ids"].shape[0]],
+            )
+
+        def _compute_logprobs_and_loss(
+            self,
+            logits,
+            ctx,
+            loss_fn,
+            loss_weight_fn,
+            total_loss_weight,
+            loss_multiplier=1.0,
+        ):
+            logp = torch.log_softmax(logits, dim=-1)[..., 0]
+            ent = torch.zeros_like(logp)
+            loss = loss_fn(logp, ent, ctx.mb_input)
+            w = loss_weight_fn(ctx.mb_input)
+            return loss * (w / total_loss_weight) * loss_multiplier
+
+        def forward_backward_batch(self, mb_list, process_output, forward_only=False):
+            for mb in mb_list.mbs:
+                x = torch.ones((mb["input_ids"].shape[0], mb["input_ids"].shape[1], 2))
+                logits = self.model(x)
+                loss = process_output(logits, {"mb_input": mb, "model_inputs": mb})
+                if not forward_only:
+                    loss.backward()
+
+    engine = _ToyEngine()
+    actor = PPOActor(PPOActorConfig(prox_logp_method="metrics"), engine)
+
+    base_batch = {
+        "input_ids": torch.zeros((2, 3), dtype=torch.long),
+        "attention_mask": torch.ones((2, 3), dtype=torch.bool),
+        "loss_mask": torch.ones((2, 3), dtype=torch.bool),
+        "logprobs": torch.full((2, 3), -1.3863),
+        "prox_logp": torch.full((2, 3), -1.3863),
+        "user_id": torch.tensor([0, 1], dtype=torch.int64),
+    }
+
+    # Same-sign advantages -> identical gradient direction -> cosine = +1.0
+    same = {
+        **base_batch,
+        "advantages": torch.tensor([[1.0, 1.0, 1.0], [1.0, 1.0, 1.0]]),
+    }
+    res_same = actor._compute_user_grad_cosine(same, current_version=1)
+    assert math.isclose(res_same["grad_cos/u0_vs_u1"], 1.0, abs_tol=1e-5)
+
+    # Opposite-sign advantages -> conflicting gradient direction -> cosine = -1.0
+    opp = {
+        **base_batch,
+        "advantages": torch.tensor([[1.0, 1.0, 1.0], [-1.0, -1.0, -1.0]]),
+    }
+    res_opp = actor._compute_user_grad_cosine(opp, current_version=1)
+    assert math.isclose(res_opp["grad_cos/u0_vs_u1"], -1.0, abs_tol=1e-5)

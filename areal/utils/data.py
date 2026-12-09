@@ -48,6 +48,10 @@ NON_MODEL_FORWARD_METADATA_KEYS = frozenset(
         "user_reliability_weight",
         "user_id",
         "user_aware_weight",
+        "ep_zero_write",
+        "ep_empty_msg",
+        "ep_non_stop",
+        "ep_transfer",
         *CRITIC_PREFIX_KEYS,
     }
 )

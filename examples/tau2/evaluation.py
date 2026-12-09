@@ -26,7 +26,10 @@ from areal.trainer.rollout_batch import (
 from areal.trainer.rollout_batch import (
     repeat_groups_for_dispatch as repeat_groups_for_dispatch,
 )
+from areal.utils import logging as areal_logging
 from areal.utils.stats_logger import StatsLogger
+
+logger = areal_logging.getLogger("Tau2Train")
 
 
 def checkpoint_eval_stats(official: dict, repeats: int) -> dict:
@@ -343,7 +346,11 @@ class Tau2PPOTrainer(Tau2AsyncEvalTrainer):
                     raise ValueError("Missing reliability recover state")
                 self._user_reliability.load_state_dict(state)
         if self._uses_user_memory(config):
-            from examples.tau2.user_memory import OnlineUserMemory, normalize_user_pool
+            from examples.tau2.user_memory import (
+                OnlineUserMemory,
+                load_user_memory_init_file,
+                normalize_user_pool,
+            )
 
             pool = normalize_user_pool(config.econfig.user_pool)
             user_names = (
@@ -364,12 +371,28 @@ class Tau2PPOTrainer(Tau2AsyncEvalTrainer):
                 eta_warmup_steps=config.user_memory_eta_warmup_steps,
                 loss_agg_mode=config.user_loss_agg_mode,
                 eta_in_denom=config.user_memory_eta_in_denom,
+                seq_min_tokens=getattr(config, "user_seq_min_tokens", 0),
             )
             if self.recover_info is not None:
                 state = self.recover_info.trainer_state.get("user_memory")
                 if state is None:
                     raise ValueError("Missing user_memory recover state")
                 self._user_memory.load_state_dict(state)
+            elif getattr(config, "user_memory_init_path", None):
+                init_state = load_user_memory_init_file(config.user_memory_init_path)
+                self._user_memory.load_stats_from_state_dict(init_state)
+                logger.info(
+                    "Warm-started OnlineUserMemory from %s: %s",
+                    config.user_memory_init_path,
+                    {
+                        self._user_memory.user_name(u): {
+                            "n": st.n,
+                            "long_sr": round(st.long_sr, 4),
+                            "ev": round(self._user_memory.explained_variance(u), 4),
+                        }
+                        for u, st in sorted(self._user_memory.states.items())
+                    },
+                )
 
     def _prepare_reliability(self, groups, epoch):
         log_dir = StatsLogger.get_log_path(
@@ -416,6 +439,16 @@ class Tau2PPOTrainer(Tau2AsyncEvalTrainer):
                 user_memory_loss_agg_mode=self._user_memory.loss_agg_mode,
             )
         return state
+
+    def _save_training_state(
+        self, epoch: int, epoch_step: int, global_step: int, **kwargs
+    ):
+        super()._save_training_state(
+            epoch=epoch, epoch_step=epoch_step, global_step=global_step, **kwargs
+        )
+        if self._user_memory is not None:
+            out_path = Path(self.config.cluster.fileroot) / "user_memory_state.json"
+            self._user_memory.save_state_file(out_path)
 
     def _create_critic(self, critic_config, alloc):
         if critic_config.path == self.config.actor.path:

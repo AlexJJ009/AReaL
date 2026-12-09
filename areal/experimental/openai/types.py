@@ -332,6 +332,10 @@ class InteractionWithTokenLogpReward:
             ):
                 raise ValueError("Invalid user_id")
             result["user_id"] = torch.tensor([uid], dtype=torch.int64)
+        for beh_key in ("ep_zero_write", "ep_empty_msg", "ep_non_stop", "ep_transfer"):
+            if beh_key in self.episode_metadata:
+                bval = self.episode_metadata[beh_key]
+                result[beh_key] = torch.tensor([int(bool(bval))], dtype=torch.int64)
         if "critic_prefix_input_ids" in self.episode_metadata:
             prefix = self.episode_metadata["critic_prefix_input_ids"]
             if (
