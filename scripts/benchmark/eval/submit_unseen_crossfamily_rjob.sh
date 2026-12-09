@@ -47,7 +47,7 @@ JUDGE_ENDPOINT_JSON="${JUDGE_ENDPOINT_JSON:-}"
 JUDGE_MODEL="${JUDGE_MODEL:-}"
 JUDGE_API_KEY_FILE="${JUDGE_API_KEY_FILE:-/root/phai-data/root-config/phai-dev/home/.config/phai-keys/sglang-gateway.key}"
 OUT_ROOT="${OUT_ROOT:-/root/phai-data/lgx/eval-runs/20261208-unseen-crossfamily}"
-CKPTS="${CKPTS:-base-sft-step0,retail-base-1user-27b-whiten-step120,retail-base-3user-whiten-step120,retail-grpo-3user-groupmixed-step120,retail-m1-uacritic-bal-w20-step120}"
+CKPTS="${CKPTS:-base-sft-step0,retail-base-1user-27b-whiten-step120,retail-m1-uacritic-bal-step120,retail-grpo-3user-groupmixed-step120}"
 
 EVAL_CMD_ARGS=(
   --out-root "$OUT_ROOT"

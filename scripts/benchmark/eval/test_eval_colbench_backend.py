@@ -44,17 +44,36 @@ def test_grade_python_solution_exact_partial_forbidden_and_timeout():
     assert frac_to == 0.0 and strict_to is False
 
 
-def test_plan_colbench_layout_3gpu_and_2gpu():
+def test_plan_colbench_layout_3gpu_2gpu_and_1gpu_serial():
     l3 = cb.plan_colbench_layout("unseen", [0, 1, 2])
     assert l3["policy_gpu"] == 2
+    assert l3["serial_1gpu"] is False
     assert l3["external_strong_user"] is None
     assert [u for u, _, _ in l3["user_slots"][0]] == ["glm-4.7-flash"]
     assert [u for u, _, _ in l3["user_slots"][1]] == ["ministral-3-3b", "gemma-4-e4b"]
 
     l2 = cb.plan_colbench_layout("qwen", [0, 1], "http://100.1.2.3:23010/v1")
     assert l2["policy_gpu"] == 1
+    assert l2["serial_1gpu"] is False
     assert l2["external_strong_user"] == "qwen38-27b"
     assert [u for u, _, _ in l2["user_slots"][0]] == ["qwen3-4b", "qwen35-4b"]
+
+    l1 = cb.plan_colbench_layout("all", [0])
+    assert l1["serial_1gpu"] is True
+    assert l1["policy_gpu"] == 0
+    assert l1["policy_mem_fraction"] == 0.26
+    assert set(l1["serial_user_budgets"]) == {
+        "ministral-3-3b",
+        "gemma-4-e4b",
+        "glm-4.7-flash",
+        "qwen3-4b",
+        "qwen35-4b",
+        "qwen38-27b",
+    }
+    assert all(
+        l1["policy_mem_fraction"] + frac <= 0.90
+        for frac, _ in l1["serial_user_budgets"].values()
+    )
 
     with pytest.raises(ValueError, match=">=3 GPUs"):
         cb.plan_colbench_layout("unseen", [0, 1])

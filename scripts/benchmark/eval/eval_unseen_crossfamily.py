@@ -43,9 +43,8 @@ DEFAULT_OUT_ROOT = D / "eval-runs/20261208-unseen-crossfamily"
 DEFAULT_CKPTS = (
     "base-sft-step0",
     "retail-base-1user-27b-whiten-step120",
-    "retail-base-3user-whiten-step120",
+    "retail-m1-uacritic-bal-step120",
     "retail-grpo-3user-groupmixed-step120",
-    "retail-m1-uacritic-bal-w20-step120",
 )
 
 UNSEEN_USER_ORDER = ("ministral-3-3b", "gemma-4-e4b", "glm-4.7-flash")
@@ -239,10 +238,70 @@ def get_unseen_user_specs() -> dict[str, dict]:
     }
 
 
+_SERIAL_1GPU_USER_PLANS: dict[str, dict] = {
+    "ministral-3-3b": {
+        "user_mem": 0.20,
+        "user_bs": 48,
+        "user_ctx": 32768,
+        "judge_mem": 0.46,
+        "judge_bs": 16,
+        "judge_ctx": 32768,
+        "policy_mem": 0.22,
+        "policy_bs": 48,
+    },
+    "gemma-4-e4b": {
+        "user_mem": 0.26,
+        "user_bs": 48,
+        "user_ctx": 32768,
+        "judge_mem": 0.42,
+        "judge_bs": 16,
+        "judge_ctx": 32768,
+        "policy_mem": 0.22,
+        "policy_bs": 48,
+    },
+    "glm-4.7-flash": {
+        "user_mem": 0.47,
+        "user_bs": 24,
+        "user_ctx": 32768,
+        "judge_mem": 0.30,
+        "judge_bs": 8,
+        "judge_ctx": 16384,
+        "policy_mem": 0.15,
+        "policy_bs": 32,
+    },
+}
+
+
+def plan_eval_layout(judge_mode: str, gpus: list[int]) -> dict:
+    """Plan GPU placements for 1-GPU serial or 3-GPU parallel unseen cross-family eval."""
+    if len(gpus) == 1:
+        g0 = gpus[0]
+        if judge_mode not in ("external", "local-fp8"):
+            raise ValueError(f"Unsupported judge_mode: {judge_mode!r}")
+        judge_slot = (
+            {"gpu": g0, "port": 31010, "mem_fraction": 0.42, "max_bs": 16}
+            if judge_mode == "local-fp8"
+            else None
+        )
+        return {
+            "gpus": [g0],
+            "serial_1gpu": True,
+            "policy_gpu": g0,
+            "policy_port": 22020,
+            "judge_proxy_port": 30099,
+            "user_slots": {},
+            "judge_slot": judge_slot,
+            "serial_user_plans": {
+                u: dict(_SERIAL_1GPU_USER_PLANS[u]) for u in UNSEEN_USER_ORDER
+            },
+        }
+    return plan_3gpu_layout(judge_mode, gpus)
+
+
 def plan_3gpu_layout(judge_mode: str, gpus: list[int]) -> dict:
     """Plan GPU placements for 3 GPUs: users + optional local judge + 1 policy GPU."""
     if len(gpus) != 3:
-        raise ValueError(f"Expected exactly 3 GPUs, got {gpus}")
+        raise ValueError(f"Expected 1 or 3 GPUs, got {gpus}")
     g0, g1, g2 = gpus
     if judge_mode == "external":
         user_slots = {
@@ -260,6 +319,7 @@ def plan_3gpu_layout(judge_mode: str, gpus: list[int]) -> dict:
         raise ValueError(f"Unsupported judge_mode: {judge_mode!r}")
     return {
         "gpus": gpus,
+        "serial_1gpu": False,
         "policy_gpu": g2,
         "policy_port": 22020,
         "judge_proxy_port": 30099,
@@ -366,9 +426,11 @@ def start_user_sglang_server(
     mem_fraction: float,
     max_bs: int,
     log_path: Path,
+    context_length: int | None = None,
 ) -> subprocess.Popen:
     """Launch an unseen user-simulator SGLang 0.5.23 instance on `gpu_id`."""
     env = ev.build_qwen38_env(gpu_id)
+    ctx_len = int(context_length or spec["context_length"])
     cmd = [
         QWEN38_PYTHON,
         "-m",
@@ -386,7 +448,7 @@ def start_user_sglang_server(
         "--dp-size",
         "1",
         "--context-length",
-        str(spec["context_length"]),
+        str(ctx_len),
         "--tool-call-parser",
         spec["tool_parser"],
         "--dtype",
@@ -956,7 +1018,18 @@ def main() -> None:
         default=",".join(DEFAULT_CKPTS),
         help="Comma-separated checkpoint names to evaluate.",
     )
-    ap.add_argument("--gpus", default="0,1,2", help="Three GPU indices inside pod.")
+    ap.add_argument(
+        "--gpus",
+        default="0,1,2",
+        help="GPU indices inside pod (`0` for 1-GPU serial, `0,1,2` for 3-GPU parallel).",
+    )
+    ap.add_argument(
+        "--policy-hicache-gb",
+        type=int,
+        default=None,
+        help="Optional L2 Host-RAM HiCache GB for 4B policy (default: 32 in 1-GPU serial, 0 in 3-GPU).",
+    )
+    ap.add_argument("--policy-hicache-policy", default="write_back")
     ap.add_argument(
         "--judge-mode",
         choices=("external", "local-fp8"),
@@ -988,7 +1061,12 @@ def main() -> None:
     args = ap.parse_args()
 
     gpus = [int(x) for x in args.gpus.split(",") if x.strip()]
-    layout = plan_3gpu_layout(args.judge_mode, gpus)
+    layout = plan_eval_layout(args.judge_mode, gpus)
+    policy_hicache_gb = (
+        args.policy_hicache_gb
+        if args.policy_hicache_gb is not None
+        else (32 if layout["serial_1gpu"] else 0)
+    )
     user_specs = get_unseen_user_specs()
     ckpt_names = [x.strip() for x in args.ckpts.split(",") if x.strip()]
 
@@ -1065,34 +1143,6 @@ def main() -> None:
     logs_dir = args.out_root / "_server_logs"
     judge_proxy: ev.Local27BLBProxy | None = None
     try:
-        # Boot user servers (+ local FP8 judge if selected) sequentially per GPU, parallel across GPUs
-        def _boot_gpu(g: int) -> None:
-            if layout["judge_slot"] and layout["judge_slot"]["gpu"] == g:
-                js = layout["judge_slot"]
-                ev.start_extra_27b_server(
-                    gpu_id=g,
-                    port=js["port"],
-                    log_path=logs_dir / f"judge_27b_fp8_gpu{g}.log",
-                    max_bs=js["max_bs"],
-                    mem_fraction=js["mem_fraction"],
-                    context_length=65536,
-                    use_nextn=True,
-                )
-            for uname, frac, bs in layout["user_slots"].get(g, []):
-                start_user_sglang_server(
-                    uname,
-                    user_specs[uname],
-                    g,
-                    frac,
-                    bs,
-                    logs_dir / f"user_{uname}_gpu{g}.log",
-                )
-
-        with ThreadPoolExecutor(max_workers=2) as boot_ex:
-            futs = [boot_ex.submit(_boot_gpu, g) for g in sorted(layout["user_slots"])]
-            for f in as_completed(futs):
-                f.result()
-
         judge_proxy = ev.Local27BLBProxy(
             backends=[judge_backend_spec],
             port=layout["judge_proxy_port"],
@@ -1104,118 +1154,93 @@ def main() -> None:
 
         pol_gpu = layout["policy_gpu"]
         pol_port = layout["policy_port"]
-        for c in ckpts:
-            need_t2 = [
-                u
-                for u in UNSEEN_USER_ORDER
-                if not args.skip_tau2 and not is_tau2_done(tau2_out, c["name"], u)
-            ]
-            need_nb = [
-                (u, dom, cond)
-                for u in UNSEEN_USER_ORDER
-                for dom in ev.NB_DOMAINS
-                for cond in ev.NB_CONDITIONS
-                if not args.skip_nb
-                and not is_nb_done(nb_out, c["name"], u, dom, cond[0], args.nb_trials)
-            ]
-            if not need_t2 and not need_nb:
-                continue
 
-            pol_proc = ev.start_sglang_server(
-                c,
-                pol_gpu,
-                pol_port,
-                logs_dir / f"policy_{c['name']}_gpu{pol_gpu}.log",
-                mem_fraction=0.80,
-                max_running_requests=96,
-                sglang_stack="qwen38",
-            )
-            try:
-                if need_t2:
-                    # Run the 3 unseen users sequentially per checkpoint so policy & users keep high cache hit rates
-                    for idx, u in enumerate(need_t2):
-                        ok = run_tau2_attached(
-                            ckpt=c,
-                            user_name=u,
-                            spec=user_specs[u],
-                            policy_gpu=pol_gpu,
-                            policy_port=pol_port,
-                            judge_proxy_url=judge_proxy.base_url,
-                            judge_model_name=judge_model_name,
-                            base_config=base_config,
-                            tau2_out=tau2_out,
-                            repeats=args.tau2_repeats,
-                            port_base=21000 + idx * 200,
-                            tasks_filter=args.tau2_tasks,
-                        )
-                        write_summary(
-                            args.out_root,
-                            tau2_out,
-                            nb_out,
-                            ckpts,
-                            args.nb_trials,
-                            args.max_steps,
-                        )
-                        if not ok:
-                            raise RuntimeError(f"τ² failed for {c['name']} x {u}")
-
-                if need_nb:
-                    # LPT order: retail before airline, slowest conditions first, interleaved across 3 unseen users
-                    by_user: dict[str, list[tuple[str, str, tuple]]] = {
-                        u: [] for u in UNSEEN_USER_ORDER
-                    }
-                    for u, dom, cond in need_nb:
-                        by_user[u].append((u, dom, cond))
-                    for u, lst in by_user.items():
-                        lst.sort(
-                            key=lambda item: (
-                                ev.NB_DOMAIN_LPT_RANK.get(item[1], 99),
-                                ev.NB_COND_LPT_RANK.get(item[2][0], 99),
-                            )
-                        )
-                    ordered: list[tuple[str, str, tuple]] = []
-                    max_n = max((len(v) for v in by_user.values()), default=0)
-                    for i in range(max_n):
-                        for u in UNSEEN_USER_ORDER:
-                            if i < len(by_user[u]):
-                                ordered.append(by_user[u][i])
-
-                    ev.log(
-                        f"[NB] Running {len(ordered)} jobs for {c['name']} "
-                        f"(parallel={args.nb_parallel}, conc={args.nb_conc})"
+        if layout["serial_1gpu"]:
+            # 1-GPU serial mode: outer loop by user so heavy User + local FP8 Judge boot once
+            # per user while lightweight 4B Policy checkpoints swap across all pending ckpts.
+            for u_idx, u in enumerate(UNSEEN_USER_ORDER):
+                user_ckpts: list[tuple[dict, bool, list[tuple[str, str, tuple]]]] = []
+                for c in ckpts:
+                    need_t2 = not args.skip_tau2 and not is_tau2_done(
+                        tau2_out, c["name"], u
                     )
-                    fails = 0
-                    with ThreadPoolExecutor(max_workers=args.nb_parallel) as ex:
-                        futs = [
-                            ex.submit(
-                                run_nb_unseen,
-                                c["name"],
-                                u,
-                                user_specs[u],
-                                user_specs,
-                                dom,
-                                cond,
-                                pol_port,
-                                judge_proxy.base_url,
-                                judge_model_name,
-                                nb_out,
-                                args.nb_trials,
-                                args.nb_conc,
-                                args.max_steps,
-                                args.nb_task_limit,
-                            )
-                            for u, dom, cond in ordered
-                        ]
-                        for done_i, fut in enumerate(as_completed(futs), 1):
-                            cname, u, dom, cond_name, rc, dt, n_sims = fut.result()
-                            if rc != 0 or not is_nb_done(
-                                nb_out, cname, u, dom, cond_name, args.nb_trials
-                            ):
-                                fails += 1
-                                ev.log(
-                                    f"[NB] FAIL {cname} {u}/{dom}/{cond_name} rc={rc} sims={n_sims} ({dt:.1f}s)"
+                    need_nb = [
+                        (u, dom, cond)
+                        for dom in ev.NB_DOMAINS
+                        for cond in ev.NB_CONDITIONS
+                        if not args.skip_nb
+                        and not is_nb_done(
+                            nb_out, c["name"], u, dom, cond[0], args.nb_trials
+                        )
+                    ]
+                    if need_t2 or need_nb:
+                        user_ckpts.append((c, need_t2, need_nb))
+                if not user_ckpts:
+                    ev.log(f"[1-GPU] SKIP user {u} (all ckpts complete)")
+                    continue
+
+                uplan = layout["serial_user_plans"][u]
+                ev.log(
+                    f"[1-GPU] User stage {u} ({len(user_ckpts)} ckpts pending): "
+                    f"user_mem={uplan['user_mem']} judge_mem={uplan['judge_mem']} "
+                    f"policy_mem={uplan['policy_mem']} policy_hicache={policy_hicache_gb}G"
+                )
+                j_proc: subprocess.Popen | None = None
+                u_proc: subprocess.Popen | None = None
+                try:
+                    if layout["judge_slot"]:
+                        js = layout["judge_slot"]
+                        j_proc, _, _ = ev.start_extra_27b_server(
+                            gpu_id=pol_gpu,
+                            port=js["port"],
+                            log_path=logs_dir / f"judge_27b_fp8_{u}_gpu{pol_gpu}.log",
+                            max_bs=uplan["judge_bs"],
+                            mem_fraction=uplan["judge_mem"],
+                            context_length=uplan["judge_ctx"],
+                            use_nextn=False,
+                        )
+                    u_proc = start_user_sglang_server(
+                        u,
+                        user_specs[u],
+                        pol_gpu,
+                        uplan["user_mem"],
+                        uplan["user_bs"],
+                        logs_dir / f"user_{u}_gpu{pol_gpu}.log",
+                        context_length=uplan["user_ctx"],
+                    )
+                    for c_idx, (c, need_t2, need_nb) in enumerate(user_ckpts):
+                        pol_proc = ev.start_sglang_server(
+                            c,
+                            pol_gpu,
+                            pol_port,
+                            logs_dir / f"policy_{c['name']}_{u}_gpu{pol_gpu}.log",
+                            mem_fraction=uplan["policy_mem"],
+                            max_running_requests=uplan["policy_bs"],
+                            hicache_size_gb=policy_hicache_gb,
+                            hicache_write_policy=args.policy_hicache_policy,
+                            sglang_stack="qwen38",
+                        )
+                        try:
+                            if need_t2:
+                                u_spec = dict(user_specs[u])
+                                u_spec["tau2_concurrency"] = min(
+                                    u_spec["tau2_concurrency"], uplan["policy_bs"]
                                 )
-                            if done_i % 6 == 0 or done_i == len(ordered):
+                                ok = run_tau2_attached(
+                                    ckpt=c,
+                                    user_name=u,
+                                    spec=u_spec,
+                                    policy_gpu=pol_gpu,
+                                    policy_port=pol_port,
+                                    judge_proxy_url=judge_proxy.base_url,
+                                    judge_model_name=judge_model_name,
+                                    base_config=base_config,
+                                    tau2_out=tau2_out,
+                                    repeats=args.tau2_repeats,
+                                    port_base=24000
+                                    + (u_idx * max(len(ckpts), 4) + c_idx) * 200,
+                                    tasks_filter=args.tau2_tasks,
+                                )
                                 write_summary(
                                     args.out_root,
                                     tau2_out,
@@ -1224,13 +1249,249 @@ def main() -> None:
                                     args.nb_trials,
                                     args.max_steps,
                                 )
-                    if fails:
-                        raise RuntimeError(
-                            f"{fails} AgentNoiseBench runs failed for {c['name']}"
+                                if not ok:
+                                    raise RuntimeError(
+                                        f"τ² failed for {c['name']} x {u}"
+                                    )
+                            if need_nb:
+                                ordered = sorted(
+                                    need_nb,
+                                    key=lambda item: (
+                                        ev.NB_DOMAIN_LPT_RANK.get(item[1], 99),
+                                        ev.NB_COND_LPT_RANK.get(item[2][0], 99),
+                                    ),
+                                )
+                                nb_par = min(args.nb_parallel, 4)
+                                nb_c = min(
+                                    args.nb_conc, 8 if u == "glm-4.7-flash" else 12
+                                )
+                                ev.log(
+                                    f"[1-GPU NB] Running {len(ordered)} jobs for {c['name']} x {u} "
+                                    f"(parallel={nb_par}, conc={nb_c})"
+                                )
+                                fails = 0
+                                with ThreadPoolExecutor(max_workers=nb_par) as ex:
+                                    futs = [
+                                        ex.submit(
+                                            run_nb_unseen,
+                                            c["name"],
+                                            u_name,
+                                            user_specs[u_name],
+                                            user_specs,
+                                            dom,
+                                            cond,
+                                            pol_port,
+                                            judge_proxy.base_url,
+                                            judge_model_name,
+                                            nb_out,
+                                            args.nb_trials,
+                                            nb_c,
+                                            args.max_steps,
+                                            args.nb_task_limit,
+                                        )
+                                        for u_name, dom, cond in ordered
+                                    ]
+                                    for done_i, fut in enumerate(as_completed(futs), 1):
+                                        cname, uname, dom, cond_name, rc, dt, n_sims = (
+                                            fut.result()
+                                        )
+                                        if rc != 0 or not is_nb_done(
+                                            nb_out,
+                                            cname,
+                                            uname,
+                                            dom,
+                                            cond_name,
+                                            args.nb_trials,
+                                        ):
+                                            fails += 1
+                                            ev.log(
+                                                f"[NB] FAIL {cname} {uname}/{dom}/{cond_name} "
+                                                f"rc={rc} sims={n_sims} ({dt:.1f}s)"
+                                            )
+                                        if done_i % 6 == 0 or done_i == len(ordered):
+                                            write_summary(
+                                                args.out_root,
+                                                tau2_out,
+                                                nb_out,
+                                                ckpts,
+                                                args.nb_trials,
+                                                args.max_steps,
+                                            )
+                                if fails:
+                                    raise RuntimeError(
+                                        f"{fails} AgentNoiseBench runs failed for {c['name']} x {u}"
+                                    )
+                        finally:
+                            ev.stop_process(pol_proc)
+                            time.sleep(3)
+                finally:
+                    if u_proc is not None:
+                        ev.stop_process(u_proc)
+                    if j_proc is not None:
+                        ev.stop_process(j_proc)
+                    time.sleep(3)
+        else:
+            # Boot user servers (+ local FP8 judge if selected) sequentially per GPU, parallel across GPUs
+            def _boot_gpu(g: int) -> None:
+                if layout["judge_slot"] and layout["judge_slot"]["gpu"] == g:
+                    js = layout["judge_slot"]
+                    ev.start_extra_27b_server(
+                        gpu_id=g,
+                        port=js["port"],
+                        log_path=logs_dir / f"judge_27b_fp8_gpu{g}.log",
+                        max_bs=js["max_bs"],
+                        mem_fraction=js["mem_fraction"],
+                        context_length=65536,
+                        use_nextn=True,
+                    )
+                for uname, frac, bs in layout["user_slots"].get(g, []):
+                    start_user_sglang_server(
+                        uname,
+                        user_specs[uname],
+                        g,
+                        frac,
+                        bs,
+                        logs_dir / f"user_{uname}_gpu{g}.log",
+                    )
+
+            with ThreadPoolExecutor(max_workers=2) as boot_ex:
+                futs = [
+                    boot_ex.submit(_boot_gpu, g) for g in sorted(layout["user_slots"])
+                ]
+                for f in as_completed(futs):
+                    f.result()
+
+            for c in ckpts:
+                need_t2 = [
+                    u
+                    for u in UNSEEN_USER_ORDER
+                    if not args.skip_tau2 and not is_tau2_done(tau2_out, c["name"], u)
+                ]
+                need_nb = [
+                    (u, dom, cond)
+                    for u in UNSEEN_USER_ORDER
+                    for dom in ev.NB_DOMAINS
+                    for cond in ev.NB_CONDITIONS
+                    if not args.skip_nb
+                    and not is_nb_done(
+                        nb_out, c["name"], u, dom, cond[0], args.nb_trials
+                    )
+                ]
+                if not need_t2 and not need_nb:
+                    continue
+
+                pol_proc = ev.start_sglang_server(
+                    c,
+                    pol_gpu,
+                    pol_port,
+                    logs_dir / f"policy_{c['name']}_gpu{pol_gpu}.log",
+                    mem_fraction=0.80,
+                    max_running_requests=96,
+                    hicache_size_gb=policy_hicache_gb,
+                    hicache_write_policy=args.policy_hicache_policy,
+                    sglang_stack="qwen38",
+                )
+                try:
+                    if need_t2:
+                        # Run the 3 unseen users sequentially per checkpoint so policy & users keep high cache hit rates
+                        for idx, u in enumerate(need_t2):
+                            ok = run_tau2_attached(
+                                ckpt=c,
+                                user_name=u,
+                                spec=user_specs[u],
+                                policy_gpu=pol_gpu,
+                                policy_port=pol_port,
+                                judge_proxy_url=judge_proxy.base_url,
+                                judge_model_name=judge_model_name,
+                                base_config=base_config,
+                                tau2_out=tau2_out,
+                                repeats=args.tau2_repeats,
+                                port_base=21000 + idx * 200,
+                                tasks_filter=args.tau2_tasks,
+                            )
+                            write_summary(
+                                args.out_root,
+                                tau2_out,
+                                nb_out,
+                                ckpts,
+                                args.nb_trials,
+                                args.max_steps,
+                            )
+                            if not ok:
+                                raise RuntimeError(f"τ² failed for {c['name']} x {u}")
+
+                    if need_nb:
+                        # LPT order: retail before airline, slowest conditions first, interleaved across 3 unseen users
+                        by_user: dict[str, list[tuple[str, str, tuple]]] = {
+                            u: [] for u in UNSEEN_USER_ORDER
+                        }
+                        for u, dom, cond in need_nb:
+                            by_user[u].append((u, dom, cond))
+                        for u, lst in by_user.items():
+                            lst.sort(
+                                key=lambda item: (
+                                    ev.NB_DOMAIN_LPT_RANK.get(item[1], 99),
+                                    ev.NB_COND_LPT_RANK.get(item[2][0], 99),
+                                )
+                            )
+                        ordered: list[tuple[str, str, tuple]] = []
+                        max_n = max((len(v) for v in by_user.values()), default=0)
+                        for i in range(max_n):
+                            for u in UNSEEN_USER_ORDER:
+                                if i < len(by_user[u]):
+                                    ordered.append(by_user[u][i])
+
+                        ev.log(
+                            f"[NB] Running {len(ordered)} jobs for {c['name']} "
+                            f"(parallel={args.nb_parallel}, conc={args.nb_conc})"
                         )
-            finally:
-                ev.stop_process(pol_proc)
-                time.sleep(3)
+                        fails = 0
+                        with ThreadPoolExecutor(max_workers=args.nb_parallel) as ex:
+                            futs = [
+                                ex.submit(
+                                    run_nb_unseen,
+                                    c["name"],
+                                    u,
+                                    user_specs[u],
+                                    user_specs,
+                                    dom,
+                                    cond,
+                                    pol_port,
+                                    judge_proxy.base_url,
+                                    judge_model_name,
+                                    nb_out,
+                                    args.nb_trials,
+                                    args.nb_conc,
+                                    args.max_steps,
+                                    args.nb_task_limit,
+                                )
+                                for u, dom, cond in ordered
+                            ]
+                            for done_i, fut in enumerate(as_completed(futs), 1):
+                                cname, u, dom, cond_name, rc, dt, n_sims = fut.result()
+                                if rc != 0 or not is_nb_done(
+                                    nb_out, cname, u, dom, cond_name, args.nb_trials
+                                ):
+                                    fails += 1
+                                    ev.log(
+                                        f"[NB] FAIL {cname} {u}/{dom}/{cond_name} rc={rc} sims={n_sims} ({dt:.1f}s)"
+                                    )
+                                if done_i % 6 == 0 or done_i == len(ordered):
+                                    write_summary(
+                                        args.out_root,
+                                        tau2_out,
+                                        nb_out,
+                                        ckpts,
+                                        args.nb_trials,
+                                        args.max_steps,
+                                    )
+                        if fails:
+                            raise RuntimeError(
+                                f"{fails} AgentNoiseBench runs failed for {c['name']}"
+                            )
+                finally:
+                    ev.stop_process(pol_proc)
+                    time.sleep(3)
 
         sp = write_summary(
             args.out_root, tau2_out, nb_out, ckpts, args.nb_trials, args.max_steps

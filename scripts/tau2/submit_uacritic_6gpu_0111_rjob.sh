@@ -1,0 +1,161 @@
+#!/usr/bin/env bash
+# Submit the 6-GPU Retail-632 PPO warmup (30 steps) + training (120 steps) + step-120
+# offline evaluation (τ²-bench + AgentNoiseBench ms200) RJob on host 0111 (priority=6).
+#
+# Why 6 GPUs on 0111:
+#   gpu-27b-bf16 (priority=7) permanently holds 2 GPUs on 0111, leaving 6 GPUs max.
+# Inside the 6-GPU pod (GPU 0..5):
+#   GPU 0     : Qwen/Qwen3.8-27B-FP8          :23000 (strong user + unified NL judge)
+#   GPU 1     : Qwen/Qwen3-4B-Instruct-2507   :23001 + Qwen/Qwen3.5-4B :23002
+#   GPU 2..5  : AReaL PPO (4 GPUs: offline_eval_only=true, rollout sglang:d1p1t1 with
+#               L1 RadixCache ON + actor/critic fsdp:d3p1t1 matching prior DP=3 runs)
+#   After training completes, GPU 2..5 run step-120 offline τ²-bench + AgentNoiseBench
+#   ms200 via eval_unified_matrix.py reusing GPU 0..1 local user simulators.
+#
+# Default mode runs `rjob submit --dry-run True`; pass `--submit` to actually submit.
+set -euo pipefail
+
+DO_SUBMIT=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --submit)
+      DO_SUBMIT=1
+      shift
+      ;;
+    --dry-run)
+      DO_SUBMIT=0
+      shift
+      ;;
+    *)
+      echo "Usage: $0 [--dry-run|--submit]" >&2
+      exit 2
+      ;;
+  esac
+done
+
+JOB_NAME="${JOB_NAME:-lgx-uacritic-w30-6gpu-0111}"
+NODE_TAG="${NODE_TAG:-node/gpu-lg-cmc-h-h200-0111.host.h.pjlab.org.cn}"
+PRIORITY="${PRIORITY:-6}"
+NUM_CPUS="${NUM_CPUS:-64}"
+MEM_MIB="${MEM_MIB:-786432}"
+
+WARMUP_STEPS="${WARMUP_STEPS:-30}"
+WARMUP_ARM="${WARMUP_ARM:-warmup-uacritic-3user-retail-s${WARMUP_STEPS}}"
+USER_SEQ_ARM="${USER_SEQ_ARM:-retail-m1-uacritic-userseq128-w${WARMUP_STEPS}mem}"
+BAL_ARM="${BAL_ARM:-retail-m1-uacritic-bal-w${WARMUP_STEPS}mem}"
+USER_SEQ_MIN_TOKENS="${USER_SEQ_MIN_TOKENS:-128}"
+GRAD_COS_FREQ="${GRAD_COS_FREQ:-10}"
+CHECKPOINT_KEEP="${CHECKPOINT_KEEP:-2}"
+RUN_BAL_CONTROL="${RUN_BAL_CONTROL:-1}"
+
+POD_CMD=$(cat <<EOF
+set -euo pipefail
+ln -sfn /mnt/shared-storage-gpfs2/gpfs2-agent-sle/phai-labs /root/phai-data
+ln -sfn /root/phai-data/root-config/phai-dev /root/phai-dev
+D=/root/phai-data/lgx
+REPO=\$D/Areal
+if [[ -f \$D/bin/lib.sh ]]; then source \$D/bin/lib.sh; fi
+unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy || true
+export LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu:\${LD_LIBRARY_PATH:-}
+export AREAL_PORT_RANGE=10000:29999
+export PYTHONPATH=\$REPO
+export SGLANG_GATEWAY_PY=/root/phai-dev/bin/sglang-serve/gateway.py
+export SGLANG_API_KEY_FILE=/root/phai-dev/home/.config/phai-keys/sglang-gateway.key
+cd \$REPO
+
+cleanup_users() {
+  bash "\$D/bin/serve-local-users.sh" stop all || true
+}
+trap cleanup_users EXIT INT TERM
+
+echo "=== [0/4] Starting 3 local Qwen user simulators on GPU 0-1 ==="
+bash "\$D/bin/serve-local-users.sh" start all
+bash "\$D/bin/serve-local-users.sh" smoke all
+
+TRAIN_COMMON_ENV=(
+  TAU2_TRAIN_GPUS=2,3,4,5
+  TAU2_CHECKPOINT_KEEP="$CHECKPOINT_KEEP"
+  TAU2_CHECKPOINT_KEEP_MODE=latest
+  TAU2_ROLLOUT_DISABLE_RADIX_CACHE=false
+  WARMUP_STEPS="$WARMUP_STEPS"
+  WARMUP_ARM="$WARMUP_ARM"
+  USER_SEQ_ARM="$USER_SEQ_ARM"
+  BAL_ARM="$BAL_ARM"
+  USER_SEQ_MIN_TOKENS="$USER_SEQ_MIN_TOKENS"
+  GRAD_COS_FREQ="$GRAD_COS_FREQ"
+)
+TRAIN_4GPU_OVRS=(
+  offline_eval_only=true
+  cluster.n_gpus_per_node=4
+  rollout.backend=sglang:d1p1t1
+  actor.backend=fsdp:d3p1t1
+)
+
+STUDY_ROOT="\$D/ppo-runs/user-aware-ppo"
+WARMUP_MEM="\$STUDY_ROOT/$WARMUP_ARM/user_memory_state.json"
+
+if [[ -f "\$WARMUP_MEM" ]] && find "\$STUDY_ROOT/$WARMUP_ARM/checkpoints" -type d -path '*/critic/epoch*globalstep*' 2>/dev/null | grep -q .; then
+  echo "=== [1/4] SKIP warmup ($WARMUP_ARM already has critic ckpt + user_memory_state.json) ==="
+else
+  echo "=== [1/4] Warmup: $WARMUP_ARM (${WARMUP_STEPS} pure critic steps, 0 actor updates) ==="
+  env "\${TRAIN_COMMON_ENV[@]}" bash "\$REPO/scripts/tau2/run_uacritic_user_seq_suite.sh" \
+    warmup formal "\${TRAIN_4GPU_OVRS[@]}"
+fi
+
+echo "=== [2/4] Train Method: $USER_SEQ_ARM (120 steps, user_seq + min_tok=${USER_SEQ_MIN_TOKENS}) ==="
+env "\${TRAIN_COMMON_ENV[@]}" bash "\$REPO/scripts/tau2/run_uacritic_user_seq_suite.sh" \
+  user_seq formal "\${TRAIN_4GPU_OVRS[@]}"
+
+EVAL_CKPTS="${USER_SEQ_ARM}-step120"
+if [[ "$RUN_BAL_CONTROL" -eq 1 ]]; then
+  echo "=== [3/4] Train Control: $BAL_ARM (120 steps, user_bal + w${WARMUP_STEPS}mem) ==="
+  env "\${TRAIN_COMMON_ENV[@]}" bash "\$REPO/scripts/tau2/run_uacritic_user_seq_suite.sh" \
+    bal formal "\${TRAIN_4GPU_OVRS[@]}"
+  EVAL_CKPTS="${USER_SEQ_ARM}-step120,${BAL_ARM}-step120"
+fi
+
+echo "=== [4/4] Offline Step-120 Eval (3-User τ²-bench + AgentNoiseBench ms200): \$EVAL_CKPTS ==="
+\$REPO/.venv/bin/python -u \$REPO/scripts/benchmark/eval/eval_unified_matrix.py \
+  --gpus 2,3,4,5 \
+  --extra-27b-gpus 2,3 \
+  --policy-gpus 4,5 \
+  --ckpt-prefix "\$EVAL_CKPTS" \
+  --nb-max-priority 9 \
+  --max-steps 200 \
+  --policy-hicache-gb 48 \
+  --policy-hicache-write-policy write_back
+EOF
+)
+
+RJOB_ARGS=(
+  submit
+  --name "$JOB_NAME"
+  --namespace ailab-llmagent
+  --charged-group llmagent_sle_gpu
+  --private-machine group
+  --positive-tags "$NODE_TAG"
+  --priority "$PRIORITY"
+  --gpu 6
+  --cpu "$NUM_CPUS"
+  --memory "$MEM_MIB"
+  -P 1
+  --enable-sshd
+  --share-host-shm True
+  --mount
+  gpfs://gpfs2/gpfs2-agent-sle/phai-labs:/mnt/shared-storage-gpfs2/gpfs2-agent-sle/phai-labs
+  gpfs://gpfs2/gpfs2-shared-public:/mnt/shared-storage-gpfs2/gpfs2-shared-public
+  --image registry.h.pjlab.org.cn/library/ml-base:22.04-pjlab
+)
+
+if [[ "$DO_SUBMIT" -eq 0 ]]; then
+  RJOB_ARGS+=(--dry-run True)
+  echo "[DRY-RUN] rjob ${RJOB_ARGS[*]} -- bash -lc <POD_CMD>"
+else
+  echo "[SUBMIT] rjob ${RJOB_ARGS[*]} -- bash -lc <POD_CMD>"
+fi
+
+if [[ -f /etc/profile.d/ssh-init.sh ]]; then
+  # shellcheck disable=SC1091
+  source /etc/profile.d/ssh-init.sh
+fi
+exec rjob "${RJOB_ARGS[@]}" -- bash -lc "$POD_CMD"
