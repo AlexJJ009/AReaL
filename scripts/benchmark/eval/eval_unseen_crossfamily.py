@@ -43,6 +43,7 @@ DEFAULT_OUT_ROOT = D / "eval-runs/20261208-unseen-crossfamily"
 DEFAULT_CKPTS = (
     "base-sft-step0",
     "retail-base-1user-27b-whiten-step120",
+    "retail-base-3user-whiten-step120",
     "retail-m1-uacritic-bal-step120",
     "retail-grpo-3user-groupmixed-step120",
 )
