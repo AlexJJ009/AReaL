@@ -562,7 +562,6 @@ class PPOActor:
 
         import torch.distributed as dist
 
-        from areal.engine.core.train_engine import compute_total_loss_weight
         from areal.engine.fsdp_engine import FSDPTrainContext
         from areal.engine.fsdp_utils.grad import (
             get_main_grads_for_grad_norm,
@@ -584,7 +583,25 @@ class PPOActor:
         if len(all_uids) < 2:
             return {}
 
-        mb_list = engine._prepare_mb_list(data).to(engine.device)
+        # Expand per-sequence [B] user_id to token-level [B, S] so microbatch
+        # splitting and sequence packing preserve exact token->user alignment.
+        # "user_id" is already in NON_MODEL_FORWARD_METADATA_KEYS and dropped
+        # before model forward.
+        probe_data = dict(data)
+        lm_2d = data.get("loss_mask")
+        raw_uids_in = data["user_id"]
+        if (
+            torch.is_tensor(lm_2d)
+            and lm_2d.ndim == 2
+            and torch.is_tensor(raw_uids_in)
+            and raw_uids_in.numel() == lm_2d.shape[0]
+        ):
+            probe_data["user_id"] = (
+                raw_uids_in.reshape(lm_2d.shape[0], 1)
+                .expand(lm_2d.shape[0], lm_2d.shape[1])
+                .contiguous()
+            )
+        mb_list = engine._prepare_mb_list(probe_data).to(engine.device)
         loss_weight_fn = lambda x: loss_reduction_weight(  # noqa: E731
             x["loss_mask"],
             self.config.loss_reduction,
@@ -653,20 +670,15 @@ class PPOActor:
                 u_mb_list = copy.copy(mb_list)
                 u_mb_list.mbs = masked_mbs
 
+                total_w = sum(
+                    (
+                        loss_weight_fn(m).to(dtype=torch.float32, device=engine.device)
+                        for m in u_mb_list.mbs
+                    ),
+                    torch.zeros((), dtype=torch.float32, device=engine.device),
+                )
                 if dist.is_initialized() and dp_group is not None:
-                    total_w = compute_total_loss_weight(
-                        u_mb_list, loss_weight_fn, dp_group
-                    )
-                else:
-                    total_w = sum(
-                        (
-                            loss_weight_fn(m).to(
-                                dtype=torch.float32, device=engine.device
-                            )
-                            for m in u_mb_list.mbs
-                        ),
-                        torch.zeros((), dtype=torch.float32, device=engine.device),
-                    )
+                    dist.all_reduce(total_w, group=dp_group)
                 if float(total_w.item()) <= 0.0:
                     continue
 
@@ -969,10 +981,12 @@ class PPOActorControllerV2(GatewayTrainController):
 def _expand_token_user_ids(
     input_data: dict[str, Any], loss_mask: torch.Tensor
 ) -> torch.Tensor | None:
-    """Expand per-sequence ``user_id`` [B] to match packed 1D or padded 2D ``loss_mask``."""
+    """Expand per-sequence ``user_id`` [B] (or token-aligned ``user_id``) to ``loss_mask``."""
     raw_uids = input_data.get("user_id")
     if raw_uids is None:
         return None
+    if raw_uids.shape == loss_mask.shape:
+        return raw_uids.to(loss_mask.device)
     uids = raw_uids.reshape(-1).to(loss_mask.device)
     if loss_mask.ndim == 1 and "cu_seqlens" in input_data:
         cu = input_data["cu_seqlens"].to(loss_mask.device)

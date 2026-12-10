@@ -705,3 +705,113 @@ def test_actor_per_user_grad_cosine_acute_and_obtuse():
     }
     res_opp = actor._compute_user_grad_cosine(opp, current_version=1)
     assert math.isclose(res_opp["grad_cos/u0_vs_u1"], -1.0, abs_tol=1e-5)
+
+
+def test_actor_per_user_grad_cosine_packed_multi_microbatch():
+    """Regression: FSDP _prepare_mb_list splits into multiple packed microbatches where
+    1D per-sequence user_id is not split by split_padded_tensor_dict_into_mb_list.
+    Expanding user_id to [B, S] before _prepare_mb_list ensures each packed microbatch
+    retains exact token-aligned user_ids and computes exact pairwise cosine."""
+    from types import SimpleNamespace
+
+    from areal.api.cli_args import MicroBatchSpec, PPOActorConfig
+    from areal.trainer.ppo.actor import PPOActor
+    from areal.utils.data import (
+        drop_non_model_forward_metadata,
+        pack_tensor_dict,
+        pad_mb_list,
+        split_padded_tensor_dict_into_mb_list,
+        unsqueeze_mb_list,
+    )
+
+    class _PackedToyEngine:
+        def __init__(self):
+            self.device = torch.device("cpu")
+            self.dp_group = None
+            self.world_mesh = None
+            self.parallel_helper = SimpleNamespace(dp_size=1)
+            self.model = torch.nn.Linear(2, 4, bias=False)
+            torch.nn.init.ones_(self.model.weight)
+
+        def optimizer_zero_grad(self):
+            self.model.zero_grad(set_to_none=True)
+
+        def _prepare_mb_list(self, data):
+            mb_list = split_padded_tensor_dict_into_mb_list(
+                data, MicroBatchSpec(n_mbs=2)
+            )
+            mb_list.mbs = [pack_tensor_dict(mb) for mb in mb_list.mbs]
+            mb_list = pad_mb_list(mb_list, pad_value=0.0, pad_to_maximum=False)
+            return unsqueeze_mb_list(mb_list)
+
+        def _compute_logprobs_and_loss(
+            self,
+            logits,
+            ctx,
+            loss_fn,
+            loss_weight_fn,
+            total_loss_weight,
+            loss_multiplier=1.0,
+        ):
+            w = loss_weight_fn(ctx.mb_input)
+            if w == 0:
+                return logits.mean() * 0.0
+            logp = torch.log_softmax(logits, dim=-1)[..., 0]
+            ent = torch.zeros_like(logp)
+            loss = loss_fn(logp, ent, ctx.mb_input)
+            return loss * (w / total_loss_weight) * loss_multiplier
+
+        def forward_backward_batch(self, mb_list, process_output, forward_only=False):
+            for mb_item in mb_list:
+                inputs = dict(mb_item.padded_mb)
+                drop_non_model_forward_metadata(inputs)
+                assert "user_id" not in inputs
+                n_tok = int(mb_item.orig_mb["input_ids"].shape[0])
+                x = torch.ones((n_tok, 2))
+                logits = self.model(x)
+                loss = process_output(
+                    logits, {"mb_input": mb_item.orig_mb, "model_inputs": inputs}
+                )
+                if not forward_only:
+                    loss.backward()
+
+    engine = _PackedToyEngine()
+    actor = PPOActor(PPOActorConfig(prox_logp_method="metrics"), engine)
+
+    # 4 sequences across 2 microbatches (n_mbs=2): u0 has +1 adv, u1 has -1 adv
+    batch = {
+        "input_ids": torch.zeros((4, 3), dtype=torch.long),
+        "attention_mask": torch.tensor(
+            [
+                [1, 1, 1],
+                [1, 1, 0],
+                [1, 1, 1],
+                [1, 1, 0],
+            ],
+            dtype=torch.bool,
+        ),
+        "loss_mask": torch.tensor(
+            [
+                [0, 1, 1],
+                [0, 1, 0],
+                [0, 1, 1],
+                [0, 1, 0],
+            ],
+            dtype=torch.bool,
+        ),
+        "logprobs": torch.full((4, 3), -1.3863),
+        "prox_logp": torch.full((4, 3), -1.3863),
+        "advantages": torch.tensor(
+            [
+                [1.0, 1.0, 1.0],
+                [-1.0, -1.0, -1.0],
+                [1.0, 1.0, 1.0],
+                [-1.0, -1.0, -1.0],
+            ]
+        ),
+        "user_id": torch.tensor([0, 1, 0, 1], dtype=torch.int64),
+    }
+    res = actor._compute_user_grad_cosine(batch, current_version=1)
+    assert "grad_cos/u0_vs_u1" in res, f"Expected grad_cos/u0_vs_u1, got {res}"
+    assert math.isclose(res["grad_cos/u0_vs_u1"], -1.0, abs_tol=1e-5)
+    assert res["grad_norm/u0"] > 0.0 and res["grad_norm/u1"] > 0.0
