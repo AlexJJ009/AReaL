@@ -86,10 +86,10 @@ def build_handoff_commands(
     dry_run: bool = False,
     areal_priority: int = 2,
     v6_max_pods: int = 4,
-    v6_run_tag: str = "sle-v6-post-rl",
+    v6_run_tag: str = "sle-v6",
     v6_idle_ttl: int = 3600,
-) -> tuple[list[str], dict[str, str], list[str]]:
-    """Build (areal_2gpu_cmd, areal_2gpu_env, v6_4gpu_cmd)."""
+) -> tuple[list[str], dict[str, str], list[str], dict[str, str]]:
+    """Build (areal_2gpu_cmd, areal_2gpu_env, v6_4gpu_cmd, v6_4gpu_env)."""
     areal_script = str(REPO / "scripts/benchmark/eval/submit_eval_2gpu_rjob.sh")
     areal_cmd = ["bash", areal_script, "--dry-run" if dry_run else "--submit"]
     areal_env = {
@@ -97,6 +97,13 @@ def build_handoff_commands(
         "NODE_TAG": NODE_TAG_0111,
         "PRIORITY": str(areal_priority),
         "EVAL_MODE": "pending",
+    }
+    v6_env = {
+        "COLOCATE_POD_CPU": "22",
+        "COLOCATE_POD_MEM_GIB": "268",
+        "COLOCATE_HICACHE_GB": "32",
+        "CLUSTER_PRIORITY": "7",
+        "IDLE_TTL_SECONDS": str(v6_idle_ttl),
     }
     v6_cmd = [
         str(V6_EVAL_SCRIPT),
@@ -110,10 +117,8 @@ def build_handoff_commands(
         v6_run_tag,
         "--max-pods",
         str(v6_max_pods),
-        "--idle-ttl",
-        str(v6_idle_ttl),
     ]
-    return areal_cmd, areal_env, v6_cmd
+    return areal_cmd, areal_env, v6_cmd, v6_env
 
 
 def main() -> None:
@@ -122,7 +127,7 @@ def main() -> None:
     ap.add_argument("--force", action="store_true", help="Ignore existing .done flag.")
     ap.add_argument("--areal-priority", type=int, default=2)
     ap.add_argument("--v6-max-pods", type=int, default=4)
-    ap.add_argument("--v6-run-tag", default="sle-v6-post-rl")
+    ap.add_argument("--v6-run-tag", default="sle-v6")
     ap.add_argument("--v6-idle-ttl", type=int, default=3600)
     args = ap.parse_args()
 
@@ -137,7 +142,7 @@ def main() -> None:
         )
         return
 
-    areal_cmd, areal_env_updates, v6_cmd = build_handoff_commands(
+    areal_cmd, areal_env_updates, v6_cmd, v6_env_updates = build_handoff_commands(
         dry_run=args.dry_run,
         areal_priority=args.areal_priority,
         v6_max_pods=args.v6_max_pods,
@@ -160,7 +165,9 @@ def main() -> None:
     if r_areal.returncode != 0:
         raise SystemExit(r_areal.returncode)
 
-    r_v6 = subprocess.run(v6_cmd, text=True, capture_output=True)
+    v6_env = os.environ.copy()
+    v6_env.update(v6_env_updates)
+    r_v6 = subprocess.run(v6_cmd, env=v6_env, text=True, capture_output=True)
     print(f"[{ts}] v6 {args.v6_max_pods}-GPU eval rc={r_v6.returncode}:")
     if r_v6.stdout:
         print(r_v6.stdout.strip())
@@ -178,6 +185,7 @@ def main() -> None:
                     "areal_cmd": areal_cmd,
                     "areal_env": areal_env_updates,
                     "v6_cmd": v6_cmd,
+                    "v6_env": v6_env_updates,
                     "areal_stdout": r_areal.stdout.strip(),
                     "v6_stdout": r_v6.stdout.strip(),
                 },

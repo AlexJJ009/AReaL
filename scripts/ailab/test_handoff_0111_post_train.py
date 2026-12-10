@@ -33,7 +33,7 @@ def test_is_0111_6gpu_train_job_matching():
 
 
 def test_build_handoff_commands_enforces_4_plus_2_on_0111():
-    areal_cmd, areal_env, v6_cmd = h0111.build_handoff_commands(
+    areal_cmd, areal_env, v6_cmd, v6_env = h0111.build_handoff_commands(
         dry_run=False, areal_priority=2, v6_max_pods=4
     )
     assert areal_cmd[-1] == "--submit"
@@ -44,5 +44,9 @@ def test_build_handoff_commands_enforces_4_plus_2_on_0111():
     assert "--start" in v6_cmd
     assert "--colocate" in v6_cmd
     assert "--host" in v6_cmd and h0111.HOST_0111 in v6_cmd
+    assert "--run-tag" in v6_cmd and v6_cmd[v6_cmd.index("--run-tag") + 1] == "sle-v6"
     idx_mp = v6_cmd.index("--max-pods")
     assert v6_cmd[idx_mp + 1] == "4"
+    assert v6_env["COLOCATE_POD_CPU"] == "22"
+    assert v6_env["COLOCATE_POD_MEM_GIB"] == "268"
+    assert v6_env["CLUSTER_PRIORITY"] == "7"
