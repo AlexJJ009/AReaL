@@ -46,7 +46,9 @@ BAL_ARM="${BAL_ARM:-retail-m1-uacritic-bal-w${WARMUP_STEPS}mem}"
 USER_SEQ_MIN_TOKENS="${USER_SEQ_MIN_TOKENS:-128}"
 GRAD_COS_FREQ="${GRAD_COS_FREQ:-10}"
 CHECKPOINT_KEEP="${CHECKPOINT_KEEP:-2}"
+RUN_USER_SEQ="${RUN_USER_SEQ:-1}"
 RUN_BAL_CONTROL="${RUN_BAL_CONTROL:-1}"
+MIN_FREE_GIB="${MIN_FREE_GIB:-40}"
 EXTERNAL_JUDGE_URL="${EXTERNAL_JUDGE_URL:-http://100.96.66.33:23010/v1}"
 EXTERNAL_JUDGE_MODEL="${EXTERNAL_JUDGE_MODEL:-Qwen/Qwen3.8-27B-BF16}"
 
@@ -109,26 +111,63 @@ if [[ -n "$EXTERNAL_JUDGE_URL" ]]; then
 fi
 
 STUDY_ROOT="\$D/ppo-runs/user-aware-ppo"
-WARMUP_MEM="\$STUDY_ROOT/$WARMUP_ARM/user_memory_state.json"
-
-if [[ -f "\$WARMUP_MEM" ]] && find "\$STUDY_ROOT/$WARMUP_ARM/checkpoints" -type d -path '*/critic/epoch*globalstep*' 2>/dev/null | grep -q .; then
-  echo "=== [1/4] SKIP warmup ($WARMUP_ARM already has critic ckpt + user_memory_state.json) ==="
-else
-  echo "=== [1/4] Warmup: $WARMUP_ARM (${WARMUP_STEPS} pure critic steps, 0 actor updates) ==="
-  env "\${TRAIN_COMMON_ENV[@]}" bash "\$REPO/scripts/tau2/run_uacritic_user_seq_suite.sh" \
-    warmup formal "\${TRAIN_4GPU_OVRS[@]}"
+mkdir -p "\$STUDY_ROOT"
+echo "=== [Precheck] GPFS disk space ==="
+df -h /root/phai-data
+_avail_gib="\$(df -BG --output=avail /root/phai-data | tail -n 1 | tr -dc '0-9')"
+if [[ "\$_avail_gib" =~ ^[0-9]+$ ]] && (( _avail_gib < $MIN_FREE_GIB )); then
+  echo "ERROR: GPFS /root/phai-data only has \${_avail_gib} GiB free (< ${MIN_FREE_GIB} GiB required). Clean space before training." >&2
+  exit 1
 fi
 
-echo "=== [2/4] Train Method: $USER_SEQ_ARM (120 steps, user_seq + min_tok=${USER_SEQ_MIN_TOKENS}) ==="
-env "\${TRAIN_COMMON_ENV[@]}" bash "\$REPO/scripts/tau2/run_uacritic_user_seq_suite.sh" \
-  user_seq formal "\${TRAIN_4GPU_OVRS[@]}"
+WARMUP_MEM="\$STUDY_ROOT/$WARMUP_ARM/user_memory_state.json"
+(
+  flock -x 9
+  if [[ -f "\$WARMUP_MEM" ]] && find "\$STUDY_ROOT/$WARMUP_ARM/checkpoints" -type d -path '*/critic/epoch*globalstep*' 2>/dev/null | grep -q .; then
+    echo "=== [1/4] SKIP warmup ($WARMUP_ARM already has critic ckpt + user_memory_state.json) ==="
+  else
+    echo "=== [1/4] Warmup: $WARMUP_ARM (${WARMUP_STEPS} pure critic steps, 0 actor updates) ==="
+    env "\${TRAIN_COMMON_ENV[@]}" bash "\$REPO/scripts/tau2/run_uacritic_user_seq_suite.sh" \
+      warmup formal "\${TRAIN_4GPU_OVRS[@]}"
+  fi
+) 9>"\$STUDY_ROOT/.lock-${WARMUP_ARM}"
 
-EVAL_CKPTS="${USER_SEQ_ARM}-step120"
+EVAL_CKPTS=""
+if [[ "$RUN_USER_SEQ" -eq 1 ]]; then
+  (
+    flock -n 9 || { echo "ERROR: Another job already holds lock for $USER_SEQ_ARM" >&2; exit 1; }
+    if find "\$STUDY_ROOT/$USER_SEQ_ARM/checkpoints" -type d -name '*globalstep119' 2>/dev/null | grep -q .; then
+      echo "=== [2/4] SKIP $USER_SEQ_ARM (globalstep119 already complete) ==="
+    else
+      echo "=== [2/4] Train Method: $USER_SEQ_ARM (120 steps, user_seq + min_tok=${USER_SEQ_MIN_TOKENS}) ==="
+      env "\${TRAIN_COMMON_ENV[@]}" bash "\$REPO/scripts/tau2/run_uacritic_user_seq_suite.sh" \
+        user_seq formal "\${TRAIN_4GPU_OVRS[@]}"
+    fi
+  ) 9>"\$STUDY_ROOT/.lock-${USER_SEQ_ARM}"
+  EVAL_CKPTS="${USER_SEQ_ARM}-step120"
+fi
+
 if [[ "$RUN_BAL_CONTROL" -eq 1 ]]; then
-  echo "=== [3/4] Train Control: $BAL_ARM (120 steps, user_bal + w${WARMUP_STEPS}mem) ==="
-  env "\${TRAIN_COMMON_ENV[@]}" bash "\$REPO/scripts/tau2/run_uacritic_user_seq_suite.sh" \
-    bal formal "\${TRAIN_4GPU_OVRS[@]}"
-  EVAL_CKPTS="${USER_SEQ_ARM}-step120,${BAL_ARM}-step120"
+  (
+    flock -n 9 || { echo "ERROR: Another job already holds lock for $BAL_ARM" >&2; exit 1; }
+    if find "\$STUDY_ROOT/$BAL_ARM/checkpoints" -type d -name '*globalstep119' 2>/dev/null | grep -q .; then
+      echo "=== [3/4] SKIP $BAL_ARM (globalstep119 already complete) ==="
+    else
+      echo "=== [3/4] Train Control: $BAL_ARM (120 steps, user_bal + w${WARMUP_STEPS}mem) ==="
+      env "\${TRAIN_COMMON_ENV[@]}" bash "\$REPO/scripts/tau2/run_uacritic_user_seq_suite.sh" \
+        bal formal "\${TRAIN_4GPU_OVRS[@]}"
+    fi
+  ) 9>"\$STUDY_ROOT/.lock-${BAL_ARM}"
+  if [[ -n "\$EVAL_CKPTS" ]]; then
+    EVAL_CKPTS="\${EVAL_CKPTS},${BAL_ARM}-step120"
+  else
+    EVAL_CKPTS="${BAL_ARM}-step120"
+  fi
+fi
+
+if [[ -z "\$EVAL_CKPTS" ]]; then
+  echo "ERROR: Both RUN_USER_SEQ=0 and RUN_BAL_CONTROL=0; nothing to train or evaluate." >&2
+  exit 1
 fi
 
 echo "=== [4/4] Offline Step-120 Eval (3-User τ²-bench + AgentNoiseBench ms200): \$EVAL_CKPTS ==="
