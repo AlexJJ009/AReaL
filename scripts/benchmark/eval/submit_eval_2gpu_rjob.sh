@@ -43,6 +43,9 @@ MEM_MIB="${MEM_MIB:-262144}"
 
 EVAL_MODE="${EVAL_MODE:-pending}"
 CKPTS="${CKPTS:-}"
+CUSTOM_OUT_ROOT="${CUSTOM_OUT_ROOT:-}"
+CUSTOM_USERS="${CUSTOM_USERS:-}"
+CUSTOM_EXTRA_ARGS="${CUSTOM_EXTRA_ARGS:-}"
 UNSEEN_CKPTS="${UNSEEN_CKPTS:-base-sft-step0,retail-base-1user-27b-whiten-step120,retail-base-3user-whiten-step120,retail-base-3user-naive-step120,retail-m1-uacritic-bal-step120,retail-grpo-3user-groupmixed-step120}"
 USER_MAX_TOKENS="${USER_MAX_TOKENS:-512}"
 NB_PARALLEL="${NB_PARALLEL:-10}"
@@ -129,7 +132,16 @@ run_eval_stage() {
     "\$@"
 }
 
-if [[ "$EVAL_MODE" == "ckpt" ]]; then
+if [[ "$EVAL_MODE" == "custom" ]]; then
+  if [[ -z "$CUSTOM_OUT_ROOT" || -z "$CUSTOM_USERS" || -z "$CKPTS" ]]; then
+    echo "ERROR: EVAL_MODE=custom requires CUSTOM_OUT_ROOT, CUSTOM_USERS, and CKPTS." >&2
+    exit 1
+  fi
+  echo "=== [2-GPU custom] out=$CUSTOM_OUT_ROOT users=$CUSTOM_USERS ckpts=$CKPTS extra=$CUSTOM_EXTRA_ARGS ==="
+  # shellcheck disable=SC2086
+  run_eval_stage "$CUSTOM_OUT_ROOT" "$CKPTS" "$CUSTOM_USERS" $CUSTOM_EXTRA_ARGS \
+    2>&1 | tee -a "$CUSTOM_OUT_ROOT/rjob_2gpu_custom.log"
+elif [[ "$EVAL_MODE" == "ckpt" ]]; then
   if [[ -z "$CKPTS" ]]; then
     echo "ERROR: EVAL_MODE=ckpt requires CKPTS=<comma-separated-ckpt-names>." >&2
     exit 1
