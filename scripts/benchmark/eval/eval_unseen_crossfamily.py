@@ -50,6 +50,7 @@ DEFAULT_CKPTS = (
 
 UNSEEN_USER_ORDER = ("ministral-3-3b", "gemma-4-e4b", "glm-4.7-flash")
 EXTRA3_USER_ORDER = ("glm-4.6v-flash", "gpt-oss-20b", "gemma-4-12b")
+SEEN_USER_ORDER = ("qwen3-4b", "qwen35-4b", "qwen38-27b")
 _NON_WRITE_TOOLS = frozenset(
     {
         "calculate",
@@ -291,6 +292,50 @@ def get_all_candidate_user_specs() -> dict[str, dict]:
                 "context_length": 65536,
                 "port": 31006,
             },
+            "qwen3-4b": {
+                "model_path": ev.LOCAL_3_4B_MODEL_PATH,
+                "served_name": ev.LOCAL_3_4B_MODEL,
+                "nb_alias": ev.NB_USER_ALIASES["qwen3-4b"],
+                "tool_parser": "qwen",
+                "reasoning_parser": None,
+                "dtype": "bfloat16",
+                "kv_cache_dtype": "auto",
+                "disable_thinking": False,
+                "reasoning_effort": None,
+                "tau2_concurrency": 64,
+                "context_length": 65536,
+                "port": 31007,
+            },
+            "qwen35-4b": {
+                "model_path": ev.LOCAL_35_4B_MODEL_PATH,
+                "served_name": ev.LOCAL_35_4B_MODEL,
+                "nb_alias": ev.NB_USER_ALIASES["qwen35-4b"],
+                "tool_parser": "qwen3_coder",
+                "reasoning_parser": "qwen3",
+                "dtype": "bfloat16",
+                "kv_cache_dtype": "auto",
+                "disable_thinking": True,
+                "reasoning_effort": None,
+                "tau2_concurrency": 64,
+                "context_length": 65536,
+                "port": 31008,
+            },
+            "qwen38-27b": {
+                "model_path": ev.QWEN38_MODEL_PATH,
+                "served_name": ev.LOCAL_27B_MODEL,
+                "nb_alias": ev.NB_USER_ALIASES["qwen38-27b"],
+                "tool_parser": "qwen3_coder",
+                "reasoning_parser": "qwen3",
+                "quantization": "fp8",
+                "dtype": "bfloat16",
+                "kv_cache_dtype": "fp8_e4m3",
+                "use_nextn": True,
+                "disable_thinking": True,
+                "reasoning_effort": None,
+                "tau2_concurrency": 48,
+                "context_length": 65536,
+                "port": 31009,
+            },
         }
     )
     return specs
@@ -357,6 +402,36 @@ _SERIAL_1GPU_USER_PLANS: dict[str, dict] = {
         "policy_mem": 0.22,
         "policy_bs": 48,
     },
+    "qwen3-4b": {
+        "user_mem": 0.22,
+        "user_bs": 48,
+        "user_ctx": 32768,
+        "judge_mem": 0.44,
+        "judge_bs": 16,
+        "judge_ctx": 32768,
+        "policy_mem": 0.22,
+        "policy_bs": 48,
+    },
+    "qwen35-4b": {
+        "user_mem": 0.22,
+        "user_bs": 48,
+        "user_ctx": 32768,
+        "judge_mem": 0.44,
+        "judge_bs": 16,
+        "judge_ctx": 32768,
+        "policy_mem": 0.22,
+        "policy_bs": 48,
+    },
+    "qwen38-27b": {
+        "user_mem": 0.36,
+        "user_bs": 24,
+        "user_ctx": 32768,
+        "judge_mem": 0.34,
+        "judge_bs": 12,
+        "judge_ctx": 32768,
+        "policy_mem": 0.20,
+        "policy_bs": 48,
+    },
 }
 
 
@@ -421,7 +496,73 @@ _SERIAL_1GPU_EXTERNAL_JUDGE_PLANS: dict[str, dict] = {
         "policy_mem": 0.50,
         "policy_bs": 96,
     },
+    "qwen3-4b": {
+        "user_mem": 0.36,
+        "user_bs": 64,
+        "user_ctx": 65536,
+        "judge_mem": 0.0,
+        "judge_bs": 0,
+        "judge_ctx": 0,
+        "policy_mem": 0.52,
+        "policy_bs": 96,
+    },
+    "qwen35-4b": {
+        "user_mem": 0.36,
+        "user_bs": 64,
+        "user_ctx": 65536,
+        "judge_mem": 0.0,
+        "judge_bs": 0,
+        "judge_ctx": 0,
+        "policy_mem": 0.52,
+        "policy_bs": 96,
+    },
+    "qwen38-27b": {
+        "user_mem": 0.52,
+        "user_bs": 32,
+        "user_ctx": 65536,
+        "judge_mem": 0.0,
+        "judge_bs": 0,
+        "judge_ctx": 0,
+        "policy_mem": 0.36,
+        "policy_bs": 64,
+    },
 }
+
+
+def _build_2gpu_user_plans(
+    judge_mode: str, user_order: tuple[str, ...]
+) -> dict[str, dict]:
+    """Build per-user VRAM plans when GPU 0 hosts User (+ optional local judge) and GPU 1 is dedicated to Policy."""
+    plans: dict[str, dict] = {}
+    for u in user_order:
+        heavy = u in ("glm-4.7-flash", "qwen38-27b")
+        if judge_mode == "external":
+            plans[u] = {
+                "user_mem": 0.78,
+                "user_bs": 48 if heavy else 96,
+                "user_ctx": 65536,
+                "judge_mem": 0.0,
+                "judge_bs": 0,
+                "judge_ctx": 0,
+                "policy_mem": 0.80,
+                "policy_bs": 96,
+            }
+        else:
+            plans[u] = {
+                "user_mem": 0.48
+                if u == "glm-4.7-flash"
+                else (0.44 if u == "qwen38-27b" else 0.42),
+                "user_bs": 32 if heavy else 64,
+                "user_ctx": 65536 if not heavy else 32768,
+                "judge_mem": 0.38
+                if u == "glm-4.7-flash"
+                else (0.42 if u == "qwen38-27b" else 0.44),
+                "judge_bs": 16 if u == "glm-4.7-flash" else 24,
+                "judge_ctx": 32768 if u == "glm-4.7-flash" else 65536,
+                "policy_mem": 0.80,
+                "policy_bs": 96,
+            }
+    return plans
 
 
 def plan_eval_layout(
@@ -429,7 +570,7 @@ def plan_eval_layout(
     gpus: list[int],
     user_order: tuple[str, ...] = UNSEEN_USER_ORDER,
 ) -> dict:
-    """Plan GPU placements for 1-GPU serial or 3-GPU parallel unseen cross-family eval."""
+    """Plan GPU placements for 1-GPU serial, 2-GPU split (user/policy), or 3-GPU parallel eval."""
     if len(gpus) == 1:
         g0 = gpus[0]
         if judge_mode not in ("external", "local-fp8"):
@@ -447,12 +588,35 @@ def plan_eval_layout(
         return {
             "gpus": [g0],
             "serial_1gpu": True,
+            "serial_by_user": True,
+            "user_gpu": g0,
             "policy_gpu": g0,
             "policy_port": 22020,
             "judge_proxy_port": 30099,
             "user_slots": {},
             "judge_slot": judge_slot,
             "serial_user_plans": {u: dict(plan_src[u]) for u in user_order},
+        }
+    if len(gpus) == 2:
+        g0, g1 = gpus
+        if judge_mode not in ("external", "local-fp8"):
+            raise ValueError(f"Unsupported judge_mode: {judge_mode!r}")
+        judge_slot = (
+            {"gpu": g0, "port": 31010, "mem_fraction": 0.44, "max_bs": 24}
+            if judge_mode == "local-fp8"
+            else None
+        )
+        return {
+            "gpus": [g0, g1],
+            "serial_1gpu": False,
+            "serial_by_user": True,
+            "user_gpu": g0,
+            "policy_gpu": g1,
+            "policy_port": 22020,
+            "judge_proxy_port": 30099,
+            "user_slots": {},
+            "judge_slot": judge_slot,
+            "serial_user_plans": _build_2gpu_user_plans(judge_mode, user_order),
         }
     return plan_3gpu_layout(judge_mode, gpus)
 
@@ -628,6 +792,21 @@ def start_user_sglang_server(
     ]
     if spec["reasoning_parser"]:
         cmd.extend(["--reasoning-parser", spec["reasoning_parser"]])
+    if spec.get("quantization"):
+        cmd.extend(["--quantization", spec["quantization"]])
+    if spec.get("use_nextn"):
+        cmd.extend(
+            [
+                "--speculative-algorithm",
+                "NEXTN",
+                "--speculative-num-steps",
+                "3",
+                "--speculative-eagle-topk",
+                "1",
+                "--speculative-num-draft-tokens",
+                "4",
+            ]
+        )
 
     log_path.parent.mkdir(parents=True, exist_ok=True)
     lf = open(log_path, "w")
@@ -1364,10 +1543,13 @@ def main() -> None:
 
         pol_gpu = layout["policy_gpu"]
         pol_port = layout["policy_port"]
+        user_gpu = layout.get("user_gpu", pol_gpu)
+        is_2gpu = len(layout["gpus"]) == 2
+        stage_tag = "2-GPU" if is_2gpu else "1-GPU"
 
-        if layout["serial_1gpu"]:
-            # 1-GPU serial mode: outer loop by user so heavy User + local FP8 Judge boot once
-            # per user while lightweight 4B Policy checkpoints swap across all pending ckpts.
+        if layout.get("serial_by_user", layout["serial_1gpu"]):
+            # 1-GPU serial or 2-GPU split mode: outer loop by user so User (+ optional local
+            # FP8 Judge) boot once per user on `user_gpu` while 4B Policy runs on `pol_gpu`.
             for u_idx, u in enumerate(user_order):
                 user_ckpts: list[tuple[dict, bool, list[tuple[str, str, tuple]]]] = []
                 for c in ckpts:
@@ -1386,12 +1568,13 @@ def main() -> None:
                     if need_t2 or need_nb:
                         user_ckpts.append((c, need_t2, need_nb))
                 if not user_ckpts:
-                    ev.log(f"[1-GPU] SKIP user {u} (all ckpts complete)")
+                    ev.log(f"[{stage_tag}] SKIP user {u} (all ckpts complete)")
                     continue
 
                 uplan = layout["serial_user_plans"][u]
                 ev.log(
-                    f"[1-GPU] User stage {u} ({len(user_ckpts)} ckpts pending): "
+                    f"[{stage_tag}] User stage {u} ({len(user_ckpts)} ckpts pending): "
+                    f"user_gpu={user_gpu} policy_gpu={pol_gpu} "
                     f"user_mem={uplan['user_mem']} judge_mem={uplan['judge_mem']} "
                     f"policy_mem={uplan['policy_mem']} policy_hicache={policy_hicache_gb}G"
                 )
@@ -1401,21 +1584,25 @@ def main() -> None:
                     if layout["judge_slot"]:
                         js = layout["judge_slot"]
                         j_proc, _, _ = ev.start_extra_27b_server(
-                            gpu_id=pol_gpu,
+                            gpu_id=user_gpu,
                             port=js["port"],
-                            log_path=logs_dir / f"judge_27b_fp8_{u}_gpu{pol_gpu}.log",
+                            log_path=logs_dir / f"judge_27b_fp8_{u}_gpu{user_gpu}.log",
                             max_bs=uplan["judge_bs"],
                             mem_fraction=uplan["judge_mem"],
                             context_length=uplan["judge_ctx"],
                             use_nextn=False,
                         )
+                    u_spec_launch = dict(user_specs[u])
+                    if layout["judge_slot"] is not None:
+                        # Avoid NEXTN draft graph overhead when sharing GPU 0 with local FP8 judge
+                        u_spec_launch["use_nextn"] = False
                     u_proc = start_user_sglang_server(
                         u,
-                        user_specs[u],
-                        pol_gpu,
+                        u_spec_launch,
+                        user_gpu,
                         uplan["user_mem"],
                         uplan["user_bs"],
-                        logs_dir / f"user_{u}_gpu{pol_gpu}.log",
+                        logs_dir / f"user_{u}_gpu{user_gpu}.log",
                         context_length=uplan["user_ctx"],
                     )
                     for c_idx, (c, need_t2, need_nb) in enumerate(user_ckpts):
@@ -1472,21 +1659,36 @@ def main() -> None:
                                         ev.NB_COND_LPT_RANK.get(item[2][0], 99),
                                     ),
                                 )
-                                nb_par = (
-                                    min(args.nb_parallel, 6)
-                                    if layout["judge_slot"] is None
-                                    else min(args.nb_parallel, 4)
-                                )
-                                nb_c = (
-                                    min(args.nb_conc, 12)
-                                    if layout["judge_slot"] is None
-                                    else min(
-                                        args.nb_conc,
-                                        8 if u == "glm-4.7-flash" else 12,
+                                if is_2gpu:
+                                    nb_par = (
+                                        min(args.nb_parallel, 12)
+                                        if layout["judge_slot"] is None
+                                        else min(args.nb_parallel, 8)
                                     )
-                                )
+                                    nb_c = (
+                                        min(args.nb_conc, 16)
+                                        if layout["judge_slot"] is None
+                                        else min(
+                                            args.nb_conc,
+                                            10 if u == "glm-4.7-flash" else 14,
+                                        )
+                                    )
+                                else:
+                                    nb_par = (
+                                        min(args.nb_parallel, 6)
+                                        if layout["judge_slot"] is None
+                                        else min(args.nb_parallel, 4)
+                                    )
+                                    nb_c = (
+                                        min(args.nb_conc, 12)
+                                        if layout["judge_slot"] is None
+                                        else min(
+                                            args.nb_conc,
+                                            8 if u == "glm-4.7-flash" else 12,
+                                        )
+                                    )
                                 ev.log(
-                                    f"[1-GPU NB] Running {len(ordered)} jobs for {c['name']} x {u} "
+                                    f"[{stage_tag} NB] Running {len(ordered)} jobs for {c['name']} x {u} "
                                     f"(parallel={nb_par}, conc={nb_c})"
                                 )
                                 fails = 0

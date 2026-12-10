@@ -257,3 +257,27 @@ def test_write_unseen_nb_models_yaml_honors_user_max_tokens(tmp_path):
     glm_block = txt.split("user_glm_4_7_flash")[1].split("gpt-4o-mini")[0]
     assert "max_tokens: 512" in glm_block
     assert "max_tokens: 4096" not in glm_block
+
+
+def test_plan_2gpu_layout_and_seen_users():
+    all_users = uc.UNSEEN_USER_ORDER + uc.EXTRA3_USER_ORDER + uc.SEEN_USER_ORDER
+    ext2 = uc.plan_eval_layout("external", [0, 1], user_order=all_users)
+    assert ext2["serial_1gpu"] is False
+    assert ext2["serial_by_user"] is True
+    assert ext2["user_gpu"] == 0
+    assert ext2["policy_gpu"] == 1
+    assert ext2["judge_slot"] is None
+    for u, plan in ext2["serial_user_plans"].items():
+        assert plan["user_mem"] <= 0.80, f"GPU0 budget too high for {u}"
+        assert plan["policy_mem"] == 0.80
+
+    loc2 = uc.plan_eval_layout("local-fp8", [0, 1], user_order=all_users)
+    assert loc2["serial_by_user"] is True
+    assert loc2["user_gpu"] == 0
+    assert loc2["policy_gpu"] == 1
+    assert loc2["judge_slot"]["gpu"] == 0
+    for u, plan in loc2["serial_user_plans"].items():
+        assert plan["user_mem"] + plan["judge_mem"] <= 0.88, (
+            f"GPU0 local-fp8 budget too tight for {u}"
+        )
+        assert plan["policy_mem"] == 0.80

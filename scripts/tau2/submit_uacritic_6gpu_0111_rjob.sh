@@ -48,6 +48,7 @@ GRAD_COS_FREQ="${GRAD_COS_FREQ:-10}"
 CHECKPOINT_KEEP="${CHECKPOINT_KEEP:-2}"
 RUN_USER_SEQ="${RUN_USER_SEQ:-1}"
 RUN_BAL_CONTROL="${RUN_BAL_CONTROL:-1}"
+SKIP_OFFLINE_EVAL="${SKIP_OFFLINE_EVAL:-0}"
 MIN_FREE_GIB="${MIN_FREE_GIB:-40}"
 EXTERNAL_JUDGE_URL="${EXTERNAL_JUDGE_URL:-http://100.96.66.33:23010/v1}"
 EXTERNAL_JUDGE_MODEL="${EXTERNAL_JUDGE_MODEL:-Qwen/Qwen3.8-27B-BF16}"
@@ -170,15 +171,19 @@ if [[ -z "\$EVAL_CKPTS" ]]; then
   exit 1
 fi
 
-echo "=== [4/4] Offline Step-120 Eval (3-User τ²-bench + AgentNoiseBench ms200): \$EVAL_CKPTS ==="
-\$REPO/.venv/bin/python -u \$REPO/scripts/benchmark/eval/eval_unified_matrix.py \
-  --gpus 2,3,4,5 \
-  --extra-27b-gpus 2,3 \
-  --policy-gpus 4,5 \
-  --ckpt-prefix "\$EVAL_CKPTS" \
-  --nb-max-priority 9 \
-  --max-steps 200 \
-  --policy-hicache-gb 0
+if [[ "$SKIP_OFFLINE_EVAL" -eq 1 ]]; then
+  echo "=== [4/4] SKIP offline eval (SKIP_OFFLINE_EVAL=1; decoupled 2-GPU eval mode). Trained checkpoints: \$EVAL_CKPTS ==="
+else
+  echo "=== [4/4] Offline Step-120 Eval (3-User τ²-bench + AgentNoiseBench ms200): \$EVAL_CKPTS ==="
+  \$REPO/.venv/bin/python -u \$REPO/scripts/benchmark/eval/eval_unified_matrix.py \
+    --gpus 2,3,4,5 \
+    --extra-27b-gpus 2,3 \
+    --policy-gpus 4,5 \
+    --ckpt-prefix "\$EVAL_CKPTS" \
+    --nb-max-priority 9 \
+    --max-steps 200 \
+    --policy-hicache-gb 0
+fi
 EOF
 )
 
