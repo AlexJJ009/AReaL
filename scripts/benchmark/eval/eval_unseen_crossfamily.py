@@ -705,7 +705,7 @@ def write_unseen_nb_models_yaml(
                 f"  - name: {sp['nb_alias']}",
                 f"    model: {sp['served_name']}",
                 f"    base_url: http://127.0.0.1:{sp['port']}/v1/chat/completions",
-                "    max_tokens: 4096",
+                f"    max_tokens: {int(sp.get('max_tokens') or 4096)}",
             ]
         )
         if sp["disable_thinking"]:
@@ -841,6 +841,10 @@ def run_tau2_attached(
     if spec.get("reasoning_effort"):
         extra_user_args.append(
             f"++econfig.user_llm_args.reasoning_effort={spec['reasoning_effort']}"
+        )
+    if spec.get("max_tokens"):
+        extra_user_args.append(
+            f"++econfig.user_llm_args.max_tokens={int(spec['max_tokens'])}"
         )
     cmd = [
         PYTHON,
@@ -1247,6 +1251,12 @@ def main() -> None:
     ap.add_argument("--nb-parallel", type=int, default=6)
     ap.add_argument("--nb-task-limit", type=int, default=None)
     ap.add_argument("--max-steps", type=int, default=200)
+    ap.add_argument(
+        "--user-max-tokens",
+        type=int,
+        default=None,
+        help="Optional per-turn max_tokens cap for user simulator LLM calls (applies to both τ² and AgentNoiseBench).",
+    )
     ap.add_argument("--skip-tau2", action="store_true")
     ap.add_argument("--skip-nb", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
@@ -1260,7 +1270,12 @@ def main() -> None:
         raise ValueError(
             f"Unknown users: {unknown_u}; available: {sorted(all_specs.keys())}"
         )
-    user_specs = {u: all_specs[u] for u in user_order}
+    user_specs = {}
+    for u in user_order:
+        sp = dict(all_specs[u])
+        if args.user_max_tokens is not None:
+            sp["max_tokens"] = int(args.user_max_tokens)
+        user_specs[u] = sp
     layout = plan_eval_layout(args.judge_mode, gpus, user_order=user_order)
     policy_hicache_gb = int(args.policy_hicache_gb or 0)
     ckpt_names = [x.strip() for x in args.ckpts.split(",") if x.strip()]

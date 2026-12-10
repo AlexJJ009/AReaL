@@ -237,3 +237,23 @@ def test_write_summary_reads_official_overall_avg_reward(tmp_path):
     txt = out.read_text()
     assert "0.175 / 0.294 / 0.254" in txt
     assert "**0.175 / 0.294 / 0.254**" in txt
+
+
+def test_write_unseen_nb_models_yaml_honors_user_max_tokens(tmp_path):
+    cfg = tmp_path / "models_mt512.yaml"
+    specs = uc.get_all_candidate_user_specs()
+    glm_spec = dict(specs["glm-4.7-flash"])
+    glm_spec["max_tokens"] = 512
+    uc.write_unseen_nb_models_yaml(
+        cfg,
+        "base-sft-step0",
+        22020,
+        {"glm-4.7-flash": glm_spec},
+        "http://127.0.0.1:30099",
+        "Qwen/Qwen3.8-27B-BF16",
+        user_order=("glm-4.7-flash",),
+    )
+    txt = cfg.read_text()
+    glm_block = txt.split("user_glm_4_7_flash")[1].split("gpt-4o-mini")[0]
+    assert "max_tokens: 512" in glm_block
+    assert "max_tokens: 4096" not in glm_block
