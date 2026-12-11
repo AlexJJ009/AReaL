@@ -23,6 +23,7 @@
 #   USER_SEQ_MIN_TOKENS          [default: 128]
 #   GRAD_COS_FREQ                [default: 10]
 #   CHECKPOINT_EVERY             [default: 10]
+#   EVAL_EVERY                   [default: 20] (3-user x 1000-task async eval on GPU 0 :30090)
 #   CHECKPOINT_KEEP              [default: 2] (best + latest kept on GPFS; older staged for Drive)
 #   STAGE_TO_GDRIVE              [default: 1] (1 = stage evicted checkpoints to _gdrive_staging)
 set -euo pipefail
@@ -90,6 +91,7 @@ REWARD_MODE="${REWARD_MODE:-pass_frac}"
 USER_SEQ_MIN_TOKENS="${USER_SEQ_MIN_TOKENS:-128}"
 GRAD_COS_FREQ="${GRAD_COS_FREQ:-10}"
 CHECKPOINT_EVERY="${CHECKPOINT_EVERY:-10}"
+EVAL_EVERY="${EVAL_EVERY:-20}"
 CHECKPOINT_KEEP="${CHECKPOINT_KEEP:-2}"
 CHECKPOINT_KEEP_MODE="${CHECKPOINT_KEEP_MODE:-best_latest}"
 BEST_METRIC="${BEST_METRIC:-eval/reward_mean}"
@@ -257,7 +259,7 @@ case "${MODE}" in
       "experiment_mode=formal"
       "saver.freq_steps=${CHECKPOINT_EVERY}"
       "recover.freq_steps=${CHECKPOINT_EVERY}"
-      "evaluator.freq_steps=${CHECKPOINT_EVERY}"
+      "evaluator.freq_steps=${EVAL_EVERY}"
     )
     ;;
 esac
@@ -326,6 +328,10 @@ LOG_FILE="${RUN_ROOT}/launch/$(date -u +%Y%m%dT%H%M%SZ).log"
 SWEEPER_SCRIPT="${REPO_ROOT}/scripts/ailab/checkpoint_stage_sweeper.sh"
 SWEEPER_PID=""
 STAGING_ROOT="${COLBENCH_GDRIVE_STAGING_ROOT:-${ARTIFACT_ROOT%/}/_gdrive_staging}"
+SWEEPER_REQUIRE_EVAL="1"
+if [[ "${PRESET}" == "warmup" ]]; then
+  SWEEPER_REQUIRE_EVAL="0"
+fi
 
 stop_sweeper() {
   if [[ -n "${SWEEPER_PID}" ]]; then
@@ -346,6 +352,7 @@ if [[ "${STAGE_TO_GDRIVE}" -eq 1 && -x "${SWEEPER_SCRIPT}" ]]; then
       CHECKPOINT_KEEP="${CHECKPOINT_KEEP}" \
       CHECKPOINT_KEEP_MODE="${CHECKPOINT_KEEP_MODE}" \
       BEST_METRIC="${BEST_METRIC}" \
+      REQUIRE_EVAL_EVIDENCE="${SWEEPER_REQUIRE_EVAL}" \
         bash "${SWEEPER_SCRIPT}" sweep-once "${RUN_ROOT}" \
         || echo "[sweeper] sweep-once returned non-zero; continuing"
     done
@@ -375,6 +382,7 @@ if [[ "${STAGE_TO_GDRIVE}" -eq 1 && -x "${SWEEPER_SCRIPT}" ]]; then
   CHECKPOINT_KEEP="${CHECKPOINT_KEEP}" \
   CHECKPOINT_KEEP_MODE="${CHECKPOINT_KEEP_MODE}" \
   BEST_METRIC="${BEST_METRIC}" \
+  REQUIRE_EVAL_EVIDENCE="${SWEEPER_REQUIRE_EVAL}" \
     bash "${SWEEPER_SCRIPT}" "${SWEEP_ACTION}" "${RUN_ROOT}" >>"${LOG_FILE}" 2>&1 || true
 fi
 

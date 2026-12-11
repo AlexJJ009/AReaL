@@ -152,6 +152,12 @@ class ColBenchPPOTrainer(PPOTrainer):
         self._async_eval_executor: concurrent.futures.ThreadPoolExecutor | None = None
         self._async_eval_futures: list[concurrent.futures.Future] = []
         self._eval_tasks_cache: list[dict[str, Any]] = []
+        if getattr(config, "online_eval_enabled", True):
+            # Create evidence/online-eval at Step 0 so checkpoint_stage_sweeper.sh
+            # enforces the eval gate before the very first async evaluation finishes.
+            (Path(config.cluster.fileroot) / "evidence" / "online-eval").mkdir(
+                parents=True, exist_ok=True
+            )
         if (
             self._uses_dedicated_gpu0_async_eval(config)
             and self.valid_dataloader is not None
@@ -208,6 +214,8 @@ class ColBenchPPOTrainer(PPOTrainer):
                 eta_in_denom=config.user_memory_eta_in_denom,
                 default_prior_sr=float(config.critic_head_bias_init or 0.4753),
                 seq_min_tokens=getattr(config, "user_seq_min_tokens", 0),
+                ema_len_clip_min=getattr(config, "user_ema_len_clip_min", 0.5),
+                ema_len_clip_max=getattr(config, "user_ema_len_clip_max", 2.0),
             )
             if self.recover_info is not None:
                 state = self.recover_info.trainer_state.get("user_memory")

@@ -5,10 +5,10 @@
 #   qwen38-27b           Qwen/Qwen3.8-27B-FP8         :30000 -> gateway :23000 (mem=0.38, ctx=16384, max_bs=64)
 #   qwen3-4b             Qwen/Qwen3-4B-Instruct-2507  :30001 -> gateway :23001 (mem=0.14, ctx=16384, max_bs=64)
 #   qwen35-4b            Qwen/Qwen3.5-4B              :30002 -> gateway :23002 (mem=0.14, ctx=16384, max_bs=64)
-#   colbench-eval-policy Qwen/Qwen3-4B-Instruct-2507  :30090 (direct localhost, mem=0.16, ctx=16384, max_bs=48)
+#   colbench-eval-policy Qwen/Qwen3-4B-Instruct-2507  :30090 (direct localhost, mem=0.32, ctx=16384, max_bs=64)
 #
-# Total static fraction = 0.38 + 0.14 + 0.14 + 0.16 = 0.82 (~115.6 / 141 GiB), leaving ~25.4 GiB
-# runtime headroom. Sequential boot guarantees each SGLang process completes static KV allocation
+# Total static fraction = 0.38 + 0.14 + 0.14 + 0.32 = 0.98 (utilizing 22.4 GiB of the 49.2 GiB
+# measured free VRAM on GPU 0 to expand :30090 KV cache >10x while keeping ~26.8 GiB headroom). Sequential boot guarantees each SGLang process completes static KV allocation
 # and CUDA graph capture cleanly without transient VRAM spikes colliding on GPU 0.
 #
 # Usage:
@@ -35,8 +35,8 @@ WITH_ASYNC_EVAL="${COLBENCH_WITH_ASYNC_EVAL:-1}"
 EVAL_POLICY_PORT="${COLBENCH_EVAL_POLICY_PORT:-30090}"
 EVAL_POLICY_MODEL_PATH="${COLBENCH_EVAL_POLICY_MODEL_PATH:-/root/phai-data/lgx/models/Qwen3-4B-Instruct-2507}"
 EVAL_POLICY_SERVED_NAME="${COLBENCH_EVAL_POLICY_SERVED_NAME:-colbench-eval-policy}"
-EVAL_POLICY_MEM_FRACTION="${COLBENCH_EVAL_POLICY_MEM_FRACTION:-0.16}"
-EVAL_POLICY_MAX_RUNNING="${COLBENCH_EVAL_POLICY_MAX_RUNNING:-48}"
+EVAL_POLICY_MEM_FRACTION="${COLBENCH_EVAL_POLICY_MEM_FRACTION:-0.32}"
+EVAL_POLICY_MAX_RUNNING="${COLBENCH_EVAL_POLICY_MAX_RUNNING:-64}"
 EVAL_RUN_DIR="${STATE_ROOT}/run/$(hostname -s)/colbench-eval-policy"
 
 export QWEN38_27B_GPU="${QWEN38_27B_GPU:-${USER_GPU}}"
@@ -197,7 +197,7 @@ TARGET="${2:-all}"
 case "${ACTION}" in
   start)
     if [[ "${TARGET}" == "all" ]]; then
-      echo "[colbench-gpu0] Sequential 1-GPU boot on GPU ${USER_GPU} (mem=0.38+0.14+0.14+0.16=0.82, ctx=${USER_CTX})"
+      echo "[colbench-gpu0] Sequential 1-GPU boot on GPU ${USER_GPU} (mem=0.38+0.14+0.14+${EVAL_POLICY_MEM_FRACTION}, ctx=${USER_CTX})"
       for prof in qwen38-27b qwen3-4b qwen35-4b; do
         bash "${BASE_SCRIPT}" start "${prof}"
       done

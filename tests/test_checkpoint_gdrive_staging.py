@@ -165,6 +165,42 @@ def test_checkpoint_staging_eval_gate_failure_guard_and_restore_roundtrip(
         _make_ckpt(role_dir, c30, f"{tag}-step30-latest")
         _make_ckpt(role_dir, c40_incomplete, f"{tag}-writing", complete=False)
 
+    # --- Guard Check 0: Before ANY eval finishes (0 JSONs, even before ev_dir exists
+    # when REQUIRE_EVAL_EVIDENCE=1, or when ev_dir is created empty at Step 0),
+    # sweep-once MUST NOT stage c10/c20/c30! ---
+    subprocess.run(
+        ["bash", str(sweeper), "sweep-once", str(run_root)],
+        env={
+            **os.environ,
+            "PPO_RUNS_ROOT": str(ppo_runs),
+            "STAGING_ROOT": str(staging),
+            "CHECKPOINT_KEEP": "2",
+            "CHECKPOINT_KEEP_MODE": "best_latest",
+            "BEST_METRIC": "eval/reward_mean",
+            "REQUIRE_EVAL_EVIDENCE": "1",
+        },
+        check=True,
+    )
+    assert (default_dir / c10).is_dir(), (
+        "Race regression: staged c10 before first async eval created evidence/online-eval!"
+    )
+    ev_dir.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        ["bash", str(sweeper), "sweep-once", str(run_root)],
+        env={
+            **os.environ,
+            "PPO_RUNS_ROOT": str(ppo_runs),
+            "STAGING_ROOT": str(staging),
+            "CHECKPOINT_KEEP": "2",
+            "CHECKPOINT_KEEP_MODE": "best_latest",
+            "BEST_METRIC": "eval/reward_mean",
+        },
+        check=True,
+    )
+    assert (default_dir / c10).is_dir(), (
+        "Race regression: staged c10 when empty evidence/online-eval dir existed!"
+    )
+
     # Write eval evidence ONLY for step 20 and step 30 first (step 10 eval NOT finished!).
     _write_eval_json(ev_dir, 19, c20, 0.65)
     _write_eval_json(ev_dir, 29, c30, 0.60)

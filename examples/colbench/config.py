@@ -277,7 +277,7 @@ class ColBenchPPOConfig(PPOConfig):
     # across all 3 Seen Qwen users without pausing GPU 1..3 training!
     async_eval_policy_url: str | None = "http://127.0.0.1:30090"
     async_eval_policy_model: str = "colbench-eval-policy"
-    async_eval_concurrency: int = 24
+    async_eval_concurrency: int = 48
     async_eval_user_pool: list[dict[str, Any]] = field(default_factory=list)
     max_skipped_tasks_per_epoch: int = 0
 
@@ -307,6 +307,8 @@ class ColBenchPPOConfig(PPOConfig):
     user_memory_eta_warmup_steps: int = 10
     user_memory_eta_in_denom: bool = False
     user_seq_min_tokens: int = 0
+    user_ema_len_clip_min: float = 0.5
+    user_ema_len_clip_max: float = 2.0
     user_memory_init_path: str | None = None
     user_grad_cosine_freq: int = 10
 
@@ -333,6 +335,19 @@ class ColBenchPPOConfig(PPOConfig):
             or self.user_seq_min_tokens < 0
         ):
             raise ValueError("user_seq_min_tokens must be a non-negative integer")
+        if (
+            isinstance(self.user_ema_len_clip_min, bool)
+            or isinstance(self.user_ema_len_clip_max, bool)
+            or not math.isfinite(float(self.user_ema_len_clip_min))
+            or not math.isfinite(float(self.user_ema_len_clip_max))
+            or float(self.user_ema_len_clip_min) <= 0.0
+            or float(self.user_ema_len_clip_min) > 1.0
+            or float(self.user_ema_len_clip_max) < 1.0
+        ):
+            raise ValueError(
+                "user_ema_len_clip_min/max must satisfy "
+                "0 < user_ema_len_clip_min <= 1.0 <= user_ema_len_clip_max"
+            )
         if (
             isinstance(self.user_grad_cosine_freq, bool)
             or not isinstance(self.user_grad_cosine_freq, int)
