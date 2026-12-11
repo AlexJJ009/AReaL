@@ -102,6 +102,9 @@ CHECKPOINT_EVERY="${TAU2_CHECKPOINT_EVERY:-10}"
 CHECKPOINT_KEEP="${TAU2_CHECKPOINT_KEEP:-2}"
 CHECKPOINT_KEEP_MODE="${TAU2_CHECKPOINT_KEEP_MODE:-best_latest}"
 BEST_METRIC="${TAU2_BEST_METRIC:-eval/reward_mean}"
+STAGE_TO_GDRIVE="${TAU2_STAGE_TO_GDRIVE:-1}"
+GDRIVE_SWEEPER_SCRIPT="${REPO_ROOT}/scripts/ailab/checkpoint_stage_sweeper.sh"
+GDRIVE_STAGING_ROOT="${TAU2_GDRIVE_STAGING_ROOT:-${ARTIFACT_ROOT%/}/_gdrive_staging}"
 
 # Resolve the best checkpoint directory basename (e.g. epoch5epochstep4globalstep59)
 # from completed async-eval JSONs under run_root/evidence/async-eval/*.json.
@@ -196,6 +199,22 @@ checkpoint_sweep_once() {
   done < <(find "${base}" -mindepth 1 -type d \( -name default -o -name critic \) 2>/dev/null)
 }
 
+run_checkpoint_sweep() {
+  local action="$1"
+  local run_root="$2"
+  if [[ "${STAGE_TO_GDRIVE}" -eq 1 && -x "${GDRIVE_SWEEPER_SCRIPT}" ]]; then
+    PPO_RUNS_ROOT="${ARTIFACT_ROOT}" \
+    STAGING_ROOT="${GDRIVE_STAGING_ROOT}" \
+    CHECKPOINT_KEEP="${CHECKPOINT_KEEP}" \
+    CHECKPOINT_KEEP_MODE="${CHECKPOINT_KEEP_MODE}" \
+    BEST_METRIC="${BEST_METRIC}" \
+    REQUIRE_EVAL_EVIDENCE="${TAU2_REQUIRE_EVAL_EVIDENCE:-auto}" \
+      bash "${GDRIVE_SWEEPER_SCRIPT}" "${action}" "${run_root}"
+  else
+    checkpoint_sweep_once "${run_root}/checkpoints" "${CHECKPOINT_KEEP}" "${run_root}" "${CHECKPOINT_KEEP_MODE}" "${BEST_METRIC}"
+  fi
+}
+
 SWEEPER_PID=""
 start_checkpoint_sweeper() {
   local run_root="$1"
@@ -204,7 +223,7 @@ start_checkpoint_sweeper() {
   (
     while :; do
       sleep 60
-      checkpoint_sweep_once "${run_root}/checkpoints" "${CHECKPOINT_KEEP}" "${run_root}" "${CHECKPOINT_KEEP_MODE}" "${BEST_METRIC}" \
+      run_checkpoint_sweep "sweep-once" "${run_root}" \
         || echo "sweeper: sweep failed (rc $?); continuing"
     done
   ) >>"${log}" 2>&1 &
@@ -284,6 +303,10 @@ TAU2_PPO_CONFIG="${CONFIG}" \
     "${mode_ovr[@]}" "${PASSTHROUGH[@]}" 2>&1 | tee -a "${log_file}"
 status="${PIPESTATUS[0]}"
 stop_checkpoint_sweeper
-checkpoint_sweep_once "${run_root}/checkpoints" "${CHECKPOINT_KEEP}" "${run_root}" "${CHECKPOINT_KEEP_MODE}" "${BEST_METRIC}"
+if [[ "${status}" -eq 0 ]]; then
+  run_checkpoint_sweep "finalize" "${run_root}" >>"${log_file}" 2>&1 || true
+else
+  run_checkpoint_sweep "sweep-once" "${run_root}" >>"${log_file}" 2>&1 || true
+fi
 [[ "${status}" -eq 0 ]] && prune_arm_recover_state "${run_root}" "${ARM}"
 exit "${status}"
