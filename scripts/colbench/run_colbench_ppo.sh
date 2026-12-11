@@ -279,15 +279,6 @@ elif [[ -z "${!COLBENCH_USER_KEY_NAME:-}" && -f "/root/phai-dev/home/.config/pha
   export "${COLBENCH_USER_KEY_NAME}"="$(tr -d '[:space:]' < /root/phai-dev/home/.config/phai-keys/sglang-gateway.key)"
 fi
 
-_cu13_inc="/root/phai-data/zjy/sglang-qwen38/venv/lib/python3.12/site-packages/nvidia/cu13/include"
-_cu13_lib="/root/phai-data/zjy/sglang-qwen38/venv/lib/python3.12/site-packages/nvidia/cu13/lib"
-if [[ -d "${_cu13_inc}" && -z "${NVCC_PREPEND_FLAGS:-}" ]]; then
-  export NVCC_PREPEND_FLAGS="-Xcompiler -idirafter,${_cu13_inc}/cccl -Xcompiler -idirafter,${_cu13_inc}"
-  mkdir -p "${STUDY_ROOT}/.cuda-lib"
-  ln -sfn "${_cu13_lib}/libcudart.so.13" "${STUDY_ROOT}/.cuda-lib/libcudart.so"
-  export LIBRARY_PATH="${STUDY_ROOT}/.cuda-lib:/usr/lib/x86_64-linux-gnu:${_cu13_lib}${LIBRARY_PATH:+:${LIBRARY_PATH}}"
-fi
-
 PYTHON_BIN="${PYTHON_BIN:-${REPO_ROOT}/.venv/bin/python}"
 if [[ ! -x "${PYTHON_BIN}" ]]; then
   PYTHON_BIN="python3"
@@ -324,6 +315,9 @@ TMS_CUDA_RUNTIME_LIB="$(
 )"
 if [[ -n "${TMS_CUDA_RUNTIME_LIB}" && -d "${TMS_CUDA_RUNTIME_LIB}" ]]; then
   export LD_LIBRARY_PATH="${TMS_CUDA_RUNTIME_LIB}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+fi
+if [[ "${PYTHON_BIN}" == */* ]]; then
+  export PATH="$(cd -- "$(dirname -- "${PYTHON_BIN}")" && pwd)${PATH:+:${PATH}}"
 fi
 
 ulimit -n 65536 2>/dev/null || true

@@ -89,6 +89,7 @@ GRAD_COS_FREQ="${GRAD_COS_FREQ:-10}"
 CHECKPOINT_EVERY="${CHECKPOINT_EVERY:-10}"
 CHECKPOINT_KEEP="${CHECKPOINT_KEEP:-2}"
 MIN_FREE_GIB="${MIN_FREE_GIB:-45}"
+FINAL_GLOBALSTEP="$(( TRAIN_STEPS - 1 ))"
 
 WARMUP_ARM="${WARMUP_ARM:-warmup-uacritic-3user-colbench-s${WARMUP_STEPS}}"
 ARM_1USER="${ARM_1USER:-colbench-base-1user-27b-whiten}"
@@ -219,8 +220,6 @@ COMMON_ENV=(
   STAGE_TO_GDRIVE=1
 )
 
-FINAL_GLOBALSTEP=\$(( TRAIN_STEPS - 1 ))
-
 if [[ "$RUN_WARMUP_ONLY" -eq 1 || "$RUN_UACRITIC_USERSEQ" -eq 1 ]]; then
   WARMUP_MEM="\$STUDY_ROOT/$WARMUP_ARM/user_memory_state.json"
   (
@@ -237,8 +236,8 @@ fi
 if [[ "$RUN_1USER_WHITEN" -eq 1 ]]; then
   (
     flock -n 9 || { echo "ERROR: Lock held for $ARM_1USER" >&2; exit 1; }
-    if find "\$STUDY_ROOT/$ARM_1USER/checkpoints" -type d -name "*globalstep\${FINAL_GLOBALSTEP}" 2>/dev/null | grep -q .; then
-      echo "=== SKIP $ARM_1USER (globalstep\${FINAL_GLOBALSTEP} already complete) ==="
+    if find "\$STUDY_ROOT/$ARM_1USER/checkpoints" -type d -name "*globalstep${FINAL_GLOBALSTEP}" 2>/dev/null | grep -q .; then
+      echo "=== SKIP $ARM_1USER (globalstep${FINAL_GLOBALSTEP} already complete) ==="
     else
       echo "=== Arm 1 (1user_whiten): $ARM_1USER (${TRAIN_STEPS} steps + GPU0 async 3-user eval) ==="
       env "\${COMMON_ENV[@]}" bash "\$REPO/scripts/colbench/run_colbench_ppo.sh" 1user_whiten formal
@@ -249,8 +248,8 @@ fi
 if [[ "$RUN_UACRITIC_USERSEQ" -eq 1 ]]; then
   (
     flock -n 9 || { echo "ERROR: Lock held for $ARM_UASEQ" >&2; exit 1; }
-    if find "\$STUDY_ROOT/$ARM_UASEQ/checkpoints" -type d -name "*globalstep\${FINAL_GLOBALSTEP}" 2>/dev/null | grep -q .; then
-      echo "=== SKIP $ARM_UASEQ (globalstep\${FINAL_GLOBALSTEP} already complete) ==="
+    if find "\$STUDY_ROOT/$ARM_UASEQ/checkpoints" -type d -name "*globalstep${FINAL_GLOBALSTEP}" 2>/dev/null | grep -q .; then
+      echo "=== SKIP $ARM_UASEQ (globalstep${FINAL_GLOBALSTEP} already complete) ==="
     else
       echo "=== Arm 2 (UA-PPO full): $ARM_UASEQ (${TRAIN_STEPS} steps + GPU0 async 3-user eval) ==="
       env "\${COMMON_ENV[@]}" bash "\$REPO/scripts/colbench/run_colbench_ppo.sh" uacritic_userseq128 formal
@@ -261,8 +260,8 @@ fi
 if [[ "$RUN_3USER_WHITEN" -eq 1 ]]; then
   (
     flock -n 9 || { echo "ERROR: Lock held for $ARM_3USER" >&2; exit 1; }
-    if find "\$STUDY_ROOT/$ARM_3USER/checkpoints" -type d -name "*globalstep\${FINAL_GLOBALSTEP}" 2>/dev/null | grep -q .; then
-      echo "=== SKIP $ARM_3USER (globalstep\${FINAL_GLOBALSTEP} already complete) ==="
+    if find "\$STUDY_ROOT/$ARM_3USER/checkpoints" -type d -name "*globalstep${FINAL_GLOBALSTEP}" 2>/dev/null | grep -q .; then
+      echo "=== SKIP $ARM_3USER (globalstep${FINAL_GLOBALSTEP} already complete) ==="
     else
       echo "=== Arm 3 (3user_whiten): $ARM_3USER (${TRAIN_STEPS} steps + GPU0 async 3-user eval) ==="
       env "\${COMMON_ENV[@]}" bash "\$REPO/scripts/colbench/run_colbench_ppo.sh" 3user_whiten formal

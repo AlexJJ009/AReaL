@@ -598,6 +598,10 @@ def main(argv: list[str] | None = None) -> None:
             "colbench-controller-initialized",
             {
                 "summary": summary,
+                "resolved_actor_path": config.actor.path,
+                "resolved_critic_path": (
+                    config.critic.path if config.critic is not None else None
+                ),
                 "recovered": trainer.recover_info is not None,
             },
         )

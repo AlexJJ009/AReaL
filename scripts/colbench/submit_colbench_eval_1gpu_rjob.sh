@@ -59,7 +59,10 @@ if [[ "${PRIVILEGED}" == "auto" ]]; then
   fi
 fi
 
-printf -v QUOTED_EXTRA '%q ' "${EXTRA_ARGS[@]}"
+QUOTED_EXTRA=""
+if (( ${#EXTRA_ARGS[@]} > 0 )); then
+  printf -v QUOTED_EXTRA '%q ' "${EXTRA_ARGS[@]}"
+fi
 
 POD_CMD=$(cat <<EOF
 set -euo pipefail
