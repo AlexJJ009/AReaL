@@ -3,8 +3,11 @@
 # RJob (SKIP_OFFLINE_EVAL=1, priority=2 by default, pinned explicitly to NODE_TAG).
 #
 # Supported ARM_KIND values:
+#   - uacritic_emalen       : shared 30-step critic warmup (`mixed-warmup-uacritic-3user-s30`,
+#                             flock-protected) + 120-step full UA-PPO (`user_ema_len`, clip [0.5, 2.0])
 #   - uacritic_userseq128   : shared 30-step critic warmup (`mixed-warmup-uacritic-3user-s30`,
 #                             flock-protected) + 120-step full UA-PPO (`user_seq`, L_min=128)
+#   - uacritic_bal          : shared 30-step critic warmup + 120-step UA-PPO (`user_bal`)
 #   - base_1user_27b_whiten : 120-step single-27B standard batch-whitened PPO
 #   - base_3user_whiten     : 120-step 3-user blind-critic standard batch-whitened PPO
 #   - grpo_3user_groupmixed : 120-step 3-user group_mixed GRPO (16 prompts x 8 samples)
@@ -44,6 +47,8 @@ WARMUP_STEPS="${WARMUP_STEPS:-30}"
 WARMUP_ARM="${WARMUP_ARM:-mixed-warmup-uacritic-3user-s${WARMUP_STEPS}}"
 WARMUP_BIAS_INIT="${WARMUP_BIAS_INIT:-0.35}"
 USER_SEQ_MIN_TOKENS="${USER_SEQ_MIN_TOKENS:-128}"
+USER_EMA_LEN_CLIP_MIN="${USER_EMA_LEN_CLIP_MIN:-0.5}"
+USER_EMA_LEN_CLIP_MAX="${USER_EMA_LEN_CLIP_MAX:-2.0}"
 GRAD_COS_FREQ="${GRAD_COS_FREQ:-10}"
 CHECKPOINT_KEEP="${CHECKPOINT_KEEP:-2}"
 MIN_FREE_GIB="${MIN_FREE_GIB:-40}"
@@ -51,21 +56,41 @@ EXTERNAL_JUDGE_URL="${EXTERNAL_JUDGE_URL:-http://100.96.66.33:23010/v1}"
 EXTERNAL_JUDGE_MODEL="${EXTERNAL_JUDGE_MODEL:-Qwen/Qwen3.8-27B-BF16}"
 
 case "$ARM_KIND" in
+  uacritic_emalen)
+    ARM_NAME="${ARM_NAME:-mixed-m1-uacritic-emalen-w${WARMUP_STEPS}mem}"
+    DEFAULT_JOB_PREFIX="lgx-mixed-uacritic-emalen-w${WARMUP_STEPS}-6gpu"
+    UA_AGG_MODE="user_ema_len"
+    UA_MIN_TOK="0"
+    ;;
   uacritic_userseq128)
     ARM_NAME="${ARM_NAME:-mixed-m1-uacritic-userseq128-w${WARMUP_STEPS}mem}"
     DEFAULT_JOB_PREFIX="lgx-mixed-uacritic-userseq128-w${WARMUP_STEPS}-6gpu"
+    UA_AGG_MODE="user_seq"
+    UA_MIN_TOK="${USER_SEQ_MIN_TOKENS}"
+    ;;
+  uacritic_bal)
+    ARM_NAME="${ARM_NAME:-mixed-m1-uacritic-bal-w${WARMUP_STEPS}mem}"
+    DEFAULT_JOB_PREFIX="lgx-mixed-uacritic-bal-w${WARMUP_STEPS}-6gpu"
+    UA_AGG_MODE="user_bal"
+    UA_MIN_TOK="0"
     ;;
   base_1user_27b_whiten)
     ARM_NAME="${ARM_NAME:-mixed-base-1user-27b-whiten}"
     DEFAULT_JOB_PREFIX="lgx-mixed-base-1user-27b-whiten-6gpu"
+    UA_AGG_MODE=""
+    UA_MIN_TOK="0"
     ;;
   base_3user_whiten)
     ARM_NAME="${ARM_NAME:-mixed-base-3user-whiten}"
     DEFAULT_JOB_PREFIX="lgx-mixed-base-3user-whiten-6gpu"
+    UA_AGG_MODE=""
+    UA_MIN_TOK="0"
     ;;
   grpo_3user_groupmixed)
     ARM_NAME="${ARM_NAME:-mixed-grpo-3user-groupmixed}"
     DEFAULT_JOB_PREFIX="lgx-mixed-grpo-3user-groupmixed-6gpu"
+    UA_AGG_MODE=""
+    UA_MIN_TOK="0"
     ;;
   *)
     echo "ERROR: Unsupported ARM_KIND=$ARM_KIND" >&2
@@ -181,7 +206,7 @@ PPO_4GPU_OVRS=(
 )
 
 case "$ARM_KIND" in
-  uacritic_userseq128)
+  uacritic_emalen|uacritic_userseq128|uacritic_bal)
     WARMUP_ROOT="\$STUDY_ROOT/$WARMUP_ARM"
     WARMUP_MEM="\$WARMUP_ROOT/user_memory_state.json"
     (
@@ -218,7 +243,7 @@ case "$ARM_KIND" in
       if find "\$STUDY_ROOT/$ARM_NAME/checkpoints" -type d -name '*globalstep119' 2>/dev/null | grep -q .; then
         echo "=== [2/2] SKIP $ARM_NAME (globalstep119 already complete) ==="
       else
-        echo "=== [2/2] Train Dual-Domain UA-PPO: $ARM_NAME (120 steps, user_seq min_tok=${USER_SEQ_MIN_TOKENS}) ==="
+        echo "=== [2/2] Train Dual-Domain UA-PPO: $ARM_NAME (120 steps, mode=${UA_AGG_MODE} min_tok=${UA_MIN_TOK} ema_clip=[${USER_EMA_LEN_CLIP_MIN},${USER_EMA_LEN_CLIP_MAX}]) ==="
         TAU2_PPO_CONFIG=config_multi_user_ppo.yaml \
         TAU2_TRAIN_EPOCHS=8 \
           bash "\$REPO/scripts/tau2/run_user_aware_ppo.sh" "$ARM_NAME" formal \
@@ -229,8 +254,10 @@ case "$ARM_KIND" in
             "critic.path=\${WARMUP_CRITIC_CKPT}" \
             "user_memory_init_path=\${WARMUP_MEM}" \
             num_critic_only_steps=0 \
-            user_loss_agg_mode=user_seq \
-            user_seq_min_tokens="${USER_SEQ_MIN_TOKENS}" \
+            user_loss_agg_mode="${UA_AGG_MODE}" \
+            user_seq_min_tokens="${UA_MIN_TOK}" \
+            user_ema_len_clip_min="${USER_EMA_LEN_CLIP_MIN}" \
+            user_ema_len_clip_max="${USER_EMA_LEN_CLIP_MAX}" \
             user_grad_cosine_freq="${GRAD_COS_FREQ}"
       fi
     ) 9>"\$STUDY_ROOT/.lock-${ARM_NAME}"
