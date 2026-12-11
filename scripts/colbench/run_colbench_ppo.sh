@@ -309,6 +309,23 @@ if [[ "${IS_CHECK_CONFIG}" -eq 1 ]]; then
   exec "${CMD[@]}"
 fi
 
+export AREAL_ALLOW_DEFAULT_ADMIN_KEY=1
+export SAO_ARTIFACT_ROOT="${SAO_ARTIFACT_ROOT:-/root/phai-data/lgx/_artifacts/sao}"
+export HF_HUB_CACHE="${HF_HUB_CACHE:-${SAO_ARTIFACT_ROOT}/env/hf/hub}"
+if [[ -f "${REPO_ROOT}/scripts/sao/runtime_env.sh" && -d "${SAO_ARTIFACT_ROOT}" ]]; then
+  # shellcheck source=../sao/runtime_env.sh
+  source "${REPO_ROOT}/scripts/sao/runtime_env.sh"
+fi
+export WANDB_MODE="${COLBENCH_WANDB_MODE:-offline}"
+
+TMS_CUDA_RUNTIME_LIB="$(
+  "${PYTHON_BIN}" -c \
+    'import sysconfig; print(sysconfig.get_path("purelib") + "/nvidia/cuda_runtime/lib")' 2>/dev/null || true
+)"
+if [[ -n "${TMS_CUDA_RUNTIME_LIB}" && -d "${TMS_CUDA_RUNTIME_LIB}" ]]; then
+  export LD_LIBRARY_PATH="${TMS_CUDA_RUNTIME_LIB}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+fi
+
 ulimit -n 65536 2>/dev/null || true
 LOG_FILE="${RUN_ROOT}/launch/$(date -u +%Y%m%dT%H%M%SZ).log"
 
