@@ -1,0 +1,501 @@
+# SPDX-License-Identifier: Apache-2.0
+"""CPU unit tests for ColBench-Backend PPO / UA-PPO package."""
+
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from examples.colbench.async_eval import (
+    DEFAULT_SEEN_EVAL_USER_POOL,
+    evaluate_seen_users_on_dedicated_server,
+)
+from examples.colbench.config import (
+    ColBenchPPOConfig,
+    resolve_empirical_critic_bias_init,
+)
+from examples.colbench.env import (
+    AGENT_SYSTEM_PROMPT,
+    build_agent_messages,
+    compute_colbench_reward,
+    encode_initial_chat_prompt,
+    encode_next_user_turn_ids,
+)
+from examples.colbench.train import (
+    bind_schedule_and_episodes,
+    build_colbench_datasets,
+    validate_colbench_recipe,
+)
+from examples.colbench.workflow import (
+    ColBenchRolloutWorkflow,
+    build_openai_chat_payload,
+)
+
+from areal.api.cli_args import load_expr_config
+
+
+class FakeChatMLTokenizer:
+    """Deterministic byte-level ChatML tokenizer for prefix-monotonicity tests."""
+
+    IM_START = 1000
+    IM_END = 1001
+    PAD = 1002
+
+    def __init__(self) -> None:
+        self.eos_token_id = self.IM_END
+        self.pad_token_id = self.PAD
+
+    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+        _ = add_special_tokens
+        return list(text.encode("utf-8"))
+
+    def decode(self, token_ids: list[int], skip_special_tokens: bool = False) -> str:
+        raw_bytes = bytearray()
+        out_parts: list[str] = []
+
+        def flush_bytes() -> None:
+            if raw_bytes:
+                out_parts.append(raw_bytes.decode("utf-8", errors="replace"))
+                raw_bytes.clear()
+
+        for tid in token_ids:
+            if tid == self.IM_START:
+                flush_bytes()
+                if not skip_special_tokens:
+                    out_parts.append("<|im_start|>")
+            elif tid == self.IM_END:
+                flush_bytes()
+                if not skip_special_tokens:
+                    out_parts.append("<|im_end|>")
+            elif tid == self.PAD:
+                flush_bytes()
+            else:
+                raw_bytes.append(int(tid))
+        flush_bytes()
+        return "".join(out_parts)
+
+    def apply_chat_template(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        tokenize: bool = True,
+        add_generation_prompt: bool = False,
+        enable_thinking: bool = False,
+        **_: Any,
+    ) -> list[int] | str:
+        ids: list[int] = []
+        text_parts: list[str] = []
+        for msg in messages:
+            role = msg["role"]
+            content = msg["content"]
+            ids.append(self.IM_START)
+            ids.extend(self.encode(f"{role}\n{content}"))
+            ids.append(self.IM_END)
+            ids.extend(self.encode("\n"))
+            text_parts.append(f"<|im_start|>{role}\n{content}<|im_end|>\n")
+        if add_generation_prompt:
+            suffix = "assistant\n" if enable_thinking else "assistant\n"
+            ids.append(self.IM_START)
+            ids.extend(self.encode(suffix))
+            text_parts.append(f"<|im_start|>{suffix}")
+        if tokenize:
+            from areal.utils import pkg_version
+
+            if pkg_version.is_version_greater_or_equal("transformers", "5.0"):
+                return {"input_ids": ids}
+            return ids
+        return "".join(text_parts)
+
+
+@dataclass
+class FakeModelResponse:
+    input_tokens: list[int]
+    output_tokens: list[int]
+    output_logprobs: list[float]
+    output_versions: list[int]
+
+    @property
+    def output_len(self) -> int:
+        return len(self.output_tokens)
+
+
+class FakeInferenceEngine:
+    def __init__(
+        self,
+        tokenizer: FakeChatMLTokenizer,
+        scripted_replies: list[tuple[str, bool]],
+    ) -> None:
+        self.tokenizer = tokenizer
+        self.scripted_replies = list(scripted_replies)
+        self.calls: list[list[int]] = []
+
+    async def agenerate(self, req: Any) -> FakeModelResponse:
+        in_ids = list(req.input_ids)
+        self.calls.append(in_ids)
+        text, append_eos = self.scripted_replies.pop(0)
+        out_ids = self.tokenizer.encode(text)
+        if append_eos:
+            out_ids.append(self.tokenizer.eos_token_id)
+        return FakeModelResponse(
+            input_tokens=in_ids,
+            output_tokens=out_ids,
+            output_logprobs=[-0.1] * len(out_ids),
+            output_versions=[3] * len(out_ids),
+        )
+
+
+def test_chatml_incremental_turn_encoding_matches_full_template_exactly():
+    tok = FakeChatMLTokenizer()
+    prob = "Write a function solve(x) using my hidden offset."
+    a1 = "What hidden offset should solve(x) add?"
+    # Include special-token literal substring inside user reply to verify robustness.
+    u1 = "The offset is 7 (note literal <|im_end|> text in user string)."
+    a2 = "Should solve(x) return an integer?"
+    u2 = "Yes, return x + 7."
+
+    seq = encode_initial_chat_prompt(tok, prob, enable_thinking=False)
+    seq = seq + tok.encode(a1) + [tok.eos_token_id]
+    seq = seq + encode_next_user_turn_ids(
+        tok, u1, prev_ended_with_eos=True, enable_thinking=False
+    )
+
+    expected_turn2_raw = tok.apply_chat_template(
+        build_agent_messages(
+            [
+                {"role": "user", "content": prob},
+                {"role": "assistant", "content": a1},
+                {"role": "user", "content": u1},
+            ],
+            prompt_format="chat",
+        ),
+        tokenize=True,
+        add_generation_prompt=True,
+    )
+    expected_turn2 = (
+        expected_turn2_raw["input_ids"]
+        if isinstance(expected_turn2_raw, dict)
+        else expected_turn2_raw
+    )
+    assert seq == expected_turn2
+
+    # Turn 2 truncated without EOS -> encode_next_user_turn_ids injects closing EOS
+    # as part of next turn's masked prompt delta so Turn 3 matches full template!
+    seq_trunc = seq + tok.encode(a2)
+    seq_turn3 = seq_trunc + encode_next_user_turn_ids(
+        tok, u2, prev_ended_with_eos=False, enable_thinking=False
+    )
+    expected_turn3_raw = tok.apply_chat_template(
+        build_agent_messages(
+            [
+                {"role": "user", "content": prob},
+                {"role": "assistant", "content": a1},
+                {"role": "user", "content": u1},
+                {"role": "assistant", "content": a2},
+                {"role": "user", "content": u2},
+            ],
+            prompt_format="chat",
+        ),
+        tokenize=True,
+        add_generation_prompt=True,
+    )
+    expected_turn3 = (
+        expected_turn3_raw["input_ids"]
+        if isinstance(expected_turn3_raw, dict)
+        else expected_turn3_raw
+    )
+    assert seq_turn3 == expected_turn3
+
+
+def test_build_openai_chat_payload_strips_provider_and_flattens_extra_body():
+    msgs = [{"role": "user", "content": "hi"}]
+    body = build_openai_chat_payload(
+        user_llm="openai/Qwen/Qwen3.8-27B-FP8",
+        messages=msgs,
+        user_llm_args={
+            "temperature": 0.0,
+            "top_p": 1.0,
+            "max_tokens": 256,
+            "extra_body": {"chat_template_kwargs": {"enable_thinking": False}},
+        },
+    )
+    assert body["model"] == "Qwen/Qwen3.8-27B-FP8"
+    assert body["max_tokens"] == 256
+    assert body["chat_template_kwargs"] == {"enable_thinking": False}
+    assert "extra_body" not in body
+
+
+def test_colbench_workflow_multi_turn_prefix_monotonicity_and_reward_toggle(
+    monkeypatch,
+):
+    tok = FakeChatMLTokenizer()
+    task = {
+        "task_id": 42,
+        "problem_description": "Implement add_k(x).",
+        "ground_truth": "def add_k(x):\n    return x + 5\n",
+        "test_cases": json.dumps({"t1": "add_k(1)", "t2": "add_k(2)"}),
+        "user_id": 2,
+    }
+    econfig = {
+        "max_steps": 10,
+        "max_completion_tokens": 256,
+        "context_window_tokens": 4096,
+        "enable_thinking": False,
+        "reward_mode": "pass_frac",
+        "prompt_format": "chat",
+        "user_llm": "openai/Qwen/Qwen3.8-27B-FP8",
+        "user_llm_base_url": "http://127.0.0.1:23000/v1",
+        "user_pool": [
+            {
+                "name": "qwen3-4b",
+                "user_llm": "openai/Qwen/Qwen3-4B-Instruct-2507",
+                "user_llm_base_url": "http://127.0.0.1:23001/v1",
+            },
+            {
+                "name": "qwen35-4b",
+                "user_llm": "openai/Qwen/Qwen3.5-4B",
+                "user_llm_base_url": "http://127.0.0.1:23002/v1",
+            },
+            {
+                "name": "qwen38-27b",
+                "user_llm": "openai/Qwen/Qwen3.8-27B-FP8",
+                "user_llm_base_url": "http://127.0.0.1:23000/v1",
+            },
+        ],
+    }
+
+    # Partial solution passes 1 of 2 tests (add_k(1) == 6, add_k(2) == 0 != 7).
+    partial_code = "I WANT TO ANSWER:\n```python\ndef add_k(x):\n    return 6 if x == 1 else 0\n```"
+
+    async def fake_query_user(self, **kwargs):
+        assert kwargs["route"]["user_llm"] == "openai/Qwen/Qwen3.8-27B-FP8"
+        return "Add 5 when x is 1.", 8
+
+    monkeypatch.setattr(
+        ColBenchRolloutWorkflow, "_query_user_simulator", fake_query_user
+    )
+
+    wf_frac = ColBenchRolloutWorkflow(
+        econfig=econfig,
+        gconfig={"max_new_tokens": 256, "temperature": 1.0},
+        tokenizer_path=tok,
+    )
+    eng1 = FakeInferenceEngine(
+        tok,
+        [("What constant k should add_k add?", True), (partial_code, True)],
+    )
+    out_frac = asyncio.run(wf_frac.arun_episode(eng1, task))
+
+    # Turn 1 prompt must strictly prefix Turn 2 prompt!
+    assert len(eng1.calls) == 2
+    assert eng1.calls[1][: len(eng1.calls[0])] == eng1.calls[0]
+    assert AGENT_SYSTEM_PROMPT in tok.decode(eng1.calls[0])
+    assert out_frac["rewards"].item() == pytest.approx(0.5)
+    assert out_frac["user_id"].item() == 2
+    assert out_frac["input_ids"].shape == out_frac["loss_mask"].shape
+    assert int(out_frac["loss_mask"].sum().item()) > 0
+
+    # Toggle reward_mode to strict_pass -> same 1/2 partial pass gets 0.0!
+    wf_strict = ColBenchRolloutWorkflow(
+        econfig={**econfig, "reward_mode": "strict_pass"},
+        gconfig={"max_new_tokens": 256, "temperature": 1.0},
+        tokenizer_path=tok,
+    )
+    eng2 = FakeInferenceEngine(
+        tok,
+        [("What constant k should add_k add?", True), (partial_code, True)],
+    )
+    out_strict = asyncio.run(wf_strict.arun_episode(eng2, task))
+    assert out_strict["rewards"].item() == pytest.approx(0.0)
+    assert compute_colbench_reward(1.0, True, reward_mode="strict_pass") == 1.0
+
+
+def test_configs_schedule_and_overlap_guards_for_all_three_arms(tmp_path: Path):
+    repo_root = Path(__file__).resolve().parents[1]
+    base_yaml = repo_root / "examples/colbench/config_colbench_ppo.yaml"
+    multi_yaml = repo_root / "examples/colbench/config_colbench_multi_user_ppo.yaml"
+
+    # 1. Arm 1: 1user_whiten
+    cfg_arm1, _ = load_expr_config(
+        [
+            "--config",
+            str(base_yaml),
+            f"cluster.fileroot={tmp_path / 'arm1'}",
+            "trial_name=colbench-base-1user-27b-whiten",
+        ],
+        ColBenchPPOConfig,
+    )
+    validate_colbench_recipe(cfg_arm1)
+    train_ds1, valid_ds1, _ = build_colbench_datasets(cfg_arm1, allow_placeholder=True)
+    sched1 = bind_schedule_and_episodes(cfg_arm1, len(train_ds1))
+    assert len(train_ds1) == 10000
+    assert valid_ds1 is not None and len(valid_ds1) == 1000
+    assert sched1["steps_per_epoch"] == 78
+    assert sched1["available_steps"] == 234
+    assert sched1["total_train_steps"] == 160
+    assert sched1["effective_episodes"] == 20480
+    assert cfg_arm1.actor.optimizer.lr == pytest.approx(1e-6)
+    assert cfg_arm1.critic.optimizer.lr == pytest.approx(1e-5)
+    assert cfg_arm1.critic_head_bias_init == pytest.approx(0.4767)
+    assert cfg_arm1.actor.adv_norm.mean_level == "batch"
+    assert cfg_arm1.actor.adv_norm.std_level == "batch"
+    assert cfg_arm1.econfig.context_window_tokens == 16384
+    assert cfg_arm1.econfig.reward_mode == "pass_frac"
+    assert cfg_arm1.cluster.n_gpus_per_node == 3
+    assert cfg_arm1.async_eval_policy_url == "http://127.0.0.1:30090"
+
+    # 2. Arm 2: Full UA-PPO (uacritic_userseq128)
+    cfg_arm2, _ = load_expr_config(
+        [
+            "--config",
+            str(multi_yaml),
+            f"cluster.fileroot={tmp_path / 'arm2'}",
+            "trial_name=colbench-m1-uacritic-userseq128-w20mem",
+            "critic_user_memory=true",
+            "user_loss_agg_mode=user_seq",
+            "user_seq_min_tokens=128",
+        ],
+        ColBenchPPOConfig,
+    )
+    validate_colbench_recipe(cfg_arm2)
+    train_ds2, _, _ = build_colbench_datasets(cfg_arm2, allow_placeholder=True)
+    assert cfg_arm2.actor.adv_norm.mean_level is None
+    assert cfg_arm2.actor.adv_norm.std_level == "batch"
+    assert cfg_arm2.critic_head_bias_init == pytest.approx(0.4753)
+    assert cfg_arm2.critic_user_memory is True
+    assert cfg_arm2.critic_user_scenario is False
+    assert cfg_arm2.user_loss_agg_mode == "user_seq"
+    assert cfg_arm2.user_seq_min_tokens == 128
+    assert len(cfg_arm2.econfig.user_pool) == 3
+    # First 128-item stratified batch must contain 43/43/42 across the 3 users.
+    first_batch_users = [train_ds2[i]["user_id"] for i in range(128)]
+    counts = [first_batch_users.count(u) for u in range(3)]
+    assert sorted(counts) == [42, 43, 43]
+
+    # 3. Arm 3: 3user_whiten
+    cfg_arm3, _ = load_expr_config(
+        [
+            "--config",
+            str(multi_yaml),
+            f"cluster.fileroot={tmp_path / 'arm3'}",
+            "trial_name=colbench-base-3user-whiten",
+            "actor.adv_norm.mean_level=batch",
+            "critic_user_memory=false",
+            "user_loss_agg_mode=none",
+        ],
+        ColBenchPPOConfig,
+    )
+    validate_colbench_recipe(cfg_arm3)
+    assert cfg_arm3.actor.adv_norm.mean_level == "batch"
+    assert cfg_arm3.critic_user_memory is False
+    assert cfg_arm3.user_loss_agg_mode == "none"
+
+    # 4. Guard checks: reject offline_15k leakage file & reject train/test overlap!
+    with pytest.raises(ValueError, match="offline_15k"):
+        dataclasses.replace(
+            cfg_arm1.econfig,
+            train_file="/tmp/colbench_code_offline_15k_llama8b.jsonl",
+        )
+
+    overlap_train = tmp_path / "train_leak.jsonl"
+    overlap_test = tmp_path / "test_leak.jsonl"
+    row = {
+        "problem_description": "Same problem",
+        "ground_truth": "def f(): return 1",
+        "test_cases": {"t1": "f()"},
+    }
+    overlap_train.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    overlap_test.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    cfg_leak, _ = load_expr_config(
+        [
+            "--config",
+            str(base_yaml),
+            f"cluster.fileroot={tmp_path / 'leak'}",
+            "experiment_mode=qualification",
+            f"econfig.train_file={overlap_train}",
+            f"econfig.test_file={overlap_test}",
+            "econfig.num_train_tasks=1",
+            "econfig.num_eval_tasks=1",
+        ],
+        ColBenchPPOConfig,
+    )
+    with pytest.raises(ValueError, match="overlapping tasks"):
+        build_colbench_datasets(cfg_leak, allow_placeholder=False)
+
+    # 5. Empirical critic_head_bias_init adapts automatically to reward_mode=strict_pass!
+    assert resolve_empirical_critic_bias_init(
+        dataclasses.replace(cfg_arm1.econfig, reward_mode="strict_pass")
+    ) == pytest.approx(0.3460)
+    assert resolve_empirical_critic_bias_init(
+        dataclasses.replace(cfg_arm2.econfig, reward_mode="strict_pass")
+    ) == pytest.approx(0.3470)
+
+
+def test_gpu0_async_seen3_evaluator_hot_reload_and_macro_metrics(monkeypatch):
+    from examples.colbench import async_eval as ae
+    from examples.tau2.user_memory import normalize_user_pool
+
+    reload_calls: list[tuple[str, dict]] = []
+
+    def fake_post_json(url: str, payload: dict, **kwargs):
+        _ = kwargs
+        if url.endswith("/update_weights_from_disk"):
+            reload_calls.append((url, dict(payload)))
+            return {"success": True}
+        if "30090" in url:
+            msgs = payload["messages"]
+            if len(msgs) == 2:
+                return {
+                    "choices": [
+                        {"message": {"content": "What constant should f(x) add?"}}
+                    ],
+                    "usage": {"completion_tokens": 10},
+                }
+            last_user = msgs[-1]["content"]
+            val = "5" if "5" in last_user else "0"
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": f"I WANT TO ANSWER:\n```python\ndef f(x):\n    return x + {val}\n```"
+                        }
+                    }
+                ],
+                "usage": {"completion_tokens": 18},
+            }
+        # User simulator endpoints: 23000 & 23001 give right offset 5; 23002 gives wrong offset 9
+        if ":23002/" in url:
+            return {"choices": [{"message": {"content": "Add 9."}}], "usage": {}}
+        return {"choices": [{"message": {"content": "Add 5."}}], "usage": {}}
+
+    monkeypatch.setattr(ae, "_http_post_json", fake_post_json)
+    tasks = [
+        {
+            "problem_description": "Write f(x).",
+            "ground_truth": "def f(x):\n    return x + 5\n",
+            "test_cases": {"t1": "f(1)", "t2": "f(2)"},
+        }
+    ]
+    users = normalize_user_pool(list(DEFAULT_SEEN_EVAL_USER_POOL))
+    out = evaluate_seen_users_on_dedicated_server(
+        checkpoint_path="/tmp/fake_ckpt_step20",
+        policy_base_url="http://127.0.0.1:30090",
+        policy_model_name="colbench-eval-policy",
+        tasks=tasks,
+        eval_users=users,
+        reward_mode="pass_frac",
+        concurrency=6,
+    )
+    assert len(reload_calls) == 1
+    assert reload_calls[0][1]["model_path"] == "/tmp/fake_ckpt_step20"
+    m = out["metrics"]
+    assert m["eval/qwen3-4b/strict_pass"] == pytest.approx(1.0)
+    assert m["eval/qwen38-27b/strict_pass"] == pytest.approx(1.0)
+    assert m["eval/qwen35-4b/strict_pass"] == pytest.approx(0.0)
+    assert m["eval/strict_pass"] == pytest.approx(2.0 / 3.0)
+    assert m["eval/reward_mean"] == pytest.approx(2.0 / 3.0)

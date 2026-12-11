@@ -1,0 +1,359 @@
+# ColBench-Backend (SWEET-RL) 4-GPU H200 Online PPO Base Configuration.
+#
+# Physical 4-GPU H200 layout inside pod:
+#   GPU 0 (User Simulators + Dedicated Async Eval Policy Server, managed by serve_colbench_users_1gpu.sh):
+#     - Qwen/Qwen3.8-27B-FP8         gateway :23000 (mem=0.38, ctx=16384, max_running=64)
+#     - Qwen/Qwen3-4B-Instruct-2507  gateway :23001 (mem=0.14, ctx=16384, max_running=64)
+#     - Qwen/Qwen3.5-4B              gateway :23002 (mem=0.14, ctx=16384, max_running=64)
+#     - colbench-eval-policy (4B)    sglang  :30090 (mem=0.16, ctx=16384, max_running=48, hot-swaps saved ckpts!)
+#   GPU 1..3 (3 cards exposed to AReaL via COLBENCH_TRAIN_GPUS, 0% eval pause!):
+#     - GPU 1    : rollout (sglang:d1p1t1, L1 RadixCache ON, ctx=16384, mem=0.75)
+#     - GPU 2..3 : colocated actor + critic (fsdp:d2p1t1, both resident, no offload)
+#
+# Schedule:
+#   10,000 official train.jsonl tasks, batch_size=128 (n_samples=1) -> 78 full steps/epoch.
+#   total_train_epochs=3 (234 available steps), total_train_steps=160 -> 20,480 episodes (~2.05 epochs).
+#   Evaluation slice: official test.jsonl[:1000] every 10 steps (T=0.0, n=1).
+experiment_name: colbench-user-aware-ppo
+trial_name: ${oc.env:COLBENCH_TRIAL_NAME,colbench-base-1user-27b-whiten}
+seed: 42
+enable_offload: false
+total_train_epochs: 3
+total_train_steps: 160
+num_critic_only_steps: 0
+critic_updates_before_actor: 0
+algorithm: ppo
+experiment_mode: formal
+train_batch_episodes: 128
+effective_episodes: null
+task_limit: null
+online_eval_enabled: true
+async_eval_policy_url: ${oc.env:COLBENCH_ASYNC_EVAL_URL,http://127.0.0.1:30090}
+async_eval_policy_model: colbench-eval-policy
+async_eval_concurrency: 24
+async_eval_user_pool: []
+max_skipped_tasks_per_epoch: 0
+tokenizer_path: ${actor.path}
+
+# Value-head initial bias: null auto-calibrates from measured ColBench Base rewards
+# per (user_pool, reward_mode):
+#   pass_frac   -> 0.4753 (3-user Seen mean) / 0.4767 (1-user 27B)
+#   strict_pass -> 0.3470 (3-user Seen mean) / 0.3460 (1-user 27B)
+critic_head_bias_init: null
+critic_head_lr: null
+
+# Privileged critic & OnlineUserMemory defaults (standard single-user whitened PPO baseline).
+critic_user_memory: false
+critic_memory_include_user_name: true
+critic_user_scenario: false
+
+user_memory_enabled: true
+user_loss_agg_mode: none
+user_memory_window_long: 512.0
+user_memory_window_short: 192.0
+user_memory_shrink_n0: 10.0
+user_memory_ev_eps: 1.0e-4
+user_memory_lambda_p: 1.0
+user_memory_weight_delta: 0.5
+user_memory_weight_floor: 0.20
+user_memory_weight_tau: 0.10
+user_memory_eta_warmup_steps: 10
+user_memory_eta_in_denom: false
+user_seq_min_tokens: 0
+user_memory_init_path: null
+user_grad_cosine_freq: 10
+
+cluster:
+  n_nodes: 1
+  n_gpus_per_node: 3
+  fileroot: ${oc.env:COLBENCH_RUN_ROOT,/tmp/colbench-ppo-run}
+  name_resolve:
+    type: nfs
+    nfs_record_root: ${cluster.fileroot}/name-resolve
+
+scheduler:
+  type: local
+
+rollout:
+  backend: sglang:d1p1t1
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  max_concurrent_rollouts: 256
+  queue_size: 256
+  consumer_batch_size: ${train_dataset.batch_size}
+  max_head_offpolicyness: 2
+  enable_rollout_tracing: true
+  scheduling_spec: ${actor.scheduling_spec}
+  fileroot: ${cluster.fileroot}
+  tokenizer_path: ${tokenizer_path}
+  dump_to_file: false
+
+gconfig:
+  n_samples: 1
+  min_new_tokens: 0
+  max_new_tokens: 1024
+  max_tokens: 16384
+  greedy: false
+  temperature: 1.0
+  top_p: 1.0
+  top_k: 100000000
+  frequency_penalty: 0.0
+  seed: null
+  reward_normalization: false
+  drop_incomplete_group: false
+
+eval_gconfig:
+  n_samples: 1
+  min_new_tokens: 0
+  max_new_tokens: 1024
+  max_tokens: 16384
+  greedy: false
+  temperature: 0.0
+  top_p: 1.0
+  top_k: 100000000
+  frequency_penalty: 0.0
+  seed: null
+  reward_normalization: false
+  drop_incomplete_group: false
+
+actor:
+  per_episode_microbatching: false
+  backend: fsdp:d2p1t1
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  path: ${oc.env:COLBENCH_ACTOR_PATH,Qwen/Qwen3-4B-Instruct-2507@cdbee75f17c01a7cc42f958dc650907174af0554}
+  init_from_scratch: false
+  disable_dropout: true
+  gradient_checkpointing: true
+  dtype: bfloat16
+  optimizer_dtype: float32
+  grad_reduce_dtype: float32
+  attn_impl: flash_attention_2
+  mb_spec:
+    n_mbs: 1
+    max_tokens_per_mb: 16384
+    packing_algorithm: ffd
+  fsdp:
+    offload_params: false
+    per_layer_optim_step: false
+  optimizer:
+    type: adam
+    lr: 1.0e-06
+    weight_decay: 0.1
+    beta1: 0.9
+    beta2: 0.98
+    eps: 1.0e-8
+    lr_scheduler_type: constant
+    gradient_clipping: 1.0
+    warmup_steps_proportion: 0.0
+    warmup_steps: null
+  temperature: ${gconfig.temperature}
+  eps_clip: 0.2
+  eps_clip_higher: 0.2
+  reward_scaling: 1.0
+  reward_bias: 0.0
+  kl_ctl: 0.0
+  ppo_n_minibatches: 1
+  loss_reduction: token_mean
+  recompute_logprob: true
+  use_decoupled_loss: true
+  rejection_sampling:
+    level: token
+    action: mask
+    metric: ratio
+    upper: 5.0
+    lower: null
+  reward_norm: null
+  adv_norm:
+    mean_level: batch
+    std_level: batch
+    mean_leave1out: false
+    std_unbiased: true
+    eps: 1.0e-8
+  weight_update_mode: xccl
+  max_new_tokens: ${gconfig.max_new_tokens}
+  discount: 1.0
+  gae_lambda: 1.0
+  gae_lambda_kwargs: {}
+  critic_gae_lambda: 1.0
+  use_direct_dis_loss: false
+  scheduling_spec:
+    - task_type: worker
+      port_count: 2
+      gpu: 1
+      cpu: 2
+      mem: 64
+      cmd: python3 -m areal.infra.rpc.rpc_server
+      env_vars:
+        PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+
+critic:
+  per_episode_microbatching: false
+  backend: ${actor.backend}
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  path: ${oc.env:COLBENCH_CRITIC_PATH,${actor.path}}
+  is_critic: true
+  freeze_critic_attention: false
+  value_contract: null
+  init_from_scratch: false
+  offload: false
+  dtype: ${actor.dtype}
+  optimizer_dtype: ${actor.optimizer_dtype}
+  grad_reduce_dtype: ${actor.grad_reduce_dtype}
+  attn_impl: ${actor.attn_impl}
+  disable_dropout: true
+  gradient_checkpointing: true
+  ppo_n_minibatches: 1
+  loss_reduction: token_mean
+  eps_clip: 0.5
+  mb_spec:
+    n_mbs: 1
+    max_tokens_per_mb: 20480
+    packing_algorithm: ffd
+  fsdp:
+    offload_params: false
+    per_layer_optim_step: false
+  optimizer:
+    type: adam
+    lr: 1.0e-05
+    weight_decay: 0.01
+    beta1: 0.9
+    beta2: 0.999
+    eps: 1.0e-8
+    lr_scheduler_type: constant
+    gradient_clipping: 1.0
+    warmup_steps_proportion: 0.015
+    warmup_steps: null
+  scheduling_strategy:
+    type: colocation
+    target: actor
+  scheduling_spec: ${actor.scheduling_spec}
+
+ref: null
+teacher: null
+
+sglang:
+  attention_backend: flashinfer
+  model_path: ${actor.path}
+  random_seed: ${seed}
+  skip_tokenizer_init: true
+  dtype: ${actor.dtype}
+  max_running_requests: 96
+  context_length: 16384
+  mem_fraction_static: 0.75
+  disable_cuda_graph: false
+  disable_overlap_schedule: false
+  disable_radix_cache: false
+  chunked_prefill_size: -1
+  log_level: info
+  decode_log_interval: 50
+
+vllm:
+  model: ${actor.path}
+  seed: ${seed}
+  skip_tokenizer_init: false
+  dtype: ${actor.dtype}
+  max_model_len: 16384
+  gpu_memory_utilization: 0.75
+
+econfig:
+  train_file: ${oc.env:COLBENCH_TRAIN_FILE,/root/phai-data/lgx/datasets/colbench/backend_tasks/train.jsonl}
+  test_file: ${oc.env:COLBENCH_TEST_FILE,/root/phai-data/lgx/datasets/colbench/backend_tasks/test.jsonl}
+  num_train_tasks: 10000
+  num_eval_tasks: 1000
+  reward_mode: pass_frac
+  prompt_format: chat
+  max_steps: 10
+  max_completion_tokens: 1024
+  context_window_tokens: 16384
+  enable_thinking: false
+  human_response_char_limit: 400
+  unit_test_timeout: 5.0
+  user_llm: ${oc.env:COLBENCH_USER_LLM,openai/Qwen/Qwen3.8-27B-FP8}
+  user_llm_base_url: ${oc.env:COLBENCH_USER_LLM_BASE_URL,http://127.0.0.1:23000/v1}
+  user_llm_api_key_env: ${oc.env:COLBENCH_USER_KEY_NAME,TAU2_LOCAL_USER_API_KEY}
+  user_llm_args:
+    temperature: 0.0
+    top_p: 1.0
+    max_tokens: 256
+    extra_body:
+      chat_template_kwargs:
+        enable_thinking: false
+  user_pool: []
+  user_sampling: stratified
+  user_llm_num_retries: 4
+  user_llm_request_timeout: 120.0
+
+train_dataset:
+  scheduling_spec: null
+  batch_size: 128
+  shuffle: true
+  pin_memory: true
+  num_workers: 0
+  path: colbench/train
+  split: train
+  type: rl
+  max_length: 16384
+  drop_last: true
+
+valid_dataset:
+  scheduling_spec: null
+  batch_size: 128
+  shuffle: false
+  pin_memory: true
+  num_workers: 0
+  path: colbench/test
+  split: test
+  type: rl
+  max_length: 16384
+  drop_last: false
+
+saver:
+  mode: sync
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  fileroot: ${cluster.fileroot}
+  freq_epochs: null
+  freq_steps: 10
+  freq_secs: null
+
+recover:
+  mode: auto
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  fileroot: ${cluster.fileroot}
+  freq_epochs: null
+  freq_steps: 10
+  freq_secs: null
+  no_save_optim: true
+
+evaluator:
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  fileroot: ${cluster.fileroot}
+  freq_epochs: null
+  freq_steps: 10
+  freq_secs: null
+  eval_before_train: false
+
+stats_logger:
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  fileroot: ${cluster.fileroot}
+  wandb:
+    mode: ${oc.env:COLBENCH_WANDB_MODE,offline}
+    entity: ${oc.env:COLBENCH_WANDB_ENTITY,null}
+    project: ${oc.env:COLBENCH_WANDB_PROJECT,areal-colbench-user-aware-ppo}
+    tags: [colbench-backend, ppo, qwen3-4b-instruct]
+  swanlab: {mode: disabled}
+  trackio: {mode: disabled}
+
+perf_tracer:
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  fileroot: ${cluster.fileroot}
+  enabled: true
+  save_interval: 10
+  profile_steps: [0, 1]
+  session_tracer: {enabled: false, flush_threshold: 32}

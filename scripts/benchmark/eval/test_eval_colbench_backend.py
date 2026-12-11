@@ -83,6 +83,17 @@ def test_plan_colbench_layout_3gpu_2gpu_and_1gpu_serial():
         "gemma-4-12b",
     }
 
+    l1_unseen5 = cb.plan_colbench_layout("unseen5", [0])
+    assert l1_unseen5["serial_1gpu"] is True
+    assert set(l1_unseen5["serial_user_budgets"]) == {
+        "ministral-3-3b",
+        "gemma-4-e4b",
+        "glm-4.7-flash",
+        "glm-4.6v-flash",
+        "gemma-4-12b",
+    }
+    assert "gpt-oss-20b" not in l1_unseen5["serial_user_budgets"]
+
     with pytest.raises(ValueError, match=">=3 GPUs"):
         cb.plan_colbench_layout("unseen", [0, 1])
 
@@ -133,3 +144,146 @@ def test_summarize_records_and_write_summary(tmp_path):
     txt = sp.read_text()
     assert "0.5000" in txt
     assert "2.50x" in txt
+
+
+def test_prompt_format_chat_vs_legacy_in_run_single_episode(monkeypatch):
+    captured_agent_calls: list[list[dict[str, str]]] = []
+
+    def fake_chat_complete(base_url, model_name, messages, **kwargs):
+        _ = (model_name, kwargs)
+        if "agent" in base_url:
+            captured_agent_calls.append(messages)
+            if len(captured_agent_calls) in (1, 3):
+                return "What constant should solve(x) add?", 50, 12
+            return (
+                "I WANT TO ANSWER:\n```python\ndef solve(x):\n    return x + 3\n```",
+                80,
+                20,
+            )
+        return "Add 3 to x.", 40, 8
+
+    monkeypatch.setattr(cb, "_chat_complete", fake_chat_complete)
+    task = {
+        "problem_description": "Implement solve(x).",
+        "ground_truth": "def solve(x):\n    return x + 3\n",
+        "test_cases": {"t1": "solve(4)"},
+    }
+
+    rec_chat = cb.run_single_episode(
+        0,
+        task,
+        agent_url="http://agent",
+        agent_model="policy",
+        user_url="http://user",
+        user_model="sim",
+        user_api_key="EMPTY",
+        user_disable_thinking=True,
+        prompt_format="chat",
+    )
+    assert rec_chat["strict_pass"] == 1.0
+    assert rec_chat["prompt_format"] == "chat"
+    assert [m["role"] for m in captured_agent_calls[0]] == ["system", "user"]
+    assert [m["role"] for m in captured_agent_calls[1]] == [
+        "system",
+        "user",
+        "assistant",
+        "user",
+    ]
+    assert "{dialogue_history}" not in captured_agent_calls[1][0]["content"]
+
+    rec_legacy = cb.run_single_episode(
+        0,
+        task,
+        agent_url="http://agent",
+        agent_model="policy",
+        user_url="http://user",
+        user_model="sim",
+        user_api_key="EMPTY",
+        user_disable_thinking=True,
+        prompt_format="legacy",
+    )
+    assert rec_legacy["strict_pass"] == 1.0
+    assert rec_legacy["prompt_format"] == "legacy"
+    assert [m["role"] for m in captured_agent_calls[3]] == ["user"]
+    assert (
+        "Complete only the immediate agent response"
+        in captured_agent_calls[3][0]["content"]
+    )
+
+
+def test_resolve_colbench_checkpoints_discovers_steps_best_latest_and_explicit(
+    tmp_path,
+):
+    arm = "colbench-m1-uacritic-userseq128-w20mem"
+    arm_root = tmp_path / "colbench-user-aware-ppo" / arm
+    def_root = (
+        arm_root / "checkpoints" / "root" / "colbench-user-aware-ppo" / arm / "default"
+    )
+    s20 = def_root / "epoch0epochstep19globalstep19"
+    s160 = def_root / "epoch2epochstep3globalstep159"
+    for d in (s20, s160):
+        d.mkdir(parents=True)
+        (d / "config.json").write_text("{}", encoding="utf-8")
+
+    ev_dir = arm_root / "evidence" / "online-eval"
+    ev_dir.mkdir(parents=True)
+    (ev_dir / "globalstep00019.json").write_text(
+        json.dumps(
+            {
+                "status": "completed",
+                "step_num": 20,
+                "checkpoint_name": s20.name,
+                "metrics": {"eval/reward_mean": 0.62},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (ev_dir / "globalstep00159.json").write_text(
+        json.dumps(
+            {
+                "status": "completed",
+                "step_num": 160,
+                "checkpoint_name": s160.name,
+                "metrics": {"eval/reward_mean": 0.58},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    ext_ckpt = tmp_path / "restored_step80"
+    ext_ckpt.mkdir()
+    (ext_ckpt / "config.json").write_text("{}", encoding="utf-8")
+
+    resolved = cb.resolve_colbench_checkpoints(
+        [
+            f"{arm}-step20",
+            f"{arm}-best",
+            f"{arm}-latest",
+            f"custom-step80={ext_ckpt}",
+        ],
+        ppo_runs_root=tmp_path,
+    )
+    assert [r["name"] for r in resolved] == [
+        f"{arm}-step20",
+        f"{arm}-best",
+        f"{arm}-latest",
+        "custom-step80",
+    ]
+    assert resolved[1]["sglang_model"] == str(s20)
+    assert resolved[2]["sglang_model"] == str(s160)
+    assert resolved[3]["sglang_model"] == str(ext_ckpt.resolve())
+
+    # Verify deduplication when best == latest (or step20 == best) AND archived Google Drive breadcrumb resolution
+    bc_step80 = def_root / ".ARCHIVED_epoch1epochstep1globalstep79.txt"
+    bc_step80.write_text("Archived on Drive", encoding="utf-8")
+
+    res_with_arch = cb.resolve_colbench_checkpoints(
+        [f"{arm}-step20", f"{arm}-best", f"{arm}-step80"],
+        ppo_runs_root=tmp_path,
+        auto_restore_gdrive=True,
+    )
+    uniq, aliases = cb.deduplicate_checkpoints(res_with_arch)
+    assert [u["name"] for u in uniq] == [f"{arm}-step20", f"{arm}-step80"]
+    assert aliases[f"{arm}-step20"] == [f"{arm}-best"]
+    assert uniq[1]["ephemeral_restore"] is True
+    assert uniq[1]["archived_rel_path"].endswith("epoch1epochstep1globalstep79")

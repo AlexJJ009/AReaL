@@ -1,0 +1,129 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Restore archived PPO Actor (`default/`) and/or Critic (`critic/`) checkpoints from
+# Google Drive (`gdrive:research/multi-user-ppo/runs`) back to GPFS, verify via
+# `rclone check` + archived SHA256 checksums, and clear `.ARCHIVED_*.txt` breadcrumbs.
+#
+# Usage:
+#   ppo_gdrive_restore.sh --list
+#   ppo_gdrive_restore.sh <rel_path_under_ppo_runs>
+#   ppo_gdrive_restore.sh --arm <study/arm> --step <step_num> [--with-critic]
+set -euo pipefail
+
+GD_BIN="${GD_BIN:-}"
+if [[ -z "${GD_BIN}" ]]; then
+  if [[ -x "/usr/local/bin/gd" ]]; then
+    GD_BIN="/usr/local/bin/gd"
+  elif [[ -x "${HOME}/.local/bin/gd" ]]; then
+    GD_BIN="${HOME}/.local/bin/gd"
+  else
+    GD_BIN="gd"
+  fi
+fi
+
+GPFS_ROOT="${GPFS_ROOT:-/mnt/shared-storage-gpfs2/gpfs2-agent-sle/phai-labs}"
+LOCAL_ROOT="${LOCAL_ROOT:-${GPFS_ROOT}/lgx/ppo-runs}"
+REMOTE_ROOT="${REMOTE_ROOT:-research/multi-user-ppo/runs}"
+STATE_DIR="${STATE_DIR:-${LOCAL_ROOT%/}/_gdrive_archive}"
+
+restore_one_rel() {
+  local rel="${1#/}"
+  local dst="${LOCAL_ROOT%/}/${rel}"
+  local src="${REMOTE_ROOT%/}/${rel}"
+  local parent
+  parent="$(dirname "${dst}")"
+  local step_name
+  step_name="$(basename "${dst}")"
+  local breadcrumb="${parent}/.ARCHIVED_${step_name}.txt"
+  local safe_id
+  safe_id="$(echo "${rel}" | tr '/' '__')"
+
+  mkdir -p "${dst}"
+  echo "[$(date -Is)] Downloading gdrive:${src} -> ${dst}"
+  "${GD_BIN}" get "${src}" "${dst}" --stats 30s --stats-one-line --progress=false
+
+  echo "[$(date -Is)] Verifying via rclone check (size + Drive MD5)"
+  "${GD_BIN}" rclone check "${dst}" "gdrive:${src}" --one-way --checkers 8
+
+  local sha_file="${STATE_DIR}/checksums/${safe_id}.sha256"
+  if [[ ! -f "${sha_file}" ]]; then
+    mkdir -p "${STATE_DIR}/checksums"
+    "${GD_BIN}" get "${REMOTE_ROOT}/_manifests/checksums/${safe_id}.sha256" "${STATE_DIR}/checksums" --progress=false --stats=0 || true
+  fi
+  if [[ -f "${sha_file}" ]]; then
+    echo "[$(date -Is)] Verifying SHA256SUMS"
+    (cd "${dst}" && sha256sum -c "${sha_file}")
+  fi
+
+  rm -f -- "${breadcrumb}"
+  echo "[$(date -Is)] RESTORED OK: ${dst}"
+}
+
+if [[ $# -lt 1 || "${1:-}" == "--list" ]]; then
+  if [[ -f "${STATE_DIR}/moved.tsv" ]]; then
+    cat "${STATE_DIR}/moved.tsv"
+  else
+    "${GD_BIN}" rclone cat "gdrive:${REMOTE_ROOT}/_manifests/moved.tsv"
+  fi
+  exit 0
+fi
+
+if [[ "${1:-}" == "--arm" ]]; then
+  ARM_REL=""
+  STEP_NUM=""
+  WITH_CRITIC=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --arm)
+        ARM_REL="${2#/}"
+        shift 2
+        ;;
+      --step)
+        STEP_NUM="$2"
+        shift 2
+        ;;
+      --with-critic)
+        WITH_CRITIC=1
+        shift
+        ;;
+      *)
+        echo "Unknown arg: $1" >&2
+        exit 2
+        ;;
+    esac
+  done
+  if [[ -z "${ARM_REL}" || -z "${STEP_NUM}" ]]; then
+    echo "Usage: $0 --arm <study/arm> --step <step_num> [--with-critic]" >&2
+    exit 2
+  fi
+  GLOBAL_STEP=$(( STEP_NUM - 1 ))
+  ROLES=("default")
+  if [[ "${WITH_CRITIC}" -eq 1 ]]; then
+    ROLES+=("critic")
+  fi
+  ARM_DIR="${LOCAL_ROOT%/}/${ARM_REL}"
+  FOUND_ANY=0
+  for role in "${ROLES[@]}"; do
+    while IFS= read -r bc; do
+      [[ -n "${bc}" ]] || continue
+      cname="${bc##*/.ARCHIVED_}"
+      cname="${cname%.txt}"
+      parent_dir="$(dirname "${bc}")"
+      rel_dir="${parent_dir#"${LOCAL_ROOT%/}/"}/${cname}"
+      restore_one_rel "${rel_dir}"
+      FOUND_ANY=1
+    done < <(find "${ARM_DIR}/checkpoints" -type f -path "*/${role}/.ARCHIVED_*globalstep${GLOBAL_STEP}.txt" 2>/dev/null)
+  done
+  if [[ "${FOUND_ANY}" -eq 0 ]]; then
+    echo "No archived breadcrumb found for arm=${ARM_REL} step=${STEP_NUM} (globalstep${GLOBAL_STEP})" >&2
+    exit 1
+  fi
+  exit 0
+fi
+
+if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+  sed -n '2,10p' "$0"
+  exit 0
+fi
+
+restore_one_rel "$1"

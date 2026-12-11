@@ -1,0 +1,286 @@
+# SPDX-License-Identifier: Apache-2.0
+"""End-to-end tests for checkpoint staging, failure gates, Google Drive offload, and restore."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+from pathlib import Path
+
+
+def _write_fake_gd(bin_path: Path, cloud_root: Path) -> None:
+    """Create a local filesystem-backed mock `gd` binary supporting put/get/rclone check."""
+    script = f"""#!/usr/bin/env python3
+import os, shutil, sys
+from pathlib import Path
+
+CLOUD = Path({str(cloud_root)!r})
+args = sys.argv[1:]
+cmd = args[0]
+
+def strip_flags(items):
+    out = []
+    i = 0
+    while i < len(items):
+        tok = items[i]
+        if tok in ("--drive-chunk-size", "--transfers", "--stats", "--checkers"):
+            i += 2
+        elif tok.startswith("--"):
+            i += 1
+        else:
+            out.append(tok)
+            i += 1
+    return out
+
+if cmd == "put":
+    pos = strip_flags(args[1:])
+    src = Path(pos[0])
+    dst_rel = pos[1].lstrip("/")
+    dst = CLOUD / dst_rel
+    if src.is_dir():
+        if dst.exists():
+            shutil.rmtree(dst)
+        shutil.copytree(src, dst)
+    else:
+        dst.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst / src.name)
+    sys.exit(0)
+
+if cmd == "get":
+    pos = strip_flags(args[1:])
+    src_rel = pos[0].lstrip("/")
+    dst = Path(pos[1])
+    src = CLOUD / src_rel
+    if not src.exists():
+        sys.exit(1)
+    if src.is_dir():
+        dst.mkdir(parents=True, exist_ok=True)
+        for item in src.rglob("*"):
+            rel = item.relative_to(src)
+            target = dst / rel
+            if item.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(item, target)
+    else:
+        dst.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst / src.name)
+    sys.exit(0)
+
+if cmd == "rclone":
+    sub = args[1]
+    if sub == "check":
+        if os.environ.get("FAKE_GD_FAIL_CHECK") == "1":
+            print("Simulated rclone check mismatch!", file=sys.stderr)
+            sys.exit(1)
+        pos = strip_flags(args[2:])
+        local_dir = Path(pos[0])
+        remote_spec = pos[1].split("gdrive:", 1)[-1].lstrip("/")
+        remote_dir = CLOUD / remote_spec
+        if not remote_dir.is_dir():
+            sys.exit(1)
+        for f in local_dir.rglob("*"):
+            if f.is_file():
+                rf = remote_dir / f.relative_to(local_dir)
+                if not rf.is_file() or rf.read_bytes() != f.read_bytes():
+                    sys.exit(1)
+        sys.exit(0)
+    if sub == "cat":
+        remote_spec = args[2].split("gdrive:", 1)[-1].lstrip("/")
+        sys.stdout.write((CLOUD / remote_spec).read_text(encoding="utf-8"))
+        sys.exit(0)
+
+sys.exit(2)
+"""
+    bin_path.write_text(script, encoding="utf-8")
+    bin_path.chmod(0o755)
+
+
+def _make_ckpt(
+    engine_dir: Path, name: str, payload: str, *, complete: bool = True
+) -> Path:
+    cdir = engine_dir / name
+    cdir.mkdir(parents=True, exist_ok=True)
+    (cdir / "model.safetensors").write_text(payload, encoding="utf-8")
+    if complete:
+        (cdir / "config.json").write_text(
+            '{"architectures": ["Qwen3"]}', encoding="utf-8"
+        )
+    return cdir
+
+
+def _write_eval_json(ev_dir: Path, gs: int, cname: str, score: float) -> None:
+    ev_dir.mkdir(parents=True, exist_ok=True)
+    (ev_dir / f"globalstep{gs:05d}.json").write_text(
+        json.dumps(
+            {
+                "status": "completed",
+                "global_step": gs,
+                "step_num": gs + 1,
+                "checkpoint_name": cname,
+                "metrics": {
+                    "eval/reward_mean": score,
+                    "eval/pass_frac": score,
+                    "eval/strict_pass": round(score - 0.1, 4),
+                    "train/reward_mean": round(score - 0.05, 4),
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def test_checkpoint_staging_eval_gate_failure_guard_and_restore_roundtrip(
+    tmp_path: Path,
+):
+    repo_root = Path(__file__).resolve().parents[1]
+    sweeper = repo_root / "scripts/ailab/checkpoint_stage_sweeper.sh"
+    daemon = repo_root / "scripts/ailab/ppo_gdrive_stage_daemon.sh"
+    restore = repo_root / "scripts/ailab/ppo_gdrive_restore.sh"
+
+    ppo_runs = tmp_path / "ppo-runs"
+    staging = ppo_runs / "_gdrive_staging"
+    state_dir = ppo_runs / "_gdrive_archive"
+    cloud = tmp_path / "fake_gdrive_cloud"
+    fake_gd = tmp_path / "gd"
+    _write_fake_gd(fake_gd, cloud)
+
+    study = "colbench-user-aware-ppo"
+    arm = "colbench-m1-uacritic-userseq128-w20mem"
+    run_root = ppo_runs / study / arm
+    default_dir = run_root / "checkpoints" / "user" / study / arm / "default"
+    critic_dir = run_root / "checkpoints" / "user" / study / arm / "critic"
+    ev_dir = run_root / "evidence" / "online-eval"
+
+    c10 = "epoch0epochstep9globalstep9"
+    c20 = "epoch0epochstep19globalstep19"  # BEST (0.65)
+    c30 = "epoch0epochstep29globalstep29"  # LATEST (0.60)
+    c40_incomplete = "epoch0epochstep39globalstep39"  # Missing config.json!
+
+    for role_dir, tag in ((default_dir, "actor"), (critic_dir, "critic")):
+        _make_ckpt(role_dir, c10, f"{tag}-step10")
+        _make_ckpt(role_dir, c20, f"{tag}-step20-best")
+        _make_ckpt(role_dir, c30, f"{tag}-step30-latest")
+        _make_ckpt(role_dir, c40_incomplete, f"{tag}-writing", complete=False)
+
+    # Write eval evidence ONLY for step 20 and step 30 first (step 10 eval NOT finished!).
+    _write_eval_json(ev_dir, 19, c20, 0.65)
+    _write_eval_json(ev_dir, 29, c30, 0.60)
+
+    common_env = {
+        **os.environ,
+        "GD_BIN": str(fake_gd),
+        "PPO_RUNS_ROOT": str(ppo_runs),
+        "LOCAL_ROOT": str(ppo_runs),
+        "STAGING_ROOT": str(staging),
+        "STATE_DIR": str(state_dir),
+        "REMOTE_ROOT": "research/multi-user-ppo/runs",
+        "RESTORE_CMD_PATH": str(restore),
+        "CHECKPOINT_KEEP": "2",
+        "CHECKPOINT_KEEP_MODE": "best_latest",
+        "BEST_METRIC": "eval/reward_mean",
+    }
+
+    # --- Guard Check 1: Un-evaluated step 10 and incomplete step 40 MUST NOT be staged! ---
+    subprocess.run(
+        ["bash", str(sweeper), "sweep-once", str(run_root)],
+        env=common_env,
+        check=True,
+    )
+    assert (default_dir / c10).is_dir(), (
+        "Online-eval gate failed: moved step 10 before eval JSON!"
+    )
+    assert (critic_dir / c10).is_dir()
+    assert (default_dir / c40_incomplete).is_dir(), (
+        "Touched incomplete checkpoint without config.json!"
+    )
+
+    # Remove incomplete c40 and complete step 10's online eval JSON -> now step 10 must stage,
+    # while step 20 (BEST=0.65) and step 30 (LATEST=0.60) stay on GPFS!
+    for role_dir in (default_dir, critic_dir):
+        for p in (role_dir / c40_incomplete).iterdir():
+            p.unlink()
+        (role_dir / c40_incomplete).rmdir()
+    _write_eval_json(ev_dir, 9, c10, 0.48)
+
+    subprocess.run(
+        ["bash", str(sweeper), "sweep-once", str(run_root)],
+        env=common_env,
+        check=True,
+    )
+    assert not (default_dir / c10).exists()
+    assert not (critic_dir / c10).exists()
+    assert (default_dir / c20).is_dir() and (critic_dir / c20).is_dir()
+    assert (default_dir / c30).is_dir() and (critic_dir / c30).is_dir()
+
+    staged_def_10 = (
+        staging / study / arm / "checkpoints" / "user" / study / arm / "default" / c10
+    )
+    staged_cri_10 = (
+        staging / study / arm / "checkpoints" / "user" / study / arm / "critic" / c10
+    )
+    assert staged_def_10.is_dir() and staged_cri_10.is_dir()
+
+    # --- Guard Check 2: Simulated rclone check failure MUST refuse local deletion! ---
+    fail_res = subprocess.run(
+        ["bash", str(daemon), "--once"],
+        env={**common_env, "FAKE_GD_FAIL_CHECK": "1"},
+        check=False,
+    )
+    assert fail_res.returncode != 0
+    assert staged_def_10.is_dir(), (
+        "Daemon deleted staged Actor ckpt despite failed rclone check!"
+    )
+    assert staged_cri_10.is_dir(), (
+        "Daemon deleted staged Critic ckpt despite failed rclone check!"
+    )
+
+    # --- Normal Pass + Finalize: Uploads staged step 10 AND backs up in-place best/latest ---
+    subprocess.run(
+        ["bash", str(sweeper), "finalize", str(run_root)],
+        env=common_env,
+        check=True,
+    )
+    subprocess.run(
+        ["bash", str(daemon), "--once"],
+        env=common_env,
+        check=True,
+    )
+
+    # Staged step 10 is freed from GPFS and replaced by .ARCHIVED breadcrumbs;
+    # best (step 20) & latest (step 30) remain on GPFS AND exist in cloud!
+    assert not staged_def_10.exists() and not staged_cri_10.exists()
+    assert (default_dir / f".ARCHIVED_{c10}.txt").is_file()
+    assert (critic_dir / f".ARCHIVED_{c10}.txt").is_file()
+    assert (default_dir / c20).is_dir() and (default_dir / c30).is_dir()
+    assert (critic_dir / c20).is_dir() and (critic_dir / c30).is_dir()
+
+    readme = (run_root / "README.md").read_text(encoding="utf-8")
+    assert "BEST" in readme and "LATEST" in readme
+    assert "ON_GDRIVE" in readme and "ON_GPFS+GDRIVE" in readme
+    assert "0.6500" in readme
+
+    # --- Restore Round-Trip: Restore both Actor & Critic for step 10 from Drive ---
+    subprocess.run(
+        [
+            "bash",
+            str(restore),
+            "--arm",
+            f"{study}/{arm}",
+            "--step",
+            "10",
+            "--with-critic",
+        ],
+        env=common_env,
+        check=True,
+    )
+    assert (default_dir / c10 / "model.safetensors").read_text(
+        encoding="utf-8"
+    ) == "actor-step10"
+    assert (critic_dir / c10 / "model.safetensors").read_text(
+        encoding="utf-8"
+    ) == "critic-step10"
+    assert not (default_dir / f".ARCHIVED_{c10}.txt").exists()
+    assert not (critic_dir / f".ARCHIVED_{c10}.txt").exists()

@@ -1,0 +1,313 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Submit 4-GPU H200 ColBench-Backend Online PPO / UA-PPO RJobs at priority=2.
+#
+# Physical 4-GPU layout inside each pod (no --privileged by default so TWO 4-GPU P2 jobs
+# can run side-by-side in parallel on a single 8xH200 node over the weekend!):
+#   GPU 0 (FREE_ARR[0])       : 3 Qwen user simulators (:23000/:23001/:23002) +
+#                               dedicated Async Eval Policy SGLang server (:30090, mem=0.16)
+#                               -> evaluates ALL 3 Seen users x 1,000 test tasks every 10 steps
+#                                  in the background with 0% pause on GPUs 1..3!
+#   GPU 1..3 (FREE_ARR[1..3]) : AReaL 3-GPU PPO (1 SGLang rollout w/ L1 RadixCache +
+#                               2 colocated FSDP2 Actor/Critic)
+#
+# Modes:
+#   # Submit 3 independent P2 4-GPU RJobs (can run 2-at-a-time on 8xH200!):
+#   ./scripts/colbench/submit_colbench_4gpu_rjob.sh --submit-3jobs [--submit]
+#
+#   # Submit a single specific arm as its own P2 4-GPU RJob:
+#   ./scripts/colbench/submit_colbench_4gpu_rjob.sh --arm uacritic_userseq128 [--submit]
+#   ./scripts/colbench/submit_colbench_4gpu_rjob.sh --arm 3user_whiten [--submit]
+#   ./scripts/colbench/submit_colbench_4gpu_rjob.sh --arm 1user_whiten [--submit]
+#
+#   # Or pack all 3 arms sequentially into one 4-GPU RJob (default --arm all):
+#   ./scripts/colbench/submit_colbench_4gpu_rjob.sh [--arm all] [--submit]
+#
+# Default mode runs `rjob submit --dry-run True`; pass `--submit` only after user approval.
+set -euo pipefail
+
+DO_SUBMIT=0
+TARGET_ARM="all"
+SUBMIT_3JOBS=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --submit)
+      DO_SUBMIT=1
+      shift
+      ;;
+    --dry-run)
+      DO_SUBMIT=0
+      shift
+      ;;
+    --arm)
+      TARGET_ARM="$2"
+      shift 2
+      ;;
+    --submit-3jobs)
+      SUBMIT_3JOBS=1
+      shift
+      ;;
+    *)
+      echo "Usage: $0 [--arm all|1user_whiten|uacritic_userseq128|3user_whiten|warmup] [--submit-3jobs] [--dry-run|--submit]" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [[ "${SUBMIT_3JOBS}" -eq 1 ]]; then
+  SUB_FLAG="--dry-run"
+  if [[ "${DO_SUBMIT}" -eq 1 ]]; then
+    SUB_FLAG="--submit"
+  fi
+  for arm_choice in uacritic_userseq128 3user_whiten 1user_whiten; do
+    echo ">>> Dispatching independent P2 4-GPU RJob for arm=${arm_choice} (${SUB_FLAG}) <<<"
+    bash "$0" --arm "${arm_choice}" "${SUB_FLAG}"
+  done
+  exit 0
+fi
+
+PRIORITY="${PRIORITY:-2}"
+NODE_TAG="${NODE_TAG:-}"
+NUM_CPUS="${NUM_CPUS:-32}"
+MEM_MIB="${MEM_MIB:-393216}"
+PRIVILEGED="${PRIVILEGED:-auto}"
+if [[ "${PRIVILEGED}" == "auto" ]]; then
+  if [[ "${NODE_TAG}" == *0111* ]]; then
+    PRIVILEGED=1
+  else
+    PRIVILEGED=0
+  fi
+fi
+
+WARMUP_STEPS="${WARMUP_STEPS:-20}"
+TRAIN_STEPS="${TRAIN_STEPS:-160}"
+TRAIN_EPOCHS="${TRAIN_EPOCHS:-3}"
+REWARD_MODE="${REWARD_MODE:-pass_frac}"
+USER_SEQ_MIN_TOKENS="${USER_SEQ_MIN_TOKENS:-128}"
+GRAD_COS_FREQ="${GRAD_COS_FREQ:-10}"
+CHECKPOINT_EVERY="${CHECKPOINT_EVERY:-10}"
+CHECKPOINT_KEEP="${CHECKPOINT_KEEP:-2}"
+MIN_FREE_GIB="${MIN_FREE_GIB:-45}"
+
+WARMUP_ARM="${WARMUP_ARM:-warmup-uacritic-3user-colbench-s${WARMUP_STEPS}}"
+ARM_1USER="${ARM_1USER:-colbench-base-1user-27b-whiten}"
+ARM_UASEQ="${ARM_UASEQ:-colbench-m1-uacritic-userseq${USER_SEQ_MIN_TOKENS}-w${WARMUP_STEPS}mem}"
+ARM_3USER="${ARM_3USER:-colbench-base-3user-whiten}"
+
+RUN_WARMUP_ONLY=0
+case "${TARGET_ARM}" in
+  all)
+    RUN_1USER_WHITEN="${RUN_1USER_WHITEN:-1}"
+    RUN_UACRITIC_USERSEQ="${RUN_UACRITIC_USERSEQ:-1}"
+    RUN_3USER_WHITEN="${RUN_3USER_WHITEN:-1}"
+    DEFAULT_JOB_NAME="lgx-colbench-ppo-suite-4gpu"
+    ;;
+  uacritic_userseq128|user_seq)
+    RUN_1USER_WHITEN=0
+    RUN_UACRITIC_USERSEQ=1
+    RUN_3USER_WHITEN=0
+    DEFAULT_JOB_NAME="lgx-colbench-uacritic-4gpu"
+    ;;
+  3user_whiten)
+    RUN_1USER_WHITEN=0
+    RUN_UACRITIC_USERSEQ=0
+    RUN_3USER_WHITEN=1
+    DEFAULT_JOB_NAME="lgx-colbench-3user-whiten-4gpu"
+    ;;
+  1user_whiten)
+    RUN_1USER_WHITEN=1
+    RUN_UACRITIC_USERSEQ=0
+    RUN_3USER_WHITEN=0
+    DEFAULT_JOB_NAME="lgx-colbench-1user-whiten-4gpu"
+    ;;
+  warmup)
+    RUN_WARMUP_ONLY=1
+    RUN_1USER_WHITEN=0
+    RUN_UACRITIC_USERSEQ=0
+    RUN_3USER_WHITEN=0
+    DEFAULT_JOB_NAME="lgx-colbench-warmup-4gpu"
+    ;;
+  *)
+    echo "Unknown --arm '${TARGET_ARM}' (expected all|1user_whiten|uacritic_userseq128|3user_whiten|warmup)" >&2
+    exit 2
+    ;;
+esac
+
+JOB_NAME="${JOB_NAME:-${DEFAULT_JOB_NAME}}"
+
+POD_CMD=$(cat <<EOF
+set -euo pipefail
+ln -sfn /mnt/shared-storage-gpfs2/gpfs2-agent-sle/phai-labs /root/phai-data
+ln -sfn /root/phai-data/root-config/phai-dev /root/phai-dev
+mkdir -p /root/.local/share/uv
+ln -sfn /root/phai-data/lgx/.uv-python /root/.local/share/uv/python
+D=/root/phai-data/lgx
+REPO=\$D/Areal
+if [[ -f \$D/bin/lib.sh ]]; then source \$D/bin/lib.sh; fi
+unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy || true
+export LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu:\${LD_LIBRARY_PATH:-}
+export CUDA_DEVICE_ORDER=PCI_BUS_ID
+export AREAL_PORT_RANGE=10000:29999
+export PYTHONPATH=\$REPO
+export SGLANG_GATEWAY_PY=/root/phai-dev/bin/sglang-serve/gateway.py
+export SGLANG_API_KEY_FILE=/root/phai-dev/home/.config/phai-keys/sglang-gateway.key
+cd \$REPO
+
+cleanup_users() {
+  bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" stop all || true
+}
+trap cleanup_users EXIT INT TERM
+
+echo "=== [Precheck] Selecting 4 clean GPUs (<2048 MiB used) ==="
+FREE_GPUS_CSV=""
+for _g in \$(seq 1 13); do
+  _smi="\$(/usr/bin/nvidia-smi --query-gpu=index,memory.used,memory.total --format=csv,noheader,nounits 2>&1 || true)"
+  echo "[\$(date +%T)] nvidia-smi (\$_g/13):"
+  echo "\$_smi"
+  FREE_GPUS_CSV="\$(echo "\$_smi" | awk -F',' '{gsub(/ /,"",\$1); gsub(/ /,"",\$2); if(\$2+0 < 2048) printf "%s%s", (n++?",":""), \$1}')"
+  _nfree="\$(echo "\$FREE_GPUS_CSV" | awk -F',' '{print (\$0==""?0:NF)}')"
+  if (( _nfree >= 4 )); then
+    break
+  fi
+  if (( _g < 13 )); then
+    sleep 10
+  fi
+done
+IFS=',' read -r -a FREE_ARR <<< "\$FREE_GPUS_CSV"
+if (( \${#FREE_ARR[@]} < 4 )); then
+  echo "ERROR: Need 4 clean GPUs (<2048 MiB used), only found \${#FREE_ARR[@]} (\$FREE_GPUS_CSV)" >&2
+  exit 1
+fi
+export COLBENCH_USER_GPU="\${FREE_ARR[0]}"
+TRAIN_3_GPUS="\${FREE_ARR[1]},\${FREE_ARR[2]},\${FREE_ARR[3]}"
+echo "=== Selected 4 GPUs: gpu0_users_and_async_eval=\$COLBENCH_USER_GPU areal_3gpus=\$TRAIN_3_GPUS ==="
+
+echo "=== [Precheck] GPFS disk space ==="
+df -h /root/phai-data
+_avail_gib="\$(df -BG --output=avail /root/phai-data | tail -n 1 | tr -dc '0-9')"
+if [[ "\$_avail_gib" =~ ^[0-9]+$ ]] && (( _avail_gib < $MIN_FREE_GIB )); then
+  echo "ERROR: GPFS /root/phai-data only has \${_avail_gib} GiB free (< ${MIN_FREE_GIB} GiB required)." >&2
+  exit 1
+fi
+
+echo "=== [0] Booting 3 Qwen users + Dedicated Async Eval Policy Server on GPU \$COLBENCH_USER_GPU ==="
+bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" start all
+bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" smoke all
+
+STUDY_ROOT="\$D/ppo-runs/colbench-user-aware-ppo"
+mkdir -p "\$STUDY_ROOT"
+
+COMMON_ENV=(
+  CUDA_DEVICE_ORDER=PCI_BUS_ID
+  COLBENCH_PPO_ARTIFACT_ROOT="\$D/ppo-runs"
+  COLBENCH_STUDY_NAME=colbench-user-aware-ppo
+  COLBENCH_TRAIN_GPUS="\$TRAIN_3_GPUS"
+  COLBENCH_ASYNC_EVAL_URL=http://127.0.0.1:30090
+  WARMUP_STEPS="$WARMUP_STEPS"
+  TRAIN_STEPS="$TRAIN_STEPS"
+  TRAIN_EPOCHS="$TRAIN_EPOCHS"
+  REWARD_MODE="$REWARD_MODE"
+  USER_SEQ_MIN_TOKENS="$USER_SEQ_MIN_TOKENS"
+  GRAD_COS_FREQ="$GRAD_COS_FREQ"
+  CHECKPOINT_EVERY="$CHECKPOINT_EVERY"
+  CHECKPOINT_KEEP="$CHECKPOINT_KEEP"
+  WARMUP_ARM="$WARMUP_ARM"
+  ARM_1USER="$ARM_1USER"
+  ARM_UASEQ="$ARM_UASEQ"
+  ARM_3USER="$ARM_3USER"
+  STAGE_TO_GDRIVE=1
+)
+
+FINAL_GLOBALSTEP=\$(( TRAIN_STEPS - 1 ))
+
+if [[ "$RUN_WARMUP_ONLY" -eq 1 || "$RUN_UACRITIC_USERSEQ" -eq 1 ]]; then
+  WARMUP_MEM="\$STUDY_ROOT/$WARMUP_ARM/user_memory_state.json"
+  (
+    flock -x 9
+    if [[ -f "\$WARMUP_MEM" ]] && find "\$STUDY_ROOT/$WARMUP_ARM/checkpoints" -type d -path '*/critic/epoch*globalstep*' 2>/dev/null | grep -q .; then
+      echo "=== SKIP warmup ($WARMUP_ARM already complete) ==="
+    else
+      echo "=== Warmup: $WARMUP_ARM (${WARMUP_STEPS} pure critic + OnlineUserMemory steps) ==="
+      env "\${COMMON_ENV[@]}" bash "\$REPO/scripts/colbench/run_colbench_ppo.sh" warmup formal
+    fi
+  ) 9>"\$STUDY_ROOT/.lock-${WARMUP_ARM}"
+fi
+
+if [[ "$RUN_1USER_WHITEN" -eq 1 ]]; then
+  (
+    flock -n 9 || { echo "ERROR: Lock held for $ARM_1USER" >&2; exit 1; }
+    if find "\$STUDY_ROOT/$ARM_1USER/checkpoints" -type d -name "*globalstep\${FINAL_GLOBALSTEP}" 2>/dev/null | grep -q .; then
+      echo "=== SKIP $ARM_1USER (globalstep\${FINAL_GLOBALSTEP} already complete) ==="
+    else
+      echo "=== Arm 1 (1user_whiten): $ARM_1USER (${TRAIN_STEPS} steps + GPU0 async 3-user eval) ==="
+      env "\${COMMON_ENV[@]}" bash "\$REPO/scripts/colbench/run_colbench_ppo.sh" 1user_whiten formal
+    fi
+  ) 9>"\$STUDY_ROOT/.lock-${ARM_1USER}"
+fi
+
+if [[ "$RUN_UACRITIC_USERSEQ" -eq 1 ]]; then
+  (
+    flock -n 9 || { echo "ERROR: Lock held for $ARM_UASEQ" >&2; exit 1; }
+    if find "\$STUDY_ROOT/$ARM_UASEQ/checkpoints" -type d -name "*globalstep\${FINAL_GLOBALSTEP}" 2>/dev/null | grep -q .; then
+      echo "=== SKIP $ARM_UASEQ (globalstep\${FINAL_GLOBALSTEP} already complete) ==="
+    else
+      echo "=== Arm 2 (UA-PPO full): $ARM_UASEQ (${TRAIN_STEPS} steps + GPU0 async 3-user eval) ==="
+      env "\${COMMON_ENV[@]}" bash "\$REPO/scripts/colbench/run_colbench_ppo.sh" uacritic_userseq128 formal
+    fi
+  ) 9>"\$STUDY_ROOT/.lock-${ARM_UASEQ}"
+fi
+
+if [[ "$RUN_3USER_WHITEN" -eq 1 ]]; then
+  (
+    flock -n 9 || { echo "ERROR: Lock held for $ARM_3USER" >&2; exit 1; }
+    if find "\$STUDY_ROOT/$ARM_3USER/checkpoints" -type d -name "*globalstep\${FINAL_GLOBALSTEP}" 2>/dev/null | grep -q .; then
+      echo "=== SKIP $ARM_3USER (globalstep\${FINAL_GLOBALSTEP} already complete) ==="
+    else
+      echo "=== Arm 3 (3user_whiten): $ARM_3USER (${TRAIN_STEPS} steps + GPU0 async 3-user eval) ==="
+      env "\${COMMON_ENV[@]}" bash "\$REPO/scripts/colbench/run_colbench_ppo.sh" 3user_whiten formal
+    fi
+  ) 9>"\$STUDY_ROOT/.lock-${ARM_3USER}"
+fi
+
+echo "=== ColBench 4-GPU RJob ($JOB_NAME) finished cleanly ==="
+EOF
+)
+
+RJOB_ARGS=(
+  submit
+  --name "$JOB_NAME"
+  --namespace ailab-llmagent
+  --charged-group llmagent_sle_gpu
+  --private-machine group
+  --priority "$PRIORITY"
+  --gpu 4
+  --cpu "$NUM_CPUS"
+  --memory "$MEM_MIB"
+  -P 1
+  --enable-sshd
+  --share-host-shm True
+  --mount
+  gpfs://gpfs2/gpfs2-agent-sle/phai-labs:/mnt/shared-storage-gpfs2/gpfs2-agent-sle/phai-labs
+  gpfs://gpfs2/gpfs2-shared-public:/mnt/shared-storage-gpfs2/gpfs2-shared-public
+  --image registry.h.pjlab.org.cn/library/ml-base:22.04-pjlab
+)
+if [[ "$PRIVILEGED" -eq 1 ]]; then
+  RJOB_ARGS+=(--privileged true)
+fi
+if [[ -n "$NODE_TAG" ]]; then
+  RJOB_ARGS+=(--positive-tags "$NODE_TAG")
+fi
+
+if [[ "$DO_SUBMIT" -eq 0 ]]; then
+  RJOB_ARGS+=(--dry-run True)
+  echo "[DRY-RUN] rjob ${RJOB_ARGS[*]} -- bash -lc <POD_CMD>"
+else
+  echo "[SUBMIT] rjob ${RJOB_ARGS[*]} -- bash -lc <POD_CMD>"
+fi
+
+if [[ -f /etc/profile.d/ssh-init.sh ]]; then
+  # shellcheck disable=SC1091
+  source /etc/profile.d/ssh-init.sh
+fi
+exec rjob "${RJOB_ARGS[@]}" -- bash -lc "$POD_CMD"

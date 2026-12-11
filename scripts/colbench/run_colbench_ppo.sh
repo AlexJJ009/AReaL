@@ -1,0 +1,380 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Unified ColBench-Backend 4-GPU PPO / User-Aware PPO launcher.
+#
+# Presets (PRESET argument):
+#   warmup               20-step pure critic + OnlineUserMemory warmup on 3 Qwen users
+#   1user_whiten         Arm 1: Standard single-user PPO (27B user) with batch-whitened GAE
+#   uacritic_userseq128  Arm 2: Full UA-PPO on 3 Qwen users (warm-started from warmup)
+#   3user_whiten         Arm 3: Standard 3-user PPO with batch-whitened GAE
+#   uacritic_bal         Optional ablation: UA-Critic + user_bal (token-balanced)
+#
+# Usage:
+#   run_colbench_ppo.sh <PRESET> [formal|smoke] [--check-config] [extra_overrides...]
+#
+# Key environment toggles:
+#   COLBENCH_PPO_ARTIFACT_ROOT   [default: /root/phai-data/lgx/ppo-runs]
+#   COLBENCH_STUDY_NAME          [default: colbench-user-aware-ppo]
+#   COLBENCH_TRAIN_GPUS          [default: 1,2,3] (3 GPUs for AReaL; GPU 0 runs user sims)
+#   REWARD_MODE                  [default: pass_frac] (pass_frac | strict_pass)
+#   TRAIN_STEPS                  [default: 160]
+#   TRAIN_EPOCHS                 [default: 3]
+#   WARMUP_STEPS                 [default: 20]
+#   USER_SEQ_MIN_TOKENS          [default: 128]
+#   GRAD_COS_FREQ                [default: 10]
+#   CHECKPOINT_EVERY             [default: 10]
+#   CHECKPOINT_KEEP              [default: 2] (best + latest kept on GPFS; older staged for Drive)
+#   STAGE_TO_GDRIVE              [default: 1] (1 = stage evicted checkpoints to _gdrive_staging)
+set -euo pipefail
+
+REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
+
+usage() {
+  cat <<'EOF'
+Usage:
+  run_colbench_ppo.sh <warmup|1user_whiten|uacritic_userseq128|3user_whiten|uacritic_bal> [formal|smoke] [--check-config] [overrides...]
+
+Examples:
+  # CPU-only config verification (no GPUs or API keys needed):
+  bash scripts/colbench/run_colbench_ppo.sh 1user_whiten formal --check-config
+  bash scripts/colbench/run_colbench_ppo.sh uacritic_userseq128 formal --check-config
+  bash scripts/colbench/run_colbench_ppo.sh 3user_whiten formal --check-config
+  REWARD_MODE=strict_pass bash scripts/colbench/run_colbench_ppo.sh uacritic_userseq128 formal --check-config
+EOF
+}
+
+if [[ $# -lt 1 ]]; then
+  usage >&2
+  exit 2
+fi
+
+PRESET="$1"
+shift
+case "${PRESET}" in
+  -h|--help|help)
+    usage
+    exit 0
+    ;;
+esac
+
+MODE="formal"
+if [[ $# -gt 0 ]]; then
+  case "$1" in
+    formal|smoke)
+      MODE="$1"
+      shift
+      ;;
+  esac
+fi
+
+IS_CHECK_CONFIG=0
+for arg in "$@"; do
+  if [[ "${arg}" == "--check-config" ]]; then
+    IS_CHECK_CONFIG=1
+  fi
+done
+PASSTHROUGH=("$@")
+
+ARTIFACT_ROOT="${COLBENCH_PPO_ARTIFACT_ROOT:-/root/phai-data/lgx/ppo-runs}"
+STUDY_NAME="${COLBENCH_STUDY_NAME:-colbench-user-aware-ppo}"
+if [[ "${IS_CHECK_CONFIG}" -eq 1 ]] && ! mkdir -p "${ARTIFACT_ROOT}" 2>/dev/null; then
+  ARTIFACT_ROOT="${TMPDIR:-/tmp}/colbench-ppo-check"
+fi
+STUDY_ROOT="${ARTIFACT_ROOT%/}/${STUDY_NAME}"
+mkdir -p "${STUDY_ROOT}"
+
+WARMUP_STEPS="${WARMUP_STEPS:-20}"
+TRAIN_STEPS="${TRAIN_STEPS:-160}"
+TRAIN_EPOCHS="${TRAIN_EPOCHS:-3}"
+REWARD_MODE="${REWARD_MODE:-pass_frac}"
+USER_SEQ_MIN_TOKENS="${USER_SEQ_MIN_TOKENS:-128}"
+GRAD_COS_FREQ="${GRAD_COS_FREQ:-10}"
+CHECKPOINT_EVERY="${CHECKPOINT_EVERY:-10}"
+CHECKPOINT_KEEP="${CHECKPOINT_KEEP:-2}"
+CHECKPOINT_KEEP_MODE="${CHECKPOINT_KEEP_MODE:-best_latest}"
+BEST_METRIC="${BEST_METRIC:-eval/reward_mean}"
+STAGE_TO_GDRIVE="${STAGE_TO_GDRIVE:-1}"
+
+WARMUP_ARM="${WARMUP_ARM:-warmup-uacritic-3user-colbench-s${WARMUP_STEPS}}"
+ARM_1USER="${ARM_1USER:-colbench-base-1user-27b-whiten}"
+ARM_3USER="${ARM_3USER:-colbench-base-3user-whiten}"
+ARM_UASEQ="${ARM_UASEQ:-colbench-m1-uacritic-userseq${USER_SEQ_MIN_TOKENS}-w${WARMUP_STEPS}mem}"
+ARM_UABAL="${ARM_UABAL:-colbench-m1-uacritic-bal-w${WARMUP_STEPS}mem}"
+
+resolve_latest_critic_ckpt() {
+  local warmup_root="$1"
+  local ckpt=""
+  if [[ -d "${warmup_root}/checkpoints" ]]; then
+    ckpt="$(
+      find "${warmup_root}/checkpoints" -type d -path '*/critic/epoch*globalstep*' -printf '%p\n' 2>/dev/null \
+        | sed -E 's/.*globalstep([0-9]+)$/\1 &/' \
+        | sort -n \
+        | tail -n 1 \
+        | cut -d' ' -f2-
+    )"
+  fi
+  printf '%s' "${ckpt}"
+}
+
+PRESET_OVRS=()
+case "${PRESET}" in
+  warmup)
+    ARM="${COLBENCH_ARM_NAME:-${WARMUP_ARM}}"
+    CONFIG_NAME="config_colbench_multi_user_ppo.yaml"
+    PRESET_OVRS=(
+      "total_train_epochs=1"
+      "total_train_steps=${WARMUP_STEPS}"
+      "num_critic_only_steps=${WARMUP_STEPS}"
+      "online_eval_enabled=false"
+      "user_loss_agg_mode=none"
+      "critic_user_memory=true"
+      "critic_user_scenario=false"
+      "user_grad_cosine_freq=0"
+    )
+    ;;
+  1user_whiten)
+    ARM="${COLBENCH_ARM_NAME:-${ARM_1USER}}"
+    CONFIG_NAME="config_colbench_ppo.yaml"
+    PRESET_OVRS=(
+      "total_train_epochs=${TRAIN_EPOCHS}"
+      "total_train_steps=${TRAIN_STEPS}"
+      "num_critic_only_steps=0"
+      "actor.adv_norm.mean_level=batch"
+      "actor.adv_norm.std_level=batch"
+      "user_loss_agg_mode=none"
+      "critic_user_memory=false"
+      "critic_user_scenario=false"
+      "user_grad_cosine_freq=0"
+    )
+    ;;
+  3user_whiten)
+    ARM="${COLBENCH_ARM_NAME:-${ARM_3USER}}"
+    CONFIG_NAME="config_colbench_multi_user_ppo.yaml"
+    PRESET_OVRS=(
+      "total_train_epochs=${TRAIN_EPOCHS}"
+      "total_train_steps=${TRAIN_STEPS}"
+      "num_critic_only_steps=0"
+      "actor.adv_norm.mean_level=batch"
+      "actor.adv_norm.std_level=batch"
+      "user_loss_agg_mode=none"
+      "critic_user_memory=false"
+      "critic_user_scenario=false"
+      "user_grad_cosine_freq=${GRAD_COS_FREQ}"
+    )
+    ;;
+  uacritic_userseq128|user_seq)
+    ARM="${COLBENCH_ARM_NAME:-${ARM_UASEQ}}"
+    CONFIG_NAME="config_colbench_multi_user_ppo.yaml"
+    WARMUP_DIR="${STUDY_ROOT}/${WARMUP_ARM}"
+    WARMUP_CRITIC="$(resolve_latest_critic_ckpt "${WARMUP_DIR}")"
+    WARMUP_MEM="${WARMUP_DIR}/user_memory_state.json"
+    if [[ "${IS_CHECK_CONFIG}" -eq 0 && "${MODE}" == "formal" && "${ALLOW_COLD_START:-0}" != "1" ]]; then
+      if [[ -z "${WARMUP_CRITIC}" || ! -d "${WARMUP_CRITIC}" ]]; then
+        echo "ERROR: Missing warmup critic checkpoint under ${WARMUP_DIR}/checkpoints (run 'warmup' first or set ALLOW_COLD_START=1)." >&2
+        exit 1
+      fi
+      if [[ ! -f "${WARMUP_MEM}" ]]; then
+        echo "ERROR: Missing warmup OnlineUserMemory file ${WARMUP_MEM} (run 'warmup' first or set ALLOW_COLD_START=1)." >&2
+        exit 1
+      fi
+    fi
+    PRESET_OVRS=(
+      "total_train_epochs=${TRAIN_EPOCHS}"
+      "total_train_steps=${TRAIN_STEPS}"
+      "num_critic_only_steps=0"
+      "actor.adv_norm.mean_level=null"
+      "actor.adv_norm.std_level=batch"
+      "user_loss_agg_mode=user_seq"
+      "user_seq_min_tokens=${USER_SEQ_MIN_TOKENS}"
+      "critic_user_memory=true"
+      "critic_user_scenario=false"
+      "user_grad_cosine_freq=${GRAD_COS_FREQ}"
+    )
+    if [[ -n "${WARMUP_CRITIC}" && -d "${WARMUP_CRITIC}" ]]; then
+      PRESET_OVRS+=("critic.path=${WARMUP_CRITIC}")
+    fi
+    if [[ -f "${WARMUP_MEM}" ]]; then
+      PRESET_OVRS+=("user_memory_init_path=${WARMUP_MEM}")
+    fi
+    ;;
+  uacritic_bal|bal)
+    ARM="${COLBENCH_ARM_NAME:-${ARM_UABAL}}"
+    CONFIG_NAME="config_colbench_multi_user_ppo.yaml"
+    WARMUP_DIR="${STUDY_ROOT}/${WARMUP_ARM}"
+    WARMUP_CRITIC="$(resolve_latest_critic_ckpt "${WARMUP_DIR}")"
+    WARMUP_MEM="${WARMUP_DIR}/user_memory_state.json"
+    if [[ "${IS_CHECK_CONFIG}" -eq 0 && "${MODE}" == "formal" && "${ALLOW_COLD_START:-0}" != "1" ]]; then
+      if [[ -z "${WARMUP_CRITIC}" || ! -d "${WARMUP_CRITIC}" || ! -f "${WARMUP_MEM}" ]]; then
+        echo "ERROR: Missing warmup artifacts under ${WARMUP_DIR} (run 'warmup' first)." >&2
+        exit 1
+      fi
+    fi
+    PRESET_OVRS=(
+      "total_train_epochs=${TRAIN_EPOCHS}"
+      "total_train_steps=${TRAIN_STEPS}"
+      "num_critic_only_steps=0"
+      "actor.adv_norm.mean_level=null"
+      "actor.adv_norm.std_level=batch"
+      "user_loss_agg_mode=user_bal"
+      "user_seq_min_tokens=0"
+      "critic_user_memory=true"
+      "critic_user_scenario=false"
+      "user_grad_cosine_freq=${GRAD_COS_FREQ}"
+    )
+    if [[ -n "${WARMUP_CRITIC}" && -d "${WARMUP_CRITIC}" ]]; then
+      PRESET_OVRS+=("critic.path=${WARMUP_CRITIC}")
+    fi
+    if [[ -f "${WARMUP_MEM}" ]]; then
+      PRESET_OVRS+=("user_memory_init_path=${WARMUP_MEM}")
+    fi
+    ;;
+  *)
+    echo "Unknown preset: ${PRESET}" >&2
+    usage >&2
+    exit 2
+    ;;
+esac
+
+MODE_OVRS=()
+case "${MODE}" in
+  smoke)
+    MODE_OVRS=(
+      "experiment_mode=qualification"
+      "task_limit=256"
+      "econfig.num_eval_tasks=32"
+      "total_train_epochs=1"
+      "total_train_steps=2"
+      "saver.freq_steps=2"
+      "recover.freq_steps=2"
+      "evaluator.freq_steps=2"
+    )
+    if [[ "${PRESET}" == "warmup" ]]; then
+      MODE_OVRS+=("num_critic_only_steps=2")
+    fi
+    ;;
+  formal)
+    MODE_OVRS=(
+      "experiment_mode=formal"
+      "saver.freq_steps=${CHECKPOINT_EVERY}"
+      "recover.freq_steps=${CHECKPOINT_EVERY}"
+      "evaluator.freq_steps=${CHECKPOINT_EVERY}"
+    )
+    ;;
+esac
+
+RUN_ROOT="${STUDY_ROOT}/${ARM}"
+mkdir -p "${RUN_ROOT}/launch"
+
+export COLBENCH_RUN_ROOT="${RUN_ROOT}"
+export COLBENCH_TRIAL_NAME="${ARM}"
+export COLBENCH_USER_KEY_NAME="${COLBENCH_USER_KEY_NAME:-TAU2_LOCAL_USER_API_KEY}"
+export CUDA_VISIBLE_DEVICES="${COLBENCH_TRAIN_GPUS:-1,2,3}"
+export AREAL_PORT_RANGE="${AREAL_PORT_RANGE:-10000:29999}"
+export PYTHONPATH="${REPO_ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
+
+if [[ -n "${TAU2_USER_ENV_FILE:-}" && -f "${TAU2_USER_ENV_FILE}" ]]; then
+  # shellcheck disable=SC1090
+  source "${TAU2_USER_ENV_FILE}"
+elif [[ -z "${!COLBENCH_USER_KEY_NAME:-}" && -f "/root/phai-dev/home/.config/phai-keys/sglang-gateway.key" ]]; then
+  export "${COLBENCH_USER_KEY_NAME}"="$(tr -d '[:space:]' < /root/phai-dev/home/.config/phai-keys/sglang-gateway.key)"
+fi
+
+_cu13_inc="/root/phai-data/zjy/sglang-qwen38/venv/lib/python3.12/site-packages/nvidia/cu13/include"
+_cu13_lib="/root/phai-data/zjy/sglang-qwen38/venv/lib/python3.12/site-packages/nvidia/cu13/lib"
+if [[ -d "${_cu13_inc}" && -z "${NVCC_PREPEND_FLAGS:-}" ]]; then
+  export NVCC_PREPEND_FLAGS="-Xcompiler -idirafter,${_cu13_inc}/cccl -Xcompiler -idirafter,${_cu13_inc}"
+  mkdir -p "${STUDY_ROOT}/.cuda-lib"
+  ln -sfn "${_cu13_lib}/libcudart.so.13" "${STUDY_ROOT}/.cuda-lib/libcudart.so"
+  export LIBRARY_PATH="${STUDY_ROOT}/.cuda-lib:/usr/lib/x86_64-linux-gnu:${_cu13_lib}${LIBRARY_PATH:+:${LIBRARY_PATH}}"
+fi
+
+PYTHON_BIN="${PYTHON_BIN:-${REPO_ROOT}/.venv/bin/python}"
+if [[ ! -x "${PYTHON_BIN}" ]]; then
+  PYTHON_BIN="python3"
+fi
+CONFIG_PATH="${REPO_ROOT}/examples/colbench/${CONFIG_NAME}"
+
+CMD=(
+  "${PYTHON_BIN}" -u "${REPO_ROOT}/examples/colbench/train.py"
+  --config "${CONFIG_PATH}"
+  "trial_name=${ARM}"
+  "cluster.fileroot=${RUN_ROOT}"
+  "econfig.reward_mode=${REWARD_MODE}"
+  "${PRESET_OVRS[@]}"
+  "${MODE_OVRS[@]}"
+  "${PASSTHROUGH[@]}"
+)
+
+if [[ "${IS_CHECK_CONFIG}" -eq 1 ]]; then
+  exec "${CMD[@]}"
+fi
+
+ulimit -n 65536 2>/dev/null || true
+LOG_FILE="${RUN_ROOT}/launch/$(date -u +%Y%m%dT%H%M%SZ).log"
+
+SWEEPER_SCRIPT="${REPO_ROOT}/scripts/ailab/checkpoint_stage_sweeper.sh"
+SWEEPER_PID=""
+STAGING_ROOT="${COLBENCH_GDRIVE_STAGING_ROOT:-${ARTIFACT_ROOT%/}/_gdrive_staging}"
+
+stop_sweeper() {
+  if [[ -n "${SWEEPER_PID}" ]]; then
+    local pid="${SWEEPER_PID}"
+    SWEEPER_PID=""
+    kill "${pid}" 2>/dev/null || true
+    wait "${pid}" 2>/dev/null || true
+  fi
+}
+trap stop_sweeper EXIT INT TERM
+
+if [[ "${STAGE_TO_GDRIVE}" -eq 1 && -x "${SWEEPER_SCRIPT}" ]]; then
+  (
+    while :; do
+      sleep 45
+      PPO_RUNS_ROOT="${ARTIFACT_ROOT}" \
+      STAGING_ROOT="${STAGING_ROOT}" \
+      CHECKPOINT_KEEP="${CHECKPOINT_KEEP}" \
+      CHECKPOINT_KEEP_MODE="${CHECKPOINT_KEEP_MODE}" \
+      BEST_METRIC="${BEST_METRIC}" \
+        bash "${SWEEPER_SCRIPT}" sweep-once "${RUN_ROOT}" \
+        || echo "[sweeper] sweep-once returned non-zero; continuing"
+    done
+  ) >>"${LOG_FILE}" 2>&1 &
+  SWEEPER_PID=$!
+fi
+
+printf '=== ColBench PPO arm=%s preset=%s mode=%s reward=%s ===\n' "${ARM}" "${PRESET}" "${MODE}" "${REWARD_MODE}"
+printf '    run_root : %s\n' "${RUN_ROOT}"
+printf '    log_file : %s\n' "${LOG_FILE}"
+printf '    gpus     : %s\n' "${CUDA_VISIBLE_DEVICES}"
+
+set +e
+"${CMD[@]}" 2>&1 | tee -a "${LOG_FILE}"
+STATUS="${PIPESTATUS[0]}"
+set -e
+
+stop_sweeper
+
+if [[ "${STAGE_TO_GDRIVE}" -eq 1 && -x "${SWEEPER_SCRIPT}" ]]; then
+  SWEEP_ACTION="sweep-once"
+  if [[ "${STATUS}" -eq 0 ]]; then
+    SWEEP_ACTION="finalize"
+  fi
+  PPO_RUNS_ROOT="${ARTIFACT_ROOT}" \
+  STAGING_ROOT="${STAGING_ROOT}" \
+  CHECKPOINT_KEEP="${CHECKPOINT_KEEP}" \
+  CHECKPOINT_KEEP_MODE="${CHECKPOINT_KEEP_MODE}" \
+  BEST_METRIC="${BEST_METRIC}" \
+    bash "${SWEEPER_SCRIPT}" "${SWEEP_ACTION}" "${RUN_ROOT}" >>"${LOG_FILE}" 2>&1 || true
+fi
+
+if [[ "${STATUS}" -eq 0 && -d "${RUN_ROOT}/checkpoints" ]]; then
+  freed=0
+  while IFS= read -r -d '' rdir; do
+    sz="$(du -sm "${rdir}" 2>/dev/null | cut -f1 || echo 0)"
+    freed=$((freed + ${sz:-0}))
+    rm -rf -- "${rdir}"
+  done < <(find "${RUN_ROOT}/checkpoints" -mindepth 1 -type d -name recover_checkpoint -print0 2>/dev/null)
+  printf 'arm %s: freed %d MiB of recover_checkpoint state after clean exit\n' "${ARM}" "${freed}" | tee -a "${LOG_FILE}"
+fi
+
+exit "${STATUS}"
