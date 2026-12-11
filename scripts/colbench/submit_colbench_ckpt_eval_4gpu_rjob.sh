@@ -249,6 +249,6 @@ fi
 
 if [[ -f /etc/profile.d/ssh-init.sh ]]; then
   # shellcheck disable=SC1091
-  source /etc/profile.d/ssh-init.sh
+  source /etc/profile.d/ssh-init.sh 2>/dev/null || true
 fi
 exec rjob "${RJOB_ARGS[@]}" -- bash -lc "$POD_CMD"
