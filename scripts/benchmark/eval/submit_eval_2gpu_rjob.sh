@@ -40,6 +40,14 @@ NODE_TAG="${NODE_TAG:-node/gpu-lg-cmc-h-h200-1745.host.h.pjlab.org.cn}"
 PRIORITY="${PRIORITY:-2}"
 NUM_CPUS="${NUM_CPUS:-24}"
 MEM_MIB="${MEM_MIB:-262144}"
+USE_PRIVILEGED="${USE_PRIVILEGED:-auto}"
+if [[ "$USE_PRIVILEGED" == "auto" ]]; then
+  if [[ "$NODE_TAG" == *0111* ]]; then
+    USE_PRIVILEGED="1"
+  else
+    USE_PRIVILEGED="0"
+  fi
+fi
 
 EVAL_MODE="${EVAL_MODE:-pending}"
 CKPTS="${CKPTS:-}"
@@ -72,21 +80,22 @@ REPO=\$D/Areal
 if [[ -f \$D/bin/lib.sh ]]; then source \$D/bin/lib.sh; fi
 unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy || true
 export LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu:\${LD_LIBRARY_PATH:-}
+export CUDA_DEVICE_ORDER=PCI_BUS_ID
 export AREAL_PORT_RANGE=10000:29999
 export PYTHONPATH=\$REPO
 mkdir -p "$SEEN_OUT" "$BATCH1_OUT" "$EXTRA3_OUT" "$GLM_OUT"
 cd \$REPO
 
-echo "=== [Precheck] 2-GPU devices & VRAM cleanliness ==="
+echo "=== [Precheck] Selecting 2 clean GPUs (<2048 MiB used; avoids privileged resident GPUs on 0111) ==="
 ls -la /dev/nvidia* 2>/dev/null || true
-_gpu_clean=0
+FREE_GPUS_CSV=""
 for _g in \$(seq 1 13); do
   _smi="\$(/usr/bin/nvidia-smi --query-gpu=index,pci.bus_id,memory.used,memory.free,memory.total --format=csv,noheader,nounits 2>&1 || true)"
   echo "[\$(date +%T)] nvidia-smi (\$_g/13):"
   echo "\$_smi"
-  _max_used="\$(echo "\$_smi" | awk -F',' 'BEGIN{m=0}{gsub(/ /,"",\$3); if(\$3+0>m) m=\$3+0} END{print m}')"
-  if [[ "\$_max_used" =~ ^[0-9]+$ ]] && (( _max_used < 2048 )); then
-    _gpu_clean=1
+  FREE_GPUS_CSV="\$(echo "\$_smi" | awk -F',' '{gsub(/ /,"",\$1); gsub(/ /,"",\$3); if(\$3+0 < 2048) printf "%s%s", (n++?",":""), \$1}')"
+  _nfree="\$(echo "\$FREE_GPUS_CSV" | awk -F',' '{print (\$0==""?0:NF)}')"
+  if (( _nfree >= 2 )); then
     break
   fi
   /usr/bin/nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_memory --format=csv 2>&1 || true
@@ -94,10 +103,13 @@ for _g in \$(seq 1 13); do
     sleep 10
   fi
 done
-if (( _gpu_clean == 0 )); then
-  echo "ERROR: Assigned GPUs still have >=2048 MiB VRAM occupied after 120s wait." >&2
+IFS=',' read -r -a FREE_ARR <<< "\$FREE_GPUS_CSV"
+if (( \${#FREE_ARR[@]} < 2 )); then
+  echo "ERROR: Need 2 clean GPUs (<2048 MiB used), only found \${#FREE_ARR[@]} (\$FREE_GPUS_CSV)." >&2
   exit 1
 fi
+EVAL_GPUS="\${FREE_ARR[0]},\${FREE_ARR[1]}"
+echo "=== Selected 2 clean GPUs for eval: EVAL_GPUS=\$EVAL_GPUS (from free: \$FREE_GPUS_CSV) ==="
 
 JUDGE_ARGS=(--judge-mode local-fp8)
 if [[ "$JUDGE_MODE" == "external" && -n "$JUDGE_URL" ]]; then
@@ -124,7 +136,7 @@ run_eval_stage() {
     --out-root "\$out_root" \
     --ckpts "\$ckpts" \
     --users "\$users" \
-    --gpus 0,1 \
+    --gpus "\$EVAL_GPUS" \
     "\${JUDGE_ARGS[@]}" \
     --policy-hicache-gb 0 \
     --nb-parallel "$NB_PARALLEL" \
@@ -199,6 +211,11 @@ RJOB_ARGS=(
   --cpu "$NUM_CPUS"
   --memory "$MEM_MIB"
   -P 1
+)
+if [[ "$USE_PRIVILEGED" == "1" ]]; then
+  RJOB_ARGS+=(--privileged true)
+fi
+RJOB_ARGS+=(
   --enable-sshd
   --share-host-shm True
   --mount
