@@ -1,0 +1,254 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Submit a high-priority (default priority=5) 4-GPU H200 RJob to evaluate ALL saved
+# checkpoints (`Step 10 .. Step 160`) of a ColBench-Backend training arm in parallel:
+#   Card 0 (FREE_ARR[0])       : 3 Seen Qwen user simulators (:23000/:23001/:23002, dedicated full card)
+#   Cards 1..3 (FREE_ARR[1..3]): 3 full-GPU Policy SGLang servers (:30091/:30092/:30093, mem=0.80 each)
+#                                evaluating 3 checkpoints concurrently via /update_weights_from_disk!
+#
+# Finishes ~13 remaining checkpoints (39,000 test episodes) in ~22-25 minutes instead of
+# a 4.5-hour single-server tail drain, writes `evidence/online-eval/globalstepXXXXX.json`
+# + `eval_curve_summary.{json,md}`, runs `checkpoint_stage_sweeper.sh finalize` so `best`
+# & `latest` stay on GPFS while intermediate checkpoints stream to Google Drive, and frees
+# `recover_checkpoint` (~32 GiB).
+#
+# Usage:
+#   ./scripts/colbench/submit_colbench_ckpt_eval_4gpu_rjob.sh [--arm colbench-base-3user-whiten] [--priority 5] [--dry-run|--submit]
+set -euo pipefail
+
+DO_SUBMIT=0
+ARM_NAME="${ARM_NAME:-colbench-base-3user-whiten}"
+PRIORITY="${PRIORITY:-5}"
+NODE_TAG="${NODE_TAG:-}"
+WAIT_FINAL_GLOBALSTEP="${WAIT_FINAL_GLOBALSTEP:-159}"
+PER_GPU_CONCURRENCY="${PER_GPU_CONCURRENCY:-48}"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --submit)
+      DO_SUBMIT=1
+      shift
+      ;;
+    --dry-run)
+      DO_SUBMIT=0
+      shift
+      ;;
+    --arm)
+      ARM_NAME="$2"
+      shift 2
+      ;;
+    --priority)
+      PRIORITY="$2"
+      shift 2
+      ;;
+    --node-tag)
+      NODE_TAG="$2"
+      shift 2
+      ;;
+    --wait-final-globalstep)
+      WAIT_FINAL_GLOBALSTEP="$2"
+      shift 2
+      ;;
+    *)
+      echo "Usage: $0 [--arm <arm_dir_name>] [--priority 5] [--node-tag <tag>] [--wait-final-globalstep 159] [--dry-run|--submit]" >&2
+      exit 2
+      ;;
+  esac
+done
+
+NUM_CPUS="${NUM_CPUS:-32}"
+MEM_MIB="${MEM_MIB:-393216}"
+PRIVILEGED="${PRIVILEGED:-1}"
+STUDY_NAME="${COLBENCH_STUDY_NAME:-colbench-user-aware-ppo}"
+RUN_ROOT="${RUN_ROOT:-/root/phai-data/lgx/ppo-runs/${STUDY_NAME}/${ARM_NAME}}"
+JOB_NAME="${JOB_NAME:-lgx-colbench-ckpt-eval-${ARM_NAME#colbench-}}"
+JOB_NAME="${JOB_NAME:0:46}"
+
+POD_CMD=$(cat <<EOF
+set -euo pipefail
+ln -sfn /mnt/shared-storage-gpfs2/gpfs2-agent-sle/phai-labs /root/phai-data
+ln -sfn /root/phai-data/root-config/phai-dev /root/phai-dev
+mkdir -p /root/.local/share/uv
+ln -sfn /root/phai-data/lgx/.uv-python /root/.local/share/uv/python
+D=/root/phai-data/lgx
+REPO=\$D/Areal
+if [[ -f \$D/bin/lib.sh ]]; then source \$D/bin/lib.sh; fi
+unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy || true
+export LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu:\${LD_LIBRARY_PATH:-}
+export CUDA_DEVICE_ORDER=PCI_BUS_ID
+export AREAL_PORT_RANGE=10000:29999
+export PYTHONPATH=\$REPO
+export SGLANG_GATEWAY_PY=/root/phai-dev/bin/sglang-serve/gateway.py
+export SGLANG_API_KEY_FILE=/root/phai-dev/home/.config/phai-keys/sglang-gateway.key
+if [[ -f "\$SGLANG_API_KEY_FILE" ]]; then
+  export TAU2_LOCAL_USER_API_KEY="\$(tr -d '[:space:]' < "\$SGLANG_API_KEY_FILE")"
+fi
+cd \$REPO
+
+STACK="/root/phai-data/zjy/sglang-qwen38"
+EVAL_STATE_DIR="\$D/sglang-local-users/run/\$(hostname -s)/ckpt-eval-4gpu"
+mkdir -p "\$EVAL_STATE_DIR/cuda-lib" "\$D/sglang-qwen38-serve/workspace"
+ln -sfn "\$STACK/venv/lib/python3.12/site-packages/nvidia/cu13/lib/libcudart.so.13" "\$EVAL_STATE_DIR/cuda-lib/libcudart.so"
+CLAIM_FILE="/dev/shm/colbench-gpu-claim-\$(hostname -s)-\$\$"
+
+cleanup_all() {
+  rm -f "\$CLAIM_FILE" || true
+  for port in 30091 30092 30093; do
+    pf="\$EVAL_STATE_DIR/policy-\${port}.pid"
+    if [[ -f "\$pf" ]]; then
+      pid="\$(cat "\$pf" 2>/dev/null || true)"
+      if [[ -n "\$pid" ]]; then
+        kill -TERM -- "-\${pid}" 2>/dev/null || kill -TERM "\$pid" 2>/dev/null || true
+      fi
+      rm -f "\$pf"
+    fi
+  done
+  COLBENCH_WITH_ASYNC_EVAL=0 bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" stop all || true
+}
+trap cleanup_all EXIT INT TERM
+
+echo "=== [Precheck] Atomic 4-GPU selection (<2048 MiB used & unclaimed) ==="
+mkdir -p /dev/shm
+FREE_GPUS_CSV=""
+(
+  flock -x 8
+  for cf in /dev/shm/colbench-gpu-claim-*; do
+    [[ -f "\$cf" ]] || continue
+    age=\$(( \$(date +%s) - \$(stat -c %Y "\$cf" 2>/dev/null || echo 0) ))
+    if (( age > 900 )); then rm -f "\$cf" || true; fi
+  done
+  CLAIMED_CSV="\$(cat /dev/shm/colbench-gpu-claim-* 2>/dev/null | tr '\n' ',' || true)"
+  for _g in \$(seq 1 13); do
+    _smi="\$(/usr/bin/nvidia-smi --query-gpu=index,memory.used,memory.total --format=csv,noheader,nounits 2>&1 || true)"
+    echo "[\$(date +%T)] nvidia-smi (\$_g/13):"
+    echo "\$_smi"
+    FREE_GPUS_CSV="\$(echo "\$_smi" | awk -F',' -v claimed=",\$CLAIMED_CSV," '{gsub(/ /,"",\$1); gsub(/ /,"",\$2); if(\$2+0 < 2048 && index(claimed, ","\$1",") == 0) printf "%s%s", (n++?",":""), \$1}')"
+    _nfree="\$(echo "\$FREE_GPUS_CSV" | awk -F',' '{print (\$0==""?0:NF)}')"
+    if (( _nfree >= 4 )); then
+      IFS=',' read -r -a _TMP_ARR <<< "\$FREE_GPUS_CSV"
+      printf '%s\n%s\n%s\n%s\n' "\${_TMP_ARR[0]}" "\${_TMP_ARR[1]}" "\${_TMP_ARR[2]}" "\${_TMP_ARR[3]}" > "\$CLAIM_FILE"
+      break
+    fi
+    if (( _g < 13 )); then sleep 10; fi
+  done
+) 8>/dev/shm/.colbench-gpu-claim.lock
+
+if [[ ! -s "\$CLAIM_FILE" ]]; then
+  echo "ERROR: Could not claim 4 clean GPUs (<2048 MiB used)" >&2
+  exit 1
+fi
+mapfile -t FREE_ARR < "\$CLAIM_FILE"
+export COLBENCH_USER_GPU="\${FREE_ARR[0]}"
+P_GPU1="\${FREE_ARR[1]}"
+P_GPU2="\${FREE_ARR[2]}"
+P_GPU3="\${FREE_ARR[3]}"
+echo "=== Selected 4 GPUs: user_gpu=\$COLBENCH_USER_GPU policy_3gpus=\$P_GPU1,\$P_GPU2,\$P_GPU3 ==="
+
+echo "=== [1/3] Booting 3 Seen Qwen user simulators on dedicated GPU \$COLBENCH_USER_GPU ==="
+COLBENCH_WITH_ASYNC_EVAL=0 \
+COLBENCH_USER_MAX_RUNNING=128 \
+QWEN38_27B_MEM_FRACTION=0.46 \
+QWEN3_4B_MEM_FRACTION=0.18 \
+QWEN35_4B_MEM_FRACTION=0.18 \
+  bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" start all
+COLBENCH_WITH_ASYNC_EVAL=0 bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" smoke all
+
+echo "=== [2/3] Booting 3 full-GPU Policy SGLang servers (:30091, :30092, :30093) in parallel ==="
+BASE_MODEL="/root/phai-data/lgx/models/Qwen3-4B-Instruct-2507"
+CU13_INC="\$STACK/venv/lib/python3.12/site-packages/nvidia/cu13/include"
+start_policy_srv() {
+  local gpu="\$1" port="\$2"
+  (
+    unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy || true
+    export LD_LIBRARY_PATH="/usr/lib/x86_64-linux-gnu\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
+    export LIBRARY_PATH="\$EVAL_STATE_DIR/cuda-lib:/usr/lib/x86_64-linux-gnu:\$STACK/venv/lib/python3.12/site-packages/nvidia/cu13/lib\${LIBRARY_PATH:+:\$LIBRARY_PATH}"
+    export CUDA_HOME="\$STACK/toolchain-nvcc130/nvidia/cu13"
+    export PATH="\$STACK/venv/bin:\$CUDA_HOME/bin:\$PATH"
+    export NVCC_PREPEND_FLAGS="-Xcompiler -idirafter,\$CU13_INC/cccl -Xcompiler -idirafter,\$CU13_INC"
+    export FLASHINFER_CUBIN_DIR="\$STACK/flashinfer-cubins"
+    export FLASHINFER_WORKSPACE_BASE="\$D/sglang-qwen38-serve/workspace"
+    export CUDA_DEVICE_ORDER=PCI_BUS_ID
+    export CUDA_VISIBLE_DEVICES="\$gpu"
+    export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OMP_NUM_THREADS=8
+    exec setsid nohup bash -c 'echo \$\$ > "\$1"; shift; exec "\$@"' _ "\$EVAL_STATE_DIR/policy-\${port}.pid" \
+      "\$STACK/venv/bin/python" -m sglang.launch_server \
+      --model-path "\$BASE_MODEL" \
+      --served-model-name colbench-eval-policy \
+      --host 127.0.0.1 \
+      --port "\$port" \
+      --tp-size 1 \
+      --context-length 16384 \
+      --dtype bfloat16 \
+      --kv-cache-dtype auto \
+      --mem-fraction-static 0.80 \
+      --max-running-requests 96 \
+      --cuda-graph-max-bs-decode 96 \
+      > "\$EVAL_STATE_DIR/policy-\${port}.log" 2>&1 < /dev/null
+  ) &
+}
+start_policy_srv "\$P_GPU1" 30091
+start_policy_srv "\$P_GPU2" 30092
+start_policy_srv "\$P_GPU3" 30093
+
+for port in 30091 30092 30093; do
+  deadline=\$(( SECONDS + 360 ))
+  while (( SECONDS < deadline )); do
+    if python3 -I -c "import sys,urllib.request; r=urllib.request.build_opener(urllib.request.ProxyHandler({})).open('http://127.0.0.1:\${port}/health',timeout=5); sys.exit(0 if r.status==200 else 1)" 2>/dev/null; then
+      echo "[policy-:\${port}] healthy"
+      break
+    fi
+    sleep 3
+  done
+done
+rm -f "\$CLAIM_FILE" || true
+
+echo "=== [3/3] Evaluating all checkpoints under $RUN_ROOT across 3 full-GPU policy servers ==="
+mkdir -p "$RUN_ROOT/launch"
+\$REPO/.venv/bin/python -u \$REPO/scripts/colbench/eval_colbench_arm_ckpts_4gpu.py \
+  --run-root "$RUN_ROOT" \
+  --policy-urls "http://127.0.0.1:30091,http://127.0.0.1:30092,http://127.0.0.1:30093" \
+  --per-gpu-concurrency "$PER_GPU_CONCURRENCY" \
+  --wait-final-globalstep "$WAIT_FINAL_GLOBALSTEP" \
+  --finalize-staging \
+  --prune-recover \
+  2>&1 | tee -a "$RUN_ROOT/launch/ckpt_eval_4gpu.log"
+EOF
+)
+
+RJOB_ARGS=(
+  submit
+  --name "$JOB_NAME"
+  --namespace ailab-llmagent
+  --charged-group llmagent_sle_gpu
+  --private-machine group
+  --priority "$PRIORITY"
+  --gpu 4
+  --cpu "$NUM_CPUS"
+  --memory "$MEM_MIB"
+  -P 1
+  --enable-sshd
+  --share-host-shm True
+  --mount
+  gpfs://gpfs2/gpfs2-agent-sle/phai-labs:/mnt/shared-storage-gpfs2/gpfs2-agent-sle/phai-labs
+  gpfs://gpfs2/gpfs2-shared-public:/mnt/shared-storage-gpfs2/gpfs2-shared-public
+  --image registry.h.pjlab.org.cn/library/ml-base:22.04-pjlab
+)
+if [[ "$PRIVILEGED" -eq 1 ]]; then
+  RJOB_ARGS+=(--privileged true)
+fi
+if [[ -n "$NODE_TAG" ]]; then
+  RJOB_ARGS+=(--positive-tags "$NODE_TAG")
+fi
+
+if [[ "$DO_SUBMIT" -eq 0 ]]; then
+  RJOB_ARGS+=(--dry-run True)
+  echo "[DRY-RUN] rjob ${RJOB_ARGS[*]} -- bash -lc <POD_CMD>"
+else
+  echo "[SUBMIT] rjob ${RJOB_ARGS[*]} -- bash -lc <POD_CMD>"
+fi
+
+if [[ -f /etc/profile.d/ssh-init.sh ]]; then
+  # shellcheck disable=SC1091
+  source /etc/profile.d/ssh-init.sh
+fi
+exec rjob "${RJOB_ARGS[@]}" -- bash -lc "$POD_CMD"

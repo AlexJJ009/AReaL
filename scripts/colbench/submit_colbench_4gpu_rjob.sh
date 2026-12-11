@@ -73,11 +73,11 @@ NUM_CPUS="${NUM_CPUS:-32}"
 MEM_MIB="${MEM_MIB:-393216}"
 PRIVILEGED="${PRIVILEGED:-auto}"
 if [[ "${PRIVILEGED}" == "auto" ]]; then
-  if [[ "${NODE_TAG}" == *0111* ]]; then
-    PRIVILEGED=1
-  else
-    PRIVILEGED=0
-  fi
+  # Default PRIVILEGED=1 even when NODE_TAG is untagged so pods landing on 0111
+  # (where resident gpu-27b-bf16 holds GPUs 0,1 via --privileged) safely select
+  # <2048 MiB physical GPUs without device-plugin overlap; /dev/shm flock below
+  # prevents two 4-GPU pods on the same 8-GPU node from claiming identical GPUs.
+  PRIVILEGED=1
 fi
 
 WARMUP_STEPS="${WARMUP_STEPS:-20}"
@@ -176,31 +176,45 @@ export SGLANG_GATEWAY_PY=/root/phai-dev/bin/sglang-serve/gateway.py
 export SGLANG_API_KEY_FILE=/root/phai-dev/home/.config/phai-keys/sglang-gateway.key
 cd \$REPO
 
+CLAIM_FILE="/dev/shm/colbench-gpu-claim-\$(hostname -s)-\$\$"
 cleanup_users() {
+  rm -f "\$CLAIM_FILE" || true
   bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" stop all || true
 }
 trap cleanup_users EXIT INT TERM
 
-echo "=== [Precheck] Selecting 4 clean GPUs (<2048 MiB used) ==="
+echo "=== [Precheck] Atomic 4-GPU selection (<2048 MiB used & unclaimed) ==="
+mkdir -p /dev/shm
 FREE_GPUS_CSV=""
-for _g in \$(seq 1 13); do
-  _smi="\$(/usr/bin/nvidia-smi --query-gpu=index,memory.used,memory.total --format=csv,noheader,nounits 2>&1 || true)"
-  echo "[\$(date +%T)] nvidia-smi (\$_g/13):"
-  echo "\$_smi"
-  FREE_GPUS_CSV="\$(echo "\$_smi" | awk -F',' '{gsub(/ /,"",\$1); gsub(/ /,"",\$2); if(\$2+0 < 2048) printf "%s%s", (n++?",":""), \$1}')"
-  _nfree="\$(echo "\$FREE_GPUS_CSV" | awk -F',' '{print (\$0==""?0:NF)}')"
-  if (( _nfree >= 4 )); then
-    break
-  fi
-  if (( _g < 13 )); then
-    sleep 10
-  fi
-done
-IFS=',' read -r -a FREE_ARR <<< "\$FREE_GPUS_CSV"
-if (( \${#FREE_ARR[@]} < 4 )); then
-  echo "ERROR: Need 4 clean GPUs (<2048 MiB used), only found \${#FREE_ARR[@]} (\$FREE_GPUS_CSV)" >&2
+(
+  flock -x 8
+  for cf in /dev/shm/colbench-gpu-claim-*; do
+    [[ -f "\$cf" ]] || continue
+    age=\$(( \$(date +%s) - \$(stat -c %Y "\$cf" 2>/dev/null || echo 0) ))
+    if (( age > 900 )); then rm -f "\$cf" || true; fi
+  done
+  CLAIMED_CSV="\$(cat /dev/shm/colbench-gpu-claim-* 2>/dev/null | tr '\n' ',' || true)"
+  for _g in \$(seq 1 13); do
+    _smi="\$(/usr/bin/nvidia-smi --query-gpu=index,memory.used,memory.total --format=csv,noheader,nounits 2>&1 || true)"
+    echo "[\$(date +%T)] nvidia-smi (\$_g/13):"
+    echo "\$_smi"
+    FREE_GPUS_CSV="\$(echo "\$_smi" | awk -F',' -v claimed=",\$CLAIMED_CSV," '{gsub(/ /,"",\$1); gsub(/ /,"",\$2); if(\$2+0 < 2048 && index(claimed, ","\$1",") == 0) printf "%s%s", (n++?",":""), \$1}')"
+    _nfree="\$(echo "\$FREE_GPUS_CSV" | awk -F',' '{print (\$0==""?0:NF)}')"
+    if (( _nfree >= 4 )); then
+      IFS=',' read -r -a _TMP_ARR <<< "\$FREE_GPUS_CSV"
+      printf '%s\n%s\n%s\n%s\n' "\${_TMP_ARR[0]}" "\${_TMP_ARR[1]}" "\${_TMP_ARR[2]}" "\${_TMP_ARR[3]}" > "\$CLAIM_FILE"
+      break
+    fi
+    if (( _g < 13 )); then
+      sleep 10
+    fi
+  done
+) 8>/dev/shm/.colbench-gpu-claim.lock
+if [[ ! -s "\$CLAIM_FILE" ]]; then
+  echo "ERROR: Need 4 clean GPUs (<2048 MiB used & unclaimed)" >&2
   exit 1
 fi
+mapfile -t FREE_ARR < "\$CLAIM_FILE"
 export COLBENCH_USER_GPU="\${FREE_ARR[0]}"
 TRAIN_3_GPUS="\${FREE_ARR[1]},\${FREE_ARR[2]},\${FREE_ARR[3]}"
 echo "=== Selected 4 GPUs: gpu0_users_and_async_eval=\$COLBENCH_USER_GPU areal_3gpus=\$TRAIN_3_GPUS ==="

@@ -499,3 +499,132 @@ def test_gpu0_async_seen3_evaluator_hot_reload_and_macro_metrics(monkeypatch):
     assert m["eval/qwen35-4b/strict_pass"] == pytest.approx(0.0)
     assert m["eval/strict_pass"] == pytest.approx(2.0 / 3.0)
     assert m["eval/reward_mean"] == pytest.approx(2.0 / 3.0)
+
+
+def test_parallel_4gpu_ckpt_curve_evaluator_skips_done_and_finalizes(
+    tmp_path: Path, monkeypatch
+):
+    import importlib.util
+    import json
+
+    repo_root = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location(
+        "eval_colbench_arm_ckpts_4gpu",
+        repo_root / "scripts/colbench/eval_colbench_arm_ckpts_4gpu.py",
+    )
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    ppo_runs = tmp_path / "ppo-runs"
+    run_root = ppo_runs / "colbench-user-aware-ppo" / "colbench-base-3user-whiten"
+    def_dir = (
+        run_root
+        / "checkpoints"
+        / "root"
+        / "colbench-user-aware-ppo"
+        / "colbench-base-3user-whiten"
+        / "default"
+    )
+    cri_dir = def_dir.parent / "critic"
+    ev_dir = run_root / "evidence" / "online-eval"
+    ev_dir.mkdir(parents=True, exist_ok=True)
+
+    for gs, name in (
+        (9, "epoch0epochstep9globalstep9"),
+        (19, "epoch0epochstep19globalstep19"),
+        (29, "epoch0epochstep29globalstep29"),
+    ):
+        for rdir in (def_dir, cri_dir):
+            cdir = rdir / name
+            cdir.mkdir(parents=True, exist_ok=True)
+            (cdir / "config.json").write_text('{"model_type":"qwen3"}')
+            (cdir / "model.safetensors").write_bytes(b"weights")
+        if gs == 9:
+            # Pre-populate Step 10 as already evaluated -> must NOT be re-evaluated!
+            (ev_dir / "globalstep00009.json").write_text(
+                json.dumps(
+                    {
+                        "status": "completed",
+                        "global_step": 9,
+                        "step_num": 10,
+                        "version": 10,
+                        "epoch": 0,
+                        "epoch_step": 9,
+                        "online_eval_enabled": True,
+                        "online_eval_ran": True,
+                        "checkpoint_name": name,
+                        "checkpoint_path": str(def_dir / name),
+                        "critic_checkpoint_path": str(cri_dir / name),
+                        "metrics": {
+                            "eval/reward_mean": 0.54,
+                            "eval/pass_frac": 0.54,
+                            "eval/strict_pass": 0.41,
+                        },
+                    }
+                )
+            )
+
+    test_jsonl = tmp_path / "test.jsonl"
+    test_jsonl.write_text(
+        json.dumps(
+            {
+                "problem_description": "Write f(x).",
+                "ground_truth": "def f(x):\n    return x + 1\n",
+                "test_cases": {"t1": "f(1)"},
+            }
+        )
+        + "\n"
+    )
+
+    eval_calls: list[tuple[str, str]] = []
+
+    def fake_eval_server(*, checkpoint_path, policy_base_url, **kwargs):
+        _ = kwargs
+        cname = Path(checkpoint_path).name
+        eval_calls.append((cname, policy_base_url))
+        score = 0.72 if "globalstep19" in cname else 0.65
+        return {
+            "metrics": {
+                "eval/reward_mean": score,
+                "eval/pass_frac": score,
+                "eval/strict_pass": score - 0.1,
+                "eval/qwen3-4b/strict_pass": score,
+                "eval/qwen35-4b/strict_pass": score - 0.2,
+                "eval/qwen38-27b/strict_pass": score - 0.1,
+            },
+            "users": ["qwen3-4b", "qwen35-4b", "qwen38-27b"],
+            "tasks_per_user": 1,
+            "wall_sec": 1.2,
+        }
+
+    monkeypatch.setattr(
+        mod, "evaluate_seen_users_on_dedicated_server", fake_eval_server
+    )
+
+    summary = mod.evaluate_all_checkpoints(
+        run_root=run_root,
+        policy_urls=["http://127.0.0.1:30091", "http://127.0.0.1:30092"],
+        per_gpu_concurrency=4,
+        wait_final_globalstep=29,
+        test_file_override=str(test_jsonl),
+        num_eval_tasks_override=1,
+        sweeper_script=repo_root / "scripts/ailab/checkpoint_stage_sweeper.sh",
+        finalize_staging=True,
+        prune_recover=True,
+    )
+
+    called_ckpts = {c for c, _ in eval_calls}
+    assert "epoch0epochstep9globalstep9" not in called_ckpts
+    assert called_ckpts == {
+        "epoch0epochstep19globalstep19",
+        "epoch0epochstep29globalstep29",
+    }
+    assert summary["num_evaluated_checkpoints"] == 3
+    assert summary["best_checkpoint"]["step_num"] == 20
+    assert summary["latest_checkpoint"]["step_num"] == 30
+    assert (run_root / "eval_curve_summary.md").is_file()
+    # Finalize staging must keep best (step 20) + latest (step 30) on GPFS and stage step 10!
+    assert not (def_dir / "epoch0epochstep9globalstep9").exists()
+    assert (def_dir / "epoch0epochstep19globalstep19").is_dir()
+    assert (def_dir / "epoch0epochstep29globalstep29").is_dir()
