@@ -491,6 +491,8 @@ def colbench_config_summary(
         "critic_user_scenario": config.critic_user_scenario,
         "user_loss_agg_mode": config.user_loss_agg_mode,
         "user_seq_min_tokens": config.user_seq_min_tokens,
+        "user_ema_len_clip_min": config.user_ema_len_clip_min,
+        "user_ema_len_clip_max": config.user_ema_len_clip_max,
         "user_memory_init_path": config.user_memory_init_path,
         "user_pool": [
             {"name": u.name, "llm": u.user_llm, "url": u.user_llm_base_url}

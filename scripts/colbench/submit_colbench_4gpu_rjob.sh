@@ -49,7 +49,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     *)
-      echo "Usage: $0 [--arm all|1user_whiten|uacritic_userseq128|3user_whiten|warmup] [--submit-3jobs] [--dry-run|--submit]" >&2
+      echo "Usage: $0 [--arm all|1user_whiten|uacritic_userseq128|uacritic_emalen|uacritic_bal|3user_whiten|warmup] [--submit-3jobs] [--dry-run|--submit]" >&2
       exit 2
       ;;
   esac
@@ -85,6 +85,8 @@ TRAIN_STEPS="${TRAIN_STEPS:-160}"
 TRAIN_EPOCHS="${TRAIN_EPOCHS:-3}"
 REWARD_MODE="${REWARD_MODE:-pass_frac}"
 USER_SEQ_MIN_TOKENS="${USER_SEQ_MIN_TOKENS:-128}"
+USER_EMA_LEN_CLIP_MIN="${USER_EMA_LEN_CLIP_MIN:-0.5}"
+USER_EMA_LEN_CLIP_MAX="${USER_EMA_LEN_CLIP_MAX:-2.0}"
 GRAD_COS_FREQ="${GRAD_COS_FREQ:-10}"
 CHECKPOINT_EVERY="${CHECKPOINT_EVERY:-10}"
 EVAL_EVERY="${EVAL_EVERY:-20}"
@@ -95,9 +97,13 @@ FINAL_GLOBALSTEP="$(( TRAIN_STEPS - 1 ))"
 WARMUP_ARM="${WARMUP_ARM:-warmup-uacritic-3user-colbench-s${WARMUP_STEPS}}"
 ARM_1USER="${ARM_1USER:-colbench-base-1user-27b-whiten}"
 ARM_UASEQ="${ARM_UASEQ:-colbench-m1-uacritic-userseq${USER_SEQ_MIN_TOKENS}-w${WARMUP_STEPS}mem}"
+ARM_UABAL="${ARM_UABAL:-colbench-m1-uacritic-bal-w${WARMUP_STEPS}mem}"
+ARM_UAEMA="${ARM_UAEMA:-colbench-m1-uacritic-emalen-w${WARMUP_STEPS}mem}"
 ARM_3USER="${ARM_3USER:-colbench-base-3user-whiten}"
 
 RUN_WARMUP_ONLY=0
+RUN_UACRITIC_BAL=0
+RUN_UACRITIC_EMALEN=0
 case "${TARGET_ARM}" in
   all)
     RUN_1USER_WHITEN="${RUN_1USER_WHITEN:-1}"
@@ -110,6 +116,20 @@ case "${TARGET_ARM}" in
     RUN_UACRITIC_USERSEQ=1
     RUN_3USER_WHITEN=0
     DEFAULT_JOB_NAME="lgx-colbench-uacritic-4gpu"
+    ;;
+  uacritic_emalen|user_ema_len)
+    RUN_1USER_WHITEN=0
+    RUN_UACRITIC_USERSEQ=0
+    RUN_UACRITIC_EMALEN=1
+    RUN_3USER_WHITEN=0
+    DEFAULT_JOB_NAME="lgx-colbench-uacritic-emalen-4gpu"
+    ;;
+  uacritic_bal|bal)
+    RUN_1USER_WHITEN=0
+    RUN_UACRITIC_USERSEQ=0
+    RUN_UACRITIC_BAL=1
+    RUN_3USER_WHITEN=0
+    DEFAULT_JOB_NAME="lgx-colbench-uacritic-bal-4gpu"
     ;;
   3user_whiten)
     RUN_1USER_WHITEN=0
@@ -131,7 +151,7 @@ case "${TARGET_ARM}" in
     DEFAULT_JOB_NAME="lgx-colbench-warmup-4gpu"
     ;;
   *)
-    echo "Unknown --arm '${TARGET_ARM}' (expected all|1user_whiten|uacritic_userseq128|3user_whiten|warmup)" >&2
+    echo "Unknown --arm '${TARGET_ARM}' (expected all|1user_whiten|uacritic_userseq128|uacritic_emalen|uacritic_bal|3user_whiten|warmup)" >&2
     exit 2
     ;;
 esac
@@ -211,6 +231,8 @@ COMMON_ENV=(
   TRAIN_EPOCHS="$TRAIN_EPOCHS"
   REWARD_MODE="$REWARD_MODE"
   USER_SEQ_MIN_TOKENS="$USER_SEQ_MIN_TOKENS"
+  USER_EMA_LEN_CLIP_MIN="$USER_EMA_LEN_CLIP_MIN"
+  USER_EMA_LEN_CLIP_MAX="$USER_EMA_LEN_CLIP_MAX"
   GRAD_COS_FREQ="$GRAD_COS_FREQ"
   CHECKPOINT_EVERY="$CHECKPOINT_EVERY"
   EVAL_EVERY="$EVAL_EVERY"
@@ -218,11 +240,13 @@ COMMON_ENV=(
   WARMUP_ARM="$WARMUP_ARM"
   ARM_1USER="$ARM_1USER"
   ARM_UASEQ="$ARM_UASEQ"
+  ARM_UABAL="$ARM_UABAL"
+  ARM_UAEMA="$ARM_UAEMA"
   ARM_3USER="$ARM_3USER"
   STAGE_TO_GDRIVE=1
 )
 
-if [[ "$RUN_WARMUP_ONLY" -eq 1 || "$RUN_UACRITIC_USERSEQ" -eq 1 ]]; then
+if [[ "$RUN_WARMUP_ONLY" -eq 1 || "$RUN_UACRITIC_USERSEQ" -eq 1 || "$RUN_UACRITIC_EMALEN" -eq 1 || "$RUN_UACRITIC_BAL" -eq 1 ]]; then
   WARMUP_MEM="\$STUDY_ROOT/$WARMUP_ARM/user_memory_state.json"
   (
     flock -x 9
@@ -257,6 +281,30 @@ if [[ "$RUN_UACRITIC_USERSEQ" -eq 1 ]]; then
       env "\${COMMON_ENV[@]}" bash "\$REPO/scripts/colbench/run_colbench_ppo.sh" uacritic_userseq128 formal
     fi
   ) 9>"\$STUDY_ROOT/.lock-${ARM_UASEQ}"
+fi
+
+if [[ "$RUN_UACRITIC_EMALEN" -eq 1 ]]; then
+  (
+    flock -n 9 || { echo "ERROR: Lock held for $ARM_UAEMA" >&2; exit 1; }
+    if find "\$STUDY_ROOT/$ARM_UAEMA/checkpoints" -type d -name "*globalstep${FINAL_GLOBALSTEP}" 2>/dev/null | grep -q .; then
+      echo "=== SKIP $ARM_UAEMA (globalstep${FINAL_GLOBALSTEP} already complete) ==="
+    else
+      echo "=== Arm 2-EMA (UA-PPO user_ema_len): $ARM_UAEMA (${TRAIN_STEPS} steps + GPU0 async 3-user eval) ==="
+      env "\${COMMON_ENV[@]}" bash "\$REPO/scripts/colbench/run_colbench_ppo.sh" uacritic_emalen formal
+    fi
+  ) 9>"\$STUDY_ROOT/.lock-${ARM_UAEMA}"
+fi
+
+if [[ "$RUN_UACRITIC_BAL" -eq 1 ]]; then
+  (
+    flock -n 9 || { echo "ERROR: Lock held for $ARM_UABAL" >&2; exit 1; }
+    if find "\$STUDY_ROOT/$ARM_UABAL/checkpoints" -type d -name "*globalstep${FINAL_GLOBALSTEP}" 2>/dev/null | grep -q .; then
+      echo "=== SKIP $ARM_UABAL (globalstep${FINAL_GLOBALSTEP} already complete) ==="
+    else
+      echo "=== Arm 2-BAL (UA-PPO user_bal): $ARM_UABAL (${TRAIN_STEPS} steps + GPU0 async 3-user eval) ==="
+      env "\${COMMON_ENV[@]}" bash "\$REPO/scripts/colbench/run_colbench_ppo.sh" uacritic_bal formal
+    fi
+  ) 9>"\$STUDY_ROOT/.lock-${ARM_UABAL}"
 fi
 
 if [[ "$RUN_3USER_WHITEN" -eq 1 ]]; then

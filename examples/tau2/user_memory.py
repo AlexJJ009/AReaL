@@ -32,6 +32,7 @@ VALID_USER_LOSS_AGG_MODES = frozenset(
     {
         "none",
         "user_bal",
+        "user_ema_len",
         "user_seq",
         "user_weight",
         "user_high_sr",
@@ -184,11 +185,12 @@ class EpochStratifiedUserDataset:
 
 @dataclass
 class UserMemoryState:
-    """Compact RL-native state per user: 3 floats + 1 int."""
+    """Compact RL-native state per user: 4 floats + 1 int."""
 
     long_sr: float = 0.0
     short_sr: float = 0.0
     long_res_var: float = 0.0
+    long_asst_tokens: float = 0.0
     n: int = 0
 
 
@@ -212,6 +214,8 @@ class OnlineUserMemory:
         eta_in_denom: bool = False,
         default_prior_sr: float = 0.5,
         seq_min_tokens: int = 0,
+        ema_len_clip_min: float = 0.5,
+        ema_len_clip_max: float = 2.0,
     ) -> None:
         if not user_names:
             raise ValueError("user_names must be non-empty")
@@ -234,6 +238,18 @@ class OnlineUserMemory:
             or seq_min_tokens < 0
         ):
             raise ValueError("seq_min_tokens must be a non-negative integer")
+        if (
+            isinstance(ema_len_clip_min, bool)
+            or isinstance(ema_len_clip_max, bool)
+            or not math.isfinite(float(ema_len_clip_min))
+            or not math.isfinite(float(ema_len_clip_max))
+            or float(ema_len_clip_min) <= 0.0
+            or float(ema_len_clip_min) > 1.0
+            or float(ema_len_clip_max) < 1.0
+        ):
+            raise ValueError(
+                "ema_len_clip_min/max must satisfy 0 < ema_len_clip_min <= 1.0 <= ema_len_clip_max"
+            )
         if loss_agg_mode not in VALID_USER_LOSS_AGG_MODES:
             raise ValueError(
                 f"Unsupported loss_agg_mode={loss_agg_mode!r}, expected one of "
@@ -253,6 +269,8 @@ class OnlineUserMemory:
         self.eta_in_denom = bool(eta_in_denom)
         self.default_prior_sr = float(default_prior_sr)
         self.seq_min_tokens = int(seq_min_tokens)
+        self.ema_len_clip_min = float(ema_len_clip_min)
+        self.ema_len_clip_max = float(ema_len_clip_max)
 
         self.step: int = 0
         self.states: dict[int, UserMemoryState] = {
@@ -312,7 +330,11 @@ class OnlineUserMemory:
         return ev + self.lambda_p * delta_p
 
     def update_user(
-        self, uid: int, rewards: Sequence[float], residuals_sq: Sequence[float]
+        self,
+        uid: int,
+        rewards: Sequence[float],
+        residuals_sq: Sequence[float],
+        token_counts: Sequence[int | float] | None = None,
     ) -> None:
         """Update one user's dual-timescale memory with async count-scaled EMA."""
         m = len(rewards)
@@ -320,13 +342,22 @@ class OnlineUserMemory:
             return
         if len(residuals_sq) != m:
             raise ValueError("rewards and residuals_sq length mismatch")
+        if token_counts is not None and len(token_counts) != m:
+            raise ValueError("rewards and token_counts length mismatch")
         st = self._ensure_user(uid)
         batch_sr = sum(rewards) / m
         batch_res_var = sum(residuals_sq) / m
+        batch_asst_tokens = (
+            sum(float(t) for t in token_counts) / m
+            if token_counts is not None
+            else None
+        )
         if st.n == 0:
             st.long_sr = batch_sr
             st.short_sr = batch_sr
             st.long_res_var = batch_res_var
+            if batch_asst_tokens is not None and batch_asst_tokens > 0.0:
+                st.long_asst_tokens = batch_asst_tokens
             st.n = m
             return
         alpha_l = 1.0 - math.exp(-m / self.window_long)
@@ -334,6 +365,13 @@ class OnlineUserMemory:
         st.long_sr = (1.0 - alpha_l) * st.long_sr + alpha_l * batch_sr
         st.short_sr = (1.0 - alpha_s) * st.short_sr + alpha_s * batch_sr
         st.long_res_var = (1.0 - alpha_l) * st.long_res_var + alpha_l * batch_res_var
+        if batch_asst_tokens is not None and batch_asst_tokens > 0.0:
+            if st.long_asst_tokens <= 0.0:
+                st.long_asst_tokens = batch_asst_tokens
+            else:
+                st.long_asst_tokens = (
+                    1.0 - alpha_l
+                ) * st.long_asst_tokens + alpha_l * batch_asst_tokens
         st.n += m
 
     def render_critic_memory_prefix(
@@ -430,6 +468,7 @@ class OnlineUserMemory:
         residuals: Sequence[float],
         token_counts: Sequence[int],
         is_valid: Sequence[bool],
+        ema_tokens_override: Mapping[int, float] | None = None,
     ) -> tuple[list[float], dict[int, float], dict[int, list[float]]]:
         """Compute exact post-adv_norm actor weights c_i for the global batch.
 
@@ -532,6 +571,26 @@ class OnlineUserMemory:
                 for i in idxs:
                     eff_t = max(token_counts[i], self.seq_min_tokens)
                     c_weights[i] = w_u * (1.0 / m_u) * (n_total / eff_t)
+            elif self.loss_agg_mode == "user_ema_len":
+                m_u = len(idxs)
+                d_u = float(sum(token_counts[i] for i in idxs))
+                if d_u <= 0 or m_u <= 0:
+                    continue
+                batch_mean = d_u / m_u
+                ema_len = (
+                    float(ema_tokens_override.get(u, 0.0))
+                    if ema_tokens_override is not None
+                    else self._ensure_user(u).long_asst_tokens
+                )
+                if ema_len > 0.0:
+                    ratio = batch_mean / ema_len
+                    scale = max(
+                        self.ema_len_clip_min, min(self.ema_len_clip_max, ratio)
+                    )
+                else:
+                    scale = 1.0
+                for i in idxs:
+                    c_weights[i] = w_u * eta_by_idx[i] * scale * (n_total / d_u)
             else:
                 if self.eta_in_denom:
                     d_u = sum(eta_by_idx[i] * token_counts[i] for i in idxs)
@@ -564,7 +623,7 @@ class OnlineUserMemory:
         has_behavior: dict[str, bool] = {k: False for k in flat_behavior}
         group_rows: list[tuple[dict[str, Any], int, int]] = []
 
-        by_user_obs: dict[int, list[tuple[float, float]]] = defaultdict(list)
+        by_user_obs: dict[int, list[tuple[float, float, int]]] = defaultdict(list)
 
         for group in groups:
             padding_t = RTensor.localize(group.get("is_padding"))
@@ -659,14 +718,21 @@ class OnlineUserMemory:
                         float(beh_tensors[bk][r].item()) if bk in beh_tensors else 0.0
                     )
                 if valid:
-                    by_user_obs[uid].append((rew, res * res))
+                    by_user_obs[uid].append((rew, res * res, tc))
 
-        # Update online memory with step k observations (detached rewards & values).
+        # Snapshot causal step-(k-1) per-user EMA assistant token length before step k update
+        # so user_ema_len denominator is strictly independent of current batch sampled lengths.
+        prev_ema_tokens = {
+            uid: self._ensure_user(uid).long_asst_tokens for uid in by_user_obs
+        }
+
+        # Update online memory with step k observations (detached rewards, values & token counts).
         for uid, obs in by_user_obs.items():
             self.update_user(
                 uid,
-                [r for r, _ in obs],
-                [e2 for _, e2 in obs],
+                [r for r, _, _ in obs],
+                [e2 for _, e2, _ in obs],
+                token_counts=[tc for _, _, tc in obs],
             )
 
         c_weights, w_by_user, etas_by_user = self.compute_weights(
@@ -675,6 +741,7 @@ class OnlineUserMemory:
             residuals=flat_residuals,
             token_counts=flat_tokens,
             is_valid=flat_valid,
+            ema_tokens_override=prev_ema_tokens,
         )
 
         # Attach actor-only weights only when loss aggregation is active.
@@ -700,6 +767,7 @@ class OnlineUserMemory:
             has_behavior=has_behavior,
             w_by_user=w_by_user,
             etas_by_user=etas_by_user,
+            prev_ema_tokens=prev_ema_tokens,
         )
         self.step += 1
         return stats
@@ -707,7 +775,7 @@ class OnlineUserMemory:
     def _build_stats(
         self,
         *,
-        by_user_obs: Mapping[int, list[tuple[float, float]]],
+        by_user_obs: Mapping[int, list[tuple[float, float, int]]],
         flat_user_ids: Sequence[int],
         flat_rewards: Sequence[float],
         flat_mean_v: Sequence[float],
@@ -718,6 +786,7 @@ class OnlineUserMemory:
         has_behavior: Mapping[str, bool],
         w_by_user: Mapping[int, float],
         etas_by_user: Mapping[int, list[float]],
+        prev_ema_tokens: Mapping[int, float],
     ) -> dict[str, float]:
         toks_by_user: dict[int, int] = defaultdict(int)
         asst_all: dict[int, list[int]] = defaultdict(list)
@@ -778,6 +847,7 @@ class OnlineUserMemory:
             stats[f"{prefix}/shrunk_long_sr"] = p_long
             stats[f"{prefix}/delta_p"] = p_short - p_long
             stats[f"{prefix}/long_res_var"] = st.long_res_var
+            stats[f"{prefix}/long_asst_tokens"] = st.long_asst_tokens
             stats[f"{prefix}/ev"] = ev
             stats[f"{prefix}/score"] = self.user_score(uid)
             stats[f"{prefix}/batch_episodes"] = float(m_u)
@@ -787,8 +857,8 @@ class OnlineUserMemory:
             stats[f"{prefix}/eta_mean"] = sum(etas) / len(etas) if etas else 1.0
             stats[f"{prefix}/eta_min"] = min(etas) if etas else 1.0
             if m_u > 0:
-                batch_sr = sum(r for r, _ in obs) / m_u
-                batch_mse = sum(e2 for _, e2 in obs) / m_u
+                batch_sr = sum(r for r, _, _ in obs) / m_u
+                batch_mse = sum(e2 for _, e2, _ in obs) / m_u
                 batch_var = batch_sr * (1.0 - batch_sr) + self.ev_eps
                 stats[f"{prefix}/batch_sr"] = batch_sr
                 stats[f"{prefix}/batch_mse"] = batch_mse
@@ -798,9 +868,20 @@ class OnlineUserMemory:
                 vb = val_bias_by_user[uid]
                 stats[f"critic/{uname}/val_bias"] = sum(vb) / len(vb)
                 stats[f"{prefix}/val_bias"] = sum(vb) / len(vb)
-                stats[f"{prefix}/asst_tokens_mean"] = sum(asst_all[uid]) / len(
-                    asst_all[uid]
-                )
+                asst_mean = sum(asst_all[uid]) / len(asst_all[uid])
+                stats[f"{prefix}/asst_tokens_mean"] = asst_mean
+                prev_ema = float(prev_ema_tokens.get(uid, 0.0))
+                raw_ratio = (asst_mean / prev_ema) if prev_ema > 0.0 else 1.0
+                stats[f"{prefix}/ema_len_ratio"] = raw_ratio
+                if self.loss_agg_mode == "user_ema_len":
+                    stats[f"{prefix}/ema_len_scale"] = (
+                        max(
+                            self.ema_len_clip_min,
+                            min(self.ema_len_clip_max, raw_ratio),
+                        )
+                        if prev_ema > 0.0
+                        else 1.0
+                    )
                 stats[f"{prefix}/total_tokens_mean"] = sum(tot_all[uid]) / len(
                     tot_all[uid]
                 )
@@ -847,6 +928,9 @@ class OnlineUserMemory:
         }
         if self.seq_min_tokens != 0:
             cfg["seq_min_tokens"] = self.seq_min_tokens
+        if self.ema_len_clip_min != 0.5 or self.ema_len_clip_max != 2.0:
+            cfg["ema_len_clip_min"] = self.ema_len_clip_min
+            cfg["ema_len_clip_max"] = self.ema_len_clip_max
         return {
             "version": 1,
             "user_names": list(self.user_names),
@@ -857,6 +941,7 @@ class OnlineUserMemory:
                     "long_sr": st.long_sr,
                     "short_sr": st.short_sr,
                     "long_res_var": st.long_res_var,
+                    "long_asst_tokens": st.long_asst_tokens,
                     "n": st.n,
                 }
                 for uid, st in sorted(self.states.items())
@@ -882,6 +967,7 @@ class OnlineUserMemory:
                 long_sr=float(raw["long_sr"]),
                 short_sr=float(raw["short_sr"]),
                 long_res_var=float(raw["long_res_var"]),
+                long_asst_tokens=float(raw.get("long_asst_tokens", 0.0)),
                 n=int(raw["n"]),
             )
 
@@ -889,8 +975,8 @@ class OnlineUserMemory:
         """Warm-start per-user statistics from a prior run (e.g., critic-only warmup).
 
         Unlike ``load_state_dict`` (strict same-run crash recovery), this imports
-        calibrated ``(long_sr, short_sr, long_res_var, n)`` across different
-        ``loss_agg_mode`` / ``seq_min_tokens`` settings and leaves ``self.step = 0``.
+        calibrated ``(long_sr, short_sr, long_res_var, long_asst_tokens, n)`` across
+        different ``loss_agg_mode`` / ``seq_min_tokens`` settings and leaves ``self.step = 0``.
         """
         if state.get("version") != 1:
             raise ValueError(f"Unsupported OnlineUserMemory state version: {state}")
@@ -908,6 +994,7 @@ class OnlineUserMemory:
                 long_sr=float(raw["long_sr"]),
                 short_sr=float(raw["short_sr"]),
                 long_res_var=float(raw["long_res_var"]),
+                long_asst_tokens=float(raw.get("long_asst_tokens", 0.0)),
                 n=int(raw["n"]),
             )
         self.states = loaded

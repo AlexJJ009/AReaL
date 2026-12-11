@@ -5,12 +5,14 @@
 #                  that persists both the critic checkpoint and `user_memory_state.json`.
 #   2) bal       : Control ablation loading the new warmup critic + OnlineUserMemory,
 #                  keeping `user_loss_agg_mode=user_bal` + dynamics metrics.
-#   3) user_seq  : Method arm loading the new warmup critic + OnlineUserMemory,
-#                  switching to trajectory-level length normalization
-#                  (`user_loss_agg_mode=user_seq`, `user_seq_min_tokens=128`) + dynamics metrics.
+#   3) user_seq     : Method arm loading the new warmup critic + OnlineUserMemory,
+#                     switching to trajectory-level length normalization
+#                     (`user_loss_agg_mode=user_seq`, `user_seq_min_tokens=128`) + dynamics metrics.
+#   4) user_ema_len : Method arm using causal per-user EMA assistant token length denominator
+#                     (`user_loss_agg_mode=user_ema_len`, clip `[0.5, 2.0]`) + dynamics metrics.
 #
 # Usage:
-#   run_uacritic_user_seq_suite.sh <warmup|bal|user_seq|all> [formal|smoke] [--check-config] [overrides...]
+#   run_uacritic_user_seq_suite.sh <warmup|bal|user_seq|user_ema_len|all> [formal|smoke] [--check-config] [overrides...]
 #
 # Example (check config only, CPU-safe):
 #   run_uacritic_user_seq_suite.sh user_seq formal --check-config
@@ -21,9 +23,9 @@ D="${D:-/root/phai-data/lgx}"
 
 STAGE="${1:-}"
 case "${STAGE}" in
-  warmup|bal|user_seq|all) shift ;;
+  warmup|bal|user_seq|user_ema_len|all) shift ;;
   *)
-    echo "Usage: $0 <warmup|bal|user_seq|all> [formal|smoke] [--check-config] [overrides...]" >&2
+    echo "Usage: $0 <warmup|bal|user_seq|user_ema_len|all> [formal|smoke] [--check-config] [overrides...]" >&2
     exit 2
     ;;
 esac
@@ -51,7 +53,10 @@ WARMUP_STEPS="${WARMUP_STEPS:-30}"
 WARMUP_ARM="${WARMUP_ARM:-warmup-uacritic-3user-retail-s${WARMUP_STEPS}}"
 BAL_ARM="${BAL_ARM:-retail-m1-uacritic-bal-w${WARMUP_STEPS}mem}"
 USER_SEQ_ARM="${USER_SEQ_ARM:-retail-m1-uacritic-userseq128-w${WARMUP_STEPS}mem}"
+USER_EMA_LEN_ARM="${USER_EMA_LEN_ARM:-retail-m1-uacritic-emalen-w${WARMUP_STEPS}mem}"
 USER_SEQ_MIN_TOKENS="${USER_SEQ_MIN_TOKENS:-128}"
+USER_EMA_LEN_CLIP_MIN="${USER_EMA_LEN_CLIP_MIN:-0.5}"
+USER_EMA_LEN_CLIP_MAX="${USER_EMA_LEN_CLIP_MAX:-2.0}"
 GRAD_COS_FREQ="${GRAD_COS_FREQ:-10}"
 TRAIN_EPOCHS="${TRAIN_EPOCHS:-24}"
 
@@ -123,6 +128,8 @@ run_rl_arm() {
       "num_critic_only_steps=0" \
       "user_loss_agg_mode=${agg_mode}" \
       "user_seq_min_tokens=${min_tok}" \
+      "user_ema_len_clip_min=${USER_EMA_LEN_CLIP_MIN}" \
+      "user_ema_len_clip_max=${USER_EMA_LEN_CLIP_MAX}" \
       "user_grad_cosine_freq=${GRAD_COS_FREQ}" \
       "${mem_ovr[@]}" \
       "${EXTRA_ARGS[@]}"
@@ -137,6 +144,9 @@ case "${STAGE}" in
     ;;
   user_seq)
     run_rl_arm "${USER_SEQ_ARM}" "user_seq" "${USER_SEQ_MIN_TOKENS}"
+    ;;
+  user_ema_len)
+    run_rl_arm "${USER_EMA_LEN_ARM}" "user_ema_len" 0
     ;;
   all)
     run_warmup

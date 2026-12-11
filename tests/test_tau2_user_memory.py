@@ -815,3 +815,120 @@ def test_actor_per_user_grad_cosine_packed_multi_microbatch():
     assert "grad_cos/u0_vs_u1" in res, f"Expected grad_cos/u0_vs_u1, got {res}"
     assert math.isclose(res["grad_cos/u0_vs_u1"], -1.0, abs_tol=1e-5)
     assert res["grad_norm/u0"] > 0.0 and res["grad_norm/u1"] > 0.0
+
+
+def test_user_ema_len_causal_formula_clipping_and_legacy_compat():
+    # Cold start: uninitialized EMA falls back cleanly to user_bal (scale=1.0).
+    mem = OnlineUserMemory(
+        ["u0", "u1"],
+        window_long=20.0,
+        loss_agg_mode="user_ema_len",
+        ema_len_clip_min=0.5,
+        ema_len_clip_max=2.0,
+    )
+    c_cold, _, _ = mem.compute_weights(
+        user_ids=[0, 0, 1],
+        rewards=[1.0, 0.0, 1.0],
+        residuals=[0.0, 0.0, 0.0],
+        token_counts=[100, 300, 100],
+        is_valid=[True, True, True],
+    )
+    # u0: m=2, d=400, N=500 -> w_u=0.5 * (500/400) = 0.625 (same for short & long traj!)
+    assert math.isclose(c_cold[0], 0.625, rel_tol=1e-6)
+    assert math.isclose(c_cold[1], 0.625, rel_tol=1e-6)
+    # u1: m=1, d=100, N=500 -> 0.5 * (500/100) = 2.5
+    assert math.isclose(c_cold[2], 2.5, rel_tol=1e-6)
+
+    # Seed causal EMA: u0 avg=200, u1 avg=100.
+    mem.update_user(0, [1.0, 0.0], [0.0, 0.0], token_counts=[200, 200])
+    mem.update_user(1, [1.0], [0.0], token_counts=[100])
+    assert math.isclose(mem.states[0].long_asst_tokens, 200.0)
+    assert math.isclose(mem.states[1].long_asst_tokens, 100.0)
+
+    # In-band step: u0 has [100, 500] (batch_mean=300, ratio=1.5 in [0.5, 2.0]);
+    # u1 has [80] (batch_mean=80, ratio=0.8 in [0.5, 2.0]). N_total = 680.
+    # Under token_mean reduction, user u's contribution is w_u * sum(L_i * l_i) / (m_u * L_ema).
+    c_mid, _, _ = mem.compute_weights(
+        user_ids=[0, 0, 1],
+        rewards=[1.0, 0.0, 1.0],
+        residuals=[0.0, 0.0, 0.0],
+        token_counts=[100, 500, 80],
+        is_valid=[True, True, True],
+    )
+    # Both u0 trajectories get identical per-token weight (no 1/L_i intra-user bias):
+    # c = 0.5 * 680 / (2 * 200) = 0.85
+    assert math.isclose(c_mid[0], 0.85, rel_tol=1e-6)
+    assert math.isclose(c_mid[1], 0.85, rel_tol=1e-6)
+    # u1: c = 0.5 * 680 / (1 * 100) = 3.4
+    assert math.isclose(c_mid[2], 3.4, rel_tol=1e-6)
+
+    # Clipping test: u0 explodes to 1000 (ratio=5.0 -> clamped to 2.0),
+    # u1 shrinks to 20 (ratio=0.2 -> clamped to 0.5). N_total = 1020.
+    c_clip, _, _ = mem.compute_weights(
+        user_ids=[0, 1],
+        rewards=[0.0, 1.0],
+        residuals=[0.0, 0.0],
+        token_counts=[1000, 20],
+        is_valid=[True, True],
+    )
+    # Total token-weighted share for u0 is capped at w_u * 2.0 = 1.0 (not 2.5!)
+    assert math.isclose(c_clip[0] * 1000 / 1020, 0.5 * 2.0, rel_tol=1e-6)
+    # Total token-weighted share for u1 is floored at w_u * 0.5 = 0.25 (not 0.1!)
+    assert math.isclose(c_clip[1] * 20 / 1020, 0.5 * 0.5, rel_tol=1e-6)
+
+    # process_batch uses step-(k-1) causal EMA (before updating with step-k lengths)
+    # and records long_asst_tokens, ema_len_ratio, and ema_len_scale.
+    g0 = _make_group(0, reward=0.0, values=[0.5] * 5, loss_mask=[0, 1, 1, 1, 1])  # L=4
+    g1 = _make_group(1, reward=1.0, values=[0.5] * 5, loss_mask=[0, 1, 1, 0, 0])  # L=2
+    mem_pb = OnlineUserMemory(
+        ["u0", "u1"], window_long=10.0, loss_agg_mode="user_ema_len"
+    )
+    # Step 0: cold start -> ema_len_scale=1.0, updates long_asst_tokens to [4.0, 2.0].
+    st0 = mem_pb.process_batch([g0, g1])
+    assert math.isclose(st0["user_memory/u0/ema_len_scale"], 1.0)
+    assert math.isclose(st0["user_memory/u0/long_asst_tokens"], 4.0)
+    assert math.isclose(st0["user_memory/u1/long_asst_tokens"], 2.0)
+
+    # Step 1: u0 shrinks to L=2 (ratio = 2/4 = 0.5), u1 doubles to L=4 (ratio = 4/2 = 2.0)
+    g0_s = _make_group(
+        0, reward=1.0, values=[0.5] * 5, loss_mask=[0, 1, 1, 0, 0]
+    )  # L=2
+    g1_l = _make_group(
+        1, reward=0.0, values=[0.5] * 5, loss_mask=[0, 1, 1, 1, 1]
+    )  # L=4
+    st1 = mem_pb.process_batch([g0_s, g1_l])
+    assert math.isclose(st1["user_memory/u0/ema_len_ratio"], 0.5, rel_tol=1e-6)
+    assert math.isclose(st1["user_memory/u0/ema_len_scale"], 0.5, rel_tol=1e-6)
+    assert math.isclose(st1["user_memory/u1/ema_len_ratio"], 2.0, rel_tol=1e-6)
+    assert math.isclose(st1["user_memory/u1/ema_len_scale"], 2.0, rel_tol=1e-6)
+    # Verify causal weights attached to groups used prev EMA (4.0 and 2.0), not post-update EMA!
+    # N_total=6; u0: 0.5 * 0.5 * (6/2) = 0.75; u1: 0.5 * 2.0 * (6/4) = 1.5
+    assert math.isclose(float(g0_s["user_aware_weight"][0, 0]), 0.75, rel_tol=1e-6)
+    assert math.isclose(float(g1_l["user_aware_weight"][0, 0]), 1.5, rel_tol=1e-6)
+
+    # Legacy state_dict without long_asst_tokens loads cleanly (defaults to 0.0).
+    legacy = {
+        "version": 1,
+        "user_names": ["u0", "u1"],
+        "step": 30,
+        "config": mem_pb.state_dict()["config"],
+        "states": {
+            "0": {"long_sr": 0.3, "short_sr": 0.35, "long_res_var": 0.1, "n": 40},
+            "1": {"long_sr": 0.6, "short_sr": 0.65, "long_res_var": 0.1, "n": 40},
+        },
+    }
+    mem_legacy = OnlineUserMemory(
+        ["u0", "u1"], window_long=10.0, loss_agg_mode="user_ema_len"
+    )
+    mem_legacy.load_stats_from_state_dict(legacy)
+    assert mem_legacy.states[0].long_asst_tokens == 0.0
+    assert mem_legacy.states[0].n == 40
+    # First update after legacy warm-start initializes long_asst_tokens directly to batch mean.
+    mem_legacy.update_user(0, [1.0], [0.0], token_counts=[350])
+    assert math.isclose(mem_legacy.states[0].long_asst_tokens, 350.0)
+
+    # Validation guard on invalid clip bounds
+    with pytest.raises(ValueError, match="ema_len_clip_min/max"):
+        OnlineUserMemory(["u0"], loss_agg_mode="user_ema_len", ema_len_clip_min=1.5)
+    with pytest.raises(ValueError, match="ema_len_clip_min/max"):
+        OnlineUserMemory(["u0"], loss_agg_mode="user_ema_len", ema_len_clip_max=0.8)

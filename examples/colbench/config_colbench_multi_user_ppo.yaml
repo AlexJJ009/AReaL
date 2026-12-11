@@ -33,6 +33,8 @@ actor:
 user_memory_enabled: true
 user_loss_agg_mode: none
 user_seq_min_tokens: 0
+user_ema_len_clip_min: 0.5
+user_ema_len_clip_max: 2.0
 user_memory_init_path: null
 user_grad_cosine_freq: 10
 
