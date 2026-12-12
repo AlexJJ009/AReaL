@@ -315,6 +315,7 @@ class Tau2PPOTrainer(Tau2AsyncEvalTrainer):
             or getattr(config.econfig, "user_pool", None)
             or getattr(config, "critic_user_memory", False)
             or getattr(config, "user_loss_agg_mode", "none") != "none"
+            or getattr(config.actor, "user_adv_norm", False)
         )
 
     def _expected_recovery_trainer_state(self, config):
@@ -326,6 +327,8 @@ class Tau2PPOTrainer(Tau2AsyncEvalTrainer):
             ]
         if self._uses_user_memory(config):
             expected["user_memory_loss_agg_mode"] = config.user_loss_agg_mode
+        if getattr(config.actor, "user_adv_norm", False):
+            expected["user_adv_norm"] = True
         return expected
 
     def _init_impl(self, config, *args, **kwargs):
@@ -441,6 +444,8 @@ class Tau2PPOTrainer(Tau2AsyncEvalTrainer):
                 user_memory=self._user_memory.state_dict(),
                 user_memory_loss_agg_mode=self._user_memory.loss_agg_mode,
             )
+        if getattr(self.config.actor, "user_adv_norm", False):
+            state["user_adv_norm"] = True
         return state
 
     def _save_training_state(

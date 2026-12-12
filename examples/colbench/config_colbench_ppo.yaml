@@ -121,6 +121,7 @@ eval_gconfig:
 
 actor:
   per_episode_microbatching: false
+  user_adv_norm: false
   backend: fsdp:d2p1t1
   experiment_name: ${experiment_name}
   trial_name: ${trial_name}

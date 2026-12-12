@@ -395,7 +395,7 @@ def test_configs_schedule_and_overlap_guards_for_all_three_arms(tmp_path: Path):
     assert cfg_arm3.critic_user_memory is False
     assert cfg_arm3.user_loss_agg_mode == "none"
 
-    # 3b. Turn-level UA-PPO arms: turn_mean and turn_sqrt (floor=64)
+    # 3b. Turn-level UA-PPO arms: turn_mean and turn_sqrt (floor=64) + user_adv_norm variants
     for tmode in ("turn_mean", "turn_sqrt"):
         cfg_turn, _ = load_expr_config(
             [
@@ -413,7 +413,27 @@ def test_configs_schedule_and_overlap_guards_for_all_three_arms(tmp_path: Path):
         assert cfg_turn.user_loss_agg_mode == tmode
         assert cfg_turn.user_turn_min_tokens == 64
         assert cfg_turn.actor.adv_norm.mean_level is None
+        assert cfg_turn.actor.user_adv_norm is False
         assert cfg_turn.critic_user_memory is True
+
+    for uw_mode in ("user_bal", "turn_mean"):
+        cfg_uw, _ = load_expr_config(
+            [
+                "--config",
+                str(multi_yaml),
+                f"cluster.fileroot={tmp_path / f'uw_{uw_mode}'}",
+                f"trial_name=colbench-m1-uacritic-userwhiten-{uw_mode}-w20mem",
+                "actor.user_adv_norm=true",
+                "critic_user_memory=true",
+                f"user_loss_agg_mode={uw_mode}",
+                "user_turn_min_tokens=64",
+            ],
+            ColBenchPPOConfig,
+        )
+        validate_colbench_recipe(cfg_uw)
+        assert cfg_uw.actor.user_adv_norm is True
+        assert cfg_uw.user_loss_agg_mode == uw_mode
+        assert cfg_uw.critic_user_memory is True
 
     # 4. Guard checks: reject offline_15k leakage file & reject train/test overlap!
     with pytest.raises(ValueError, match="offline_15k"):
@@ -648,3 +668,89 @@ def test_parallel_4gpu_ckpt_curve_evaluator_skips_done_and_finalizes(
     assert not (def_dir / "epoch0epochstep9globalstep9").exists()
     assert (def_dir / "epoch0epochstep19globalstep19").is_dir()
     assert (def_dir / "epoch0epochstep29globalstep29").is_dir()
+
+
+def test_run_colbench_ppo_nowarm_presets_ignore_existing_warmup_artifacts(
+    tmp_path: Path,
+):
+    """Regression: when warmup-uacritic-3user-colbench-s20 already exists on GPFS,
+    *_nowarm presets must still resolve cold-start critic_path==actor_path,
+    user_memory_init_path=null, and *-nowarm trial names."""
+    import os
+    import re
+    import subprocess
+
+    import yaml
+
+    repo_root = Path(__file__).resolve().parents[1]
+    study_root = tmp_path / "colbench-user-aware-ppo"
+    warmup_dir = study_root / "warmup-uacritic-3user-colbench-s20"
+    fake_critic_ckpt = (
+        warmup_dir
+        / "checkpoints/root/colbench-user-aware-ppo/warmup/critic/epoch0epochstep19globalstep19"
+    )
+    fake_critic_ckpt.mkdir(parents=True)
+    fake_mem = warmup_dir / "user_memory_state.json"
+    fake_mem.write_text('{"step": 20, "states": {}}\n', encoding="utf-8")
+
+    def _check_preset(preset: str) -> dict:
+        proc = subprocess.run(
+            [
+                "bash",
+                str(repo_root / "scripts/colbench/run_colbench_ppo.sh"),
+                preset,
+                "formal",
+                "--check-config",
+            ],
+            cwd=repo_root,
+            env={**os.environ, "COLBENCH_PPO_ARTIFACT_ROOT": str(tmp_path)},
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        marker = "ColBench PPO resolved summary:\n"
+        clean_stdout = re.sub(r"\x1b\[[0-9;]*m", "", proc.stdout)
+        idx = clean_stdout.index(marker) + len(marker)
+        return yaml.safe_load(clean_stdout[idx:])
+
+    # Warmed preset MUST pick up existing warmup critic + memory:
+    warm_tmean = _check_preset("uacritic_turn_mean")
+    assert warm_tmean["trial_name"] == "colbench-m1-uacritic-turnmean64-w20mem"
+    assert warm_tmean["critic_path"] == str(fake_critic_ckpt)
+    assert warm_tmean["user_memory_init_path"] == str(fake_mem)
+    assert warm_tmean["user_adv_norm"] is False
+
+    # Cold-start *_nowarm presets MUST ignore existing warmup artifacts on disk:
+    for preset, exp_trial, exp_agg, exp_uadv in (
+        (
+            "uacritic_turn_mean_nowarm",
+            "colbench-m1-uacritic-turnmean64-nowarm",
+            "turn_mean",
+            False,
+        ),
+        (
+            "uacritic_userwhiten_turn_mean_nowarm",
+            "colbench-m1-uacritic-userwhiten-turnmean64-nowarm",
+            "turn_mean",
+            True,
+        ),
+        (
+            "uacritic_bal_nowarm",
+            "colbench-m1-uacritic-bal-nowarm",
+            "user_bal",
+            False,
+        ),
+        (
+            "uacritic_userwhiten_bal_nowarm",
+            "colbench-m1-uacritic-userwhiten-bal-nowarm",
+            "user_bal",
+            True,
+        ),
+    ):
+        got = _check_preset(preset)
+        assert got["trial_name"] == exp_trial
+        assert got["critic_path"] == got["actor_path"]
+        assert got["user_memory_init_path"] is None
+        assert got["user_loss_agg_mode"] == exp_agg
+        assert got["user_adv_norm"] is exp_uadv
+        assert got["critic_user_memory"] is True

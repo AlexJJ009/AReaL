@@ -487,6 +487,7 @@ def colbench_config_summary(
         "adv_norm_std_level": (
             config.actor.adv_norm.std_level if config.actor.adv_norm else None
         ),
+        "user_adv_norm": bool(getattr(config.actor, "user_adv_norm", False)),
         "critic_user_memory": config.critic_user_memory,
         "critic_user_scenario": config.critic_user_scenario,
         "user_loss_agg_mode": config.user_loss_agg_mode,

@@ -1093,3 +1093,322 @@ def test_process_batch_turn_weights_shifted_alignment_turn_ids_and_state_compat(
     torch.testing.assert_close(w_nt[1:3], torch.ones(2), rtol=1e-6, atol=1e-6)
     torch.testing.assert_close(w_nt[5:9], torch.ones(4), rtol=1e-6, atol=1e-6)
     assert math.isclose(float(w_nt.sum().item()), 6.0, rel_tol=1e-6)
+
+
+def _make_user_adv_norm_actor(*, user_adv_norm: bool, std_level: str | None = "batch"):
+    from types import SimpleNamespace
+
+    from areal.api.cli_args import NormConfig, PPOActorConfig
+    from areal.trainer.ppo.actor import PPOActor
+
+    cfg = PPOActorConfig(
+        kl_ctl=0.0,
+        discount=1.0,
+        gae_lambda=1.0,
+        critic_gae_lambda=1.0,
+        gae_timestep_unit="token",
+        adv_norm=NormConfig(
+            mean_level=None,
+            std_level=std_level,
+            mean_leave1out=False,
+            std_unbiased=True,
+            eps=1e-8,
+        ),
+        reward_norm=None,
+        use_decoupled_loss=True,
+        recompute_logprob=True,
+        rejection_sampling=None,
+        importance_sampling_level="token",
+        overlong_reward_penalty=False,
+    )
+    cfg.user_adv_norm = user_adv_norm  # type: ignore[attr-defined]
+    engine = SimpleNamespace(data_parallel_group=None, dp_group=None)
+    return PPOActor(cfg, engine)
+
+
+def _with_actor_logprobs(group: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    out = {k: v.clone() for k, v in group.items()}
+    shape = out["input_ids"].shape
+    # Ensure attention_mask marks actual non-padded tokens ending right after last loss_mask=1
+    # so seqlens < width (seq_no_eos_mask=False) and outcome reward lands on last active token:
+    lm = out["loss_mask"]
+    active_cols = torch.nonzero(lm[0] > 0, as_tuple=False).squeeze(-1)
+    if active_cols.numel() > 0:
+        valid_len = min(int(active_cols.max().item()) + 1, shape[1] - 1)
+        attn = torch.zeros(shape, dtype=torch.bool)
+        attn[:, :valid_len] = True
+        out["attention_mask"] = attn
+    out.setdefault("logprobs", torch.full(shape, -0.5, dtype=torch.float32))
+    out.setdefault("prox_logp", torch.full(shape, -0.5, dtype=torch.float32))
+    out.setdefault("is_padding", torch.zeros(shape, dtype=torch.bool))
+    return out
+
+
+def test_per_user_adv_norm_eliminates_critic_bias_preserves_returns_and_post_weights():
+    """Verify user_adv_norm centers & whitens each user independently, leaves returns
+    untouched, matches batch Normalization when K=1, and composes before user_aware_weight."""
+    import pytest
+
+    from areal.api.cli_args import NormConfig
+    from areal.utils.data import Normalization
+
+    # 1) Single-user (K=1) equivalence to batch Normalization(mean_level='batch', std_level='batch'):
+    actor_user = _make_user_adv_norm_actor(user_adv_norm=True)
+    raw_k1 = {
+        "input_ids": torch.zeros((3, 6), dtype=torch.long),
+        "attention_mask": torch.tensor(
+            [
+                [1, 1, 1, 1, 0, 0],
+                [1, 1, 1, 1, 1, 0],
+                [1, 1, 1, 0, 0, 0],
+            ],
+            dtype=torch.bool,
+        ),
+        "loss_mask": torch.tensor(
+            [
+                [0, 1, 1, 1, 0, 0],
+                [0, 0, 1, 1, 1, 0],
+                [0, 1, 1, 0, 0, 0],
+            ],
+            dtype=torch.float32,
+        ),
+        "logprobs": torch.full((3, 6), -0.5),
+        "prox_logp": torch.full((3, 6), -0.5),
+        "values": torch.full((3, 6), 0.4),
+        "rewards": torch.tensor([1.0, 0.2, 0.0], dtype=torch.float32),
+        "user_id": torch.tensor([0, 0, 0], dtype=torch.long),
+    }
+    out_k1 = actor_user._compute_advantages({k: v.clone() for k, v in raw_k1.items()})
+    assert float(out_k1["advantages"].abs().max().item()) > 0.5
+
+    actor_no_norm = _make_user_adv_norm_actor(user_adv_norm=False)
+    actor_no_norm.adv_norm = Normalization(
+        NormConfig(
+            mean_level="batch",
+            std_level="batch",
+            mean_leave1out=False,
+            std_unbiased=True,
+            eps=1e-8,
+        )
+    )
+    out_batch = actor_no_norm._compute_advantages(
+        {k: v.clone() for k, v in raw_k1.items()}
+    )
+    torch.testing.assert_close(
+        out_k1["advantages"], out_batch["advantages"], rtol=1e-6, atol=1e-6
+    )
+    torch.testing.assert_close(
+        out_k1["returns"], out_batch["returns"], rtol=0.0, atol=0.0
+    )
+
+    # 2) Heterogeneous 3-user batch with systematic Critic under-prediction on u2 (27B)
+    #    plus a padding row carrying out-of-range user_id=99 and fake non-zero loss_mask:
+    groups = [
+        # u0 (2 trajectories): rewards 1.0 and 0.0, values 0.5
+        _make_group(0, reward=1.0, values=[0.5] * 6, loss_mask=[0, 1, 1, 1, 0, 0]),
+        _make_group(0, reward=0.0, values=[0.5] * 6, loss_mask=[0, 1, 1, 0, 0, 0]),
+        # u1 (2 trajectories, weak user): rewards 0.4 and 0.0, values 0.45 (over-predicted!)
+        _make_group(1, reward=0.4, values=[0.45] * 6, loss_mask=[0, 1, 1, 0, 0, 0]),
+        _make_group(1, reward=0.0, values=[0.45] * 6, loss_mask=[0, 1, 1, 1, 1, 0]),
+        # u2 (3 trajectories, strong 27B user): rewards 1.0, 1.0, 0.5, values 0.55 (under-predicted!)
+        _make_group(2, reward=1.0, values=[0.55] * 6, loss_mask=[0, 1, 1, 1, 1, 0]),
+        _make_group(2, reward=1.0, values=[0.55] * 6, loss_mask=[0, 1, 1, 1, 0, 0]),
+        _make_group(2, reward=0.5, values=[0.55] * 6, loss_mask=[0, 1, 1, 0, 0, 0]),
+        # Padding trajectory with bogus user_id=99 and non-zero loss_mask to test isolation:
+        _make_group(
+            99,
+            reward=100.0,
+            values=[-50.0] * 6,
+            loss_mask=[0, 1, 1, 1, 0, 0],
+            is_padding=True,
+        ),
+    ]
+    mem = OnlineUserMemory(["u0", "u1", "u2"], loss_agg_mode="user_bal")
+    mem.process_batch(groups)
+
+    out_uw = actor_user.compute_advantages([_with_actor_logprobs(g) for g in groups])
+    actor_uncentered = _make_user_adv_norm_actor(user_adv_norm=False)
+    out_raw = actor_uncentered.compute_advantages(
+        [_with_actor_logprobs(g) for g in groups]
+    )
+
+    # Returns MUST be 100% identical between user_adv_norm=True and user_adv_norm=False:
+    for g_uw, g_raw in zip(out_uw, out_raw):
+        torch.testing.assert_close(
+            g_uw["returns"], g_raw["returns"], rtol=0.0, atol=0.0
+        )
+
+    # Padding row advantages must be strictly 0.0:
+    torch.testing.assert_close(
+        out_uw[-1]["advantages"],
+        torch.zeros_like(out_uw[-1]["advantages"]),
+        rtol=0.0,
+        atol=0.0,
+    )
+
+    # Under uncentered RMS (user_adv_norm=False), u2 has positive mean advantage (+bias),
+    # while under user_adv_norm=True + user_bal, EVERY user u in {0, 1, 2} has exact 0.0 mean
+    # AND recovers exact unit unbiased variance once user_aware_weight is divided out!
+    for uid, idx_slice in ((0, [0, 1]), (1, [2, 3]), (2, [4, 5, 6])):
+        u_adv_weighted = torch.cat(
+            [out_uw[i]["advantages"][out_uw[i]["loss_mask"] > 0] for i in idx_slice]
+        )
+        u_weights = torch.cat(
+            [
+                groups[i]["user_aware_weight"][out_uw[i]["loss_mask"] > 0]
+                for i in idx_slice
+            ]
+        )
+        # Under user_bal, weight w_u is uniform within user u, so weighted mean is 0.0:
+        assert abs(float(u_adv_weighted.mean().item())) < 1e-6
+        # Undo post-whitening user_aware_weight to verify pre-weight std == 1.0:
+        u_adv_unweighted = u_adv_weighted / u_weights
+        assert abs(float(u_adv_unweighted.mean().item())) < 1e-6
+        assert math.isclose(
+            float(u_adv_unweighted.std(unbiased=True).item()), 1.0, rel_tol=1e-5
+        )
+
+    # Uncentered u2 (on the 7 real groups, matching pad_groups_for_dispatch zeroed loss_mask)
+    # had positive mean advantage (> +0.2) and 7/9 positive tokens, proving user_adv_norm
+    # removed Critic lag bias:
+    out_raw_real = actor_uncentered.compute_advantages(
+        [_with_actor_logprobs(g) for g in groups[:7]]
+    )
+    u2_raw_adv = torch.cat(
+        [
+            out_raw_real[i]["advantages"][out_raw_real[i]["loss_mask"] > 0]
+            for i in (4, 5, 6)
+        ]
+    )
+    assert float(u2_raw_adv.mean().item()) > 0.2
+    assert math.isclose(
+        float((u2_raw_adv > 0).float().mean().item()), 7.0 / 9.0, rel_tol=1e-6
+    )
+
+    # 3) Edge cases: singleton active token (N_u=1) & zero-variance user produce finite 0.0,
+    #    while missing or negative user_id raises ValueError:
+    edge_batch = {
+        "input_ids": torch.zeros((2, 4), dtype=torch.long),
+        "attention_mask": torch.tensor([[1, 1, 0, 0], [1, 1, 1, 0]], dtype=torch.bool),
+        "loss_mask": torch.tensor([[0, 1, 0, 0], [0, 1, 1, 0]], dtype=torch.float32),
+        "logprobs": torch.full((2, 4), -0.5),
+        "prox_logp": torch.full((2, 4), -0.5),
+        "values": torch.full((2, 4), 0.5),
+        "rewards": torch.tensor([1.0, 0.5], dtype=torch.float32),
+        "user_id": torch.tensor([0, 1], dtype=torch.long),
+    }
+    out_edge = actor_user._compute_advantages(
+        {k: v.clone() for k, v in edge_batch.items()}
+    )
+    assert torch.isfinite(out_edge["advantages"]).all()
+    torch.testing.assert_close(
+        out_edge["advantages"],
+        torch.zeros_like(out_edge["advantages"]),
+        rtol=0.0,
+        atol=1e-7,
+    )
+
+    no_uid = {k: v.clone() for k, v in edge_batch.items() if k != "user_id"}
+    with pytest.raises(ValueError, match="user_id"):
+        actor_user._compute_advantages(no_uid)
+
+    neg_uid = {
+        **{k: v.clone() for k, v in edge_batch.items()},
+        "user_id": torch.tensor([-1, 0]),
+    }
+    with pytest.raises(ValueError, match="non-negative user_id"):
+        actor_user._compute_advantages(neg_uid)
+
+
+def test_per_user_adv_norm_distributed_multi_dp_shard_exactness_and_all_padding_rank(
+    monkeypatch,
+):
+    """Verify multi-rank DP all_reduce aggregates per-user (count, sum, sum_sq) across
+    disjoint/overlapping shards identically to single-rank global batch, including when
+    one DP rank holds only padding trajectories."""
+    import concurrent.futures
+    import threading
+
+    import torch.distributed as dist
+
+    full_groups = [
+        _make_group(0, reward=1.0, values=[0.4] * 6, loss_mask=[0, 1, 1, 1, 0, 0]),
+        _make_group(2, reward=1.0, values=[0.6] * 6, loss_mask=[0, 1, 1, 0, 0, 0]),
+        _make_group(0, reward=0.0, values=[0.4] * 6, loss_mask=[0, 1, 1, 0, 0, 0]),
+        _make_group(1, reward=0.8, values=[0.5] * 6, loss_mask=[0, 1, 1, 1, 1, 0]),
+        _make_group(1, reward=0.1, values=[0.5] * 6, loss_mask=[0, 1, 1, 0, 0, 0]),
+        _make_group(2, reward=0.2, values=[0.6] * 6, loss_mask=[0, 1, 1, 1, 0, 0]),
+    ]
+    single_actor = _make_user_adv_norm_actor(user_adv_norm=True)
+    expected = single_actor.compute_advantages(
+        [_with_actor_logprobs(g) for g in full_groups]
+    )
+
+    def _run_two_rank_lockstep(shard0, shard1):
+        barrier = threading.Barrier(2, timeout=5.0)
+        slot: list[torch.Tensor | None] = [None, None]
+        tls = threading.local()
+
+        def fake_is_initialized():
+            return True
+
+        def fake_all_reduce(tensor: torch.Tensor, op=dist.ReduceOp.SUM, group=None):
+            _ = group
+            r = tls.rank
+            slot[r] = tensor.clone()
+            barrier.wait()
+            t0, t1 = slot[0], slot[1]
+            assert t0 is not None and t1 is not None and t0.shape == t1.shape
+            if op == dist.ReduceOp.MAX:
+                reduced = torch.maximum(t0, t1)
+            elif op == dist.ReduceOp.SUM:
+                reduced = t0 + t1
+            else:
+                raise AssertionError(f"Unexpected ReduceOp: {op}")
+            barrier.wait()
+            tensor.copy_(reduced)
+            barrier.wait()
+
+        monkeypatch.setattr(dist, "is_initialized", fake_is_initialized)
+        monkeypatch.setattr(dist, "all_reduce", fake_all_reduce)
+
+        def _worker(rank: int, shard):
+            tls.rank = rank
+            actor = _make_user_adv_norm_actor(user_adv_norm=True)
+            return actor.compute_advantages([_with_actor_logprobs(g) for g in shard])
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            f0 = pool.submit(_worker, 0, shard0)
+            f1 = pool.submit(_worker, 1, shard1)
+            return f0.result(timeout=10), f1.result(timeout=10)
+
+    # Case A: Rank 0 has {u0, u2, u0} (missing u1!), Rank 1 has {u1, u1, u2, padding} (missing u0!):
+    pad_g = _make_group(
+        0, reward=9.0, values=[-3.0] * 6, loss_mask=[0, 1, 1, 0, 0, 0], is_padding=True
+    )
+    r0_out, r1_out = _run_two_rank_lockstep(full_groups[:3], [*full_groups[3:], pad_g])
+    combined = r0_out + r1_out[:3]
+    assert float(expected[0]["advantages"].abs().max().item()) > 0.5
+    for got, exp in zip(combined, expected):
+        torch.testing.assert_close(
+            got["advantages"], exp["advantages"], rtol=1e-6, atol=1e-6
+        )
+    torch.testing.assert_close(
+        r1_out[3]["advantages"],
+        torch.zeros_like(r1_out[3]["advantages"]),
+        rtol=0.0,
+        atol=0.0,
+    )
+
+    # Case B: Rank 0 holds all 6 real trajectories, Rank 1 holds ONLY padding trajectories:
+    r0_all, r1_pad = _run_two_rank_lockstep(full_groups, [pad_g])
+    for got, exp in zip(r0_all, expected):
+        torch.testing.assert_close(
+            got["advantages"], exp["advantages"], rtol=1e-6, atol=1e-6
+        )
+    torch.testing.assert_close(
+        r1_pad[0]["advantages"],
+        torch.zeros_like(r1_pad[0]["advantages"]),
+        rtol=0.0,
+        atol=0.0,
+    )

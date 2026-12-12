@@ -23,9 +23,9 @@ D="${D:-/root/phai-data/lgx}"
 
 STAGE="${1:-}"
 case "${STAGE}" in
-  warmup|bal|user_seq|user_ema_len|turn_mean|turn_sqrt|all) shift ;;
+  warmup|bal|user_seq|user_ema_len|turn_mean|turn_sqrt|userwhiten_bal|userwhiten_turn_mean|userwhiten_turn_sqrt|all) shift ;;
   *)
-    echo "Usage: $0 <warmup|bal|user_seq|user_ema_len|turn_mean|turn_sqrt|all> [formal|smoke] [--check-config] [overrides...]" >&2
+    echo "Usage: $0 <warmup|bal|user_seq|user_ema_len|turn_mean|turn_sqrt|userwhiten_bal|userwhiten_turn_mean|userwhiten_turn_sqrt|all> [formal|smoke] [--check-config] [overrides...]" >&2
     exit 2
     ;;
 esac
@@ -56,6 +56,9 @@ USER_SEQ_ARM="${USER_SEQ_ARM:-retail-m1-uacritic-userseq128-w${WARMUP_STEPS}mem}
 USER_EMA_LEN_ARM="${USER_EMA_LEN_ARM:-retail-m1-uacritic-emalen-w${WARMUP_STEPS}mem}"
 TURN_MEAN_ARM="${TURN_MEAN_ARM:-retail-m1-uacritic-turnmean64-w${WARMUP_STEPS}mem}"
 TURN_SQRT_ARM="${TURN_SQRT_ARM:-retail-m1-uacritic-turnsqrt64-w${WARMUP_STEPS}mem}"
+USERWHITEN_BAL_ARM="${USERWHITEN_BAL_ARM:-retail-m1-uacritic-userwhiten-bal-w${WARMUP_STEPS}mem}"
+USERWHITEN_TURN_MEAN_ARM="${USERWHITEN_TURN_MEAN_ARM:-retail-m1-uacritic-userwhiten-turnmean64-w${WARMUP_STEPS}mem}"
+USERWHITEN_TURN_SQRT_ARM="${USERWHITEN_TURN_SQRT_ARM:-retail-m1-uacritic-userwhiten-turnsqrt64-w${WARMUP_STEPS}mem}"
 USER_SEQ_MIN_TOKENS="${USER_SEQ_MIN_TOKENS:-128}"
 USER_TURN_MIN_TOKENS="${USER_TURN_MIN_TOKENS:-64}"
 USER_EMA_LEN_CLIP_MIN="${USER_EMA_LEN_CLIP_MIN:-0.5}"
@@ -108,6 +111,7 @@ run_rl_arm() {
   local arm_name="$1"
   local agg_mode="$2"
   local min_tok="$3"
+  local user_adv_norm="${4:-false}"
   local critic_ckpt="${WARMUP_CRITIC_CKPT:-}"
   if [[ -z "${critic_ckpt}" ]]; then
     if [[ " ${EXTRA_ARGS[*]} " == *" --check-config "* ]]; then
@@ -129,6 +133,7 @@ run_rl_arm() {
       "${COMMON_RETAIL_OVR[@]}" \
       "critic.path=${critic_ckpt}" \
       "num_critic_only_steps=0" \
+      "actor.user_adv_norm=${user_adv_norm}" \
       "user_loss_agg_mode=${agg_mode}" \
       "user_seq_min_tokens=${min_tok}" \
       "user_turn_min_tokens=${USER_TURN_MIN_TOKENS}" \
@@ -157,6 +162,15 @@ case "${STAGE}" in
     ;;
   turn_sqrt)
     run_rl_arm "${TURN_SQRT_ARM}" "turn_sqrt" 0
+    ;;
+  userwhiten_bal)
+    run_rl_arm "${USERWHITEN_BAL_ARM}" "user_bal" 0 true
+    ;;
+  userwhiten_turn_mean)
+    run_rl_arm "${USERWHITEN_TURN_MEAN_ARM}" "turn_mean" 0 true
+    ;;
+  userwhiten_turn_sqrt)
+    run_rl_arm "${USERWHITEN_TURN_SQRT_ARM}" "turn_sqrt" 0 true
     ;;
   all)
     run_warmup

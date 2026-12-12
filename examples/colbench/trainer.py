@@ -56,6 +56,7 @@ class ColBenchPPOTrainer(PPOTrainer):
             or getattr(config.econfig, "user_pool", None)
             or getattr(config, "critic_user_memory", False)
             or getattr(config, "user_loss_agg_mode", "none") != "none"
+            or getattr(config.actor, "user_adv_norm", False)
         )
 
     @staticmethod
@@ -137,6 +138,8 @@ class ColBenchPPOTrainer(PPOTrainer):
         expected = super()._expected_recovery_trainer_state(config)
         if self._uses_user_memory(config):
             expected["user_memory_loss_agg_mode"] = config.user_loss_agg_mode
+        if getattr(config.actor, "user_adv_norm", False):
+            expected["user_adv_norm"] = True
         return expected
 
     def _init_impl(self, config: ColBenchPPOConfig, *args: Any, **kwargs: Any) -> None:
@@ -308,6 +311,8 @@ class ColBenchPPOTrainer(PPOTrainer):
                 user_memory=self._user_memory.state_dict(),
                 user_memory_loss_agg_mode=self._user_memory.loss_agg_mode,
             )
+        if getattr(self.config.actor, "user_adv_norm", False):
+            state["user_adv_norm"] = True
         return state
 
     def _additional_stats(self) -> dict[str, float]:

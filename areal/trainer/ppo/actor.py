@@ -5,6 +5,7 @@ import math
 from typing import Any
 
 import torch
+import torch.distributed as dist
 
 from areal.api import TrainEngine
 from areal.api.cli_args import MicroBatchSpec, PPOActorConfig, RejectionSamplingConfig
@@ -86,6 +87,7 @@ class PPOActor:
         self.kl_estimator = KLEstimator(config.kl_estimator)
 
         self.adv_norm = Normalization(config.adv_norm) if config.adv_norm else None
+        self.user_adv_norm = bool(getattr(config, "user_adv_norm", False))
         self.reward_norm = (
             Normalization(config.reward_norm) if config.reward_norm else None
         )
@@ -161,6 +163,7 @@ class PPOActor:
         logger.info(
             f"  adv_norm: {config.adv_norm if config.adv_norm else 'DISABLED (None)'}"
         )
+        logger.info(f"  user_adv_norm: {getattr(self, 'user_adv_norm', False)}")
         logger.info(
             f"  reward_norm: {config.reward_norm if config.reward_norm else 'DISABLED (None)'}"
         )
@@ -427,7 +430,11 @@ class PPOActor:
         data["returns"] = returns.detach()
 
         # Optionally perform advantage normalization.
-        if self.adv_norm is not None:
+        if getattr(self, "user_adv_norm", False):
+            advantages = self._normalize_advantages_per_user(
+                advantages, loss_mask, data, real
+            )
+        elif self.adv_norm is not None:
             # Use the same actual trajectory group sizes as reward normalization;
             # ignored when adv_norm is batch-level.
             advantages = self.adv_norm(advantages, loss_mask, group_sizes=group_sizes)
@@ -467,6 +474,117 @@ class PPOActor:
         data["logprobs"] = old_logp
 
         return data
+
+    @torch.no_grad()
+    def _normalize_advantages_per_user(
+        self,
+        advantages: torch.Tensor,
+        loss_mask: torch.Tensor,
+        data: dict[str, Any],
+        real: torch.Tensor,
+    ) -> torch.Tensor:
+        """Normalize active-token advantages independently within each user's global sub-batch.
+
+        Aggregates float64 token counts, sums, and centered sums of squares per ``user_id``
+        across ``engine.data_parallel_group`` when distributed is active, excluding padding
+        trajectories (``~real``) and inactive tokens (``loss_mask <= 0``).
+        """
+        tok_uids = _expand_token_user_ids(data, loss_mask)
+        if tok_uids is None:
+            raise ValueError(
+                "actor.user_adv_norm=True requires rollout data to include a valid 'user_id' tensor."
+            )
+
+        adv_norm = getattr(self, "adv_norm", None)
+        unbiased = adv_norm.std_unbiased if adv_norm is not None else True
+        std_enabled = adv_norm.std_level is not None if adv_norm is not None else True
+        eps = (adv_norm.eps if adv_norm is not None else 1e-8) if std_enabled else 0.0
+
+        real_2d = real.unsqueeze(1).expand_as(loss_mask)
+        zero_f64 = torch.zeros((), dtype=torch.float64, device=loss_mask.device)
+        active_mask_f64 = torch.where(real_2d, loss_mask.to(torch.float64), zero_f64)
+        active_bool = active_mask_f64 > 0.0
+
+        if active_bool.any():
+            min_uid = int(tok_uids[active_bool].min().item())
+            if min_uid < 0:
+                raise ValueError(
+                    f"actor.user_adv_norm=True requires non-negative user_id on active tokens, got {min_uid}"
+                )
+            local_max_uid = int(tok_uids[active_bool].max().item())
+        else:
+            local_max_uid = -1
+
+        engine = getattr(self, "engine", None)
+        dp_group = (
+            getattr(engine, "data_parallel_group", None) if engine is not None else None
+        )
+        if not isinstance(dp_group, dist.ProcessGroup):
+            dp_group = getattr(engine, "dp_group", None) if engine is not None else None
+            if not isinstance(dp_group, dist.ProcessGroup):
+                dp_group = None
+        use_dist = dist.is_initialized()
+
+        max_uid_t = torch.tensor(
+            local_max_uid, dtype=torch.int64, device=advantages.device
+        )
+        if use_dist:
+            dist.all_reduce(max_uid_t, op=dist.ReduceOp.MAX, group=dp_group)
+        global_max_uid = int(max_uid_t.item())
+        if global_max_uid < 0:
+            return (advantages.to(torch.float64) * active_mask_f64).float()
+
+        num_buckets = global_max_uid + 1
+        x_f64 = advantages.to(torch.float64)
+        flat_uids = tok_uids[active_bool].long()
+        flat_vals = x_f64[active_bool]
+        flat_weights = active_mask_f64[active_bool]
+
+        stats1 = torch.zeros(
+            (num_buckets, 2), dtype=torch.float64, device=advantages.device
+        )
+        if flat_uids.numel() > 0:
+            stats1[:, 0].scatter_add_(0, flat_uids, flat_weights)
+            stats1[:, 1].scatter_add_(0, flat_uids, flat_weights * flat_vals)
+        if use_dist:
+            dist.all_reduce(stats1, op=dist.ReduceOp.SUM, group=dp_group)
+
+        counts = stats1[:, 0]
+        means = torch.where(
+            counts > 0.0,
+            stats1[:, 1] / torch.clamp(counts, min=1.0),
+            torch.zeros_like(counts),
+        )
+
+        if std_enabled:
+            sum_sq = torch.zeros(
+                num_buckets, dtype=torch.float64, device=advantages.device
+            )
+            if flat_uids.numel() > 0:
+                centered_flat = flat_vals - means[flat_uids]
+                sum_sq.scatter_add_(
+                    0, flat_uids, flat_weights * (centered_flat * centered_flat)
+                )
+            if use_dist:
+                dist.all_reduce(sum_sq, op=dist.ReduceOp.SUM, group=dp_group)
+            if unbiased:
+                stds = torch.where(
+                    counts > 1.0,
+                    torch.sqrt(sum_sq / torch.clamp(counts - 1.0, min=1.0)),
+                    torch.ones_like(sum_sq),
+                )
+            else:
+                stds = torch.where(
+                    counts > 0.0,
+                    torch.sqrt(sum_sq / torch.clamp(counts, min=1.0)),
+                    torch.ones_like(sum_sq),
+                )
+        else:
+            stds = torch.ones_like(counts)
+
+        safe_uids = torch.where(active_bool, tok_uids.long(), 0)
+        centered = (x_f64 - means[safe_uids]) * active_mask_f64
+        return (centered / (stds[safe_uids] + eps)).float()
 
     def _compute_gae_lambda(
         self,
@@ -559,8 +677,6 @@ class PPOActor:
             return {}
 
         import copy
-
-        import torch.distributed as dist
 
         from areal.engine.fsdp_engine import FSDPTrainContext
         from areal.engine.fsdp_utils.grad import (

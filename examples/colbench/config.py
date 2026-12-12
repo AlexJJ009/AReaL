@@ -74,6 +74,7 @@ class ColBenchActorConfig(PPOActorConfig):
     """Actor settings carried unchanged to FSDP workers."""
 
     per_episode_microbatching: bool = False
+    user_adv_norm: bool = False
 
 
 @dataclass
@@ -361,10 +362,17 @@ class ColBenchPPOConfig(PPOConfig):
             or self.user_grad_cosine_freq < 0
         ):
             raise ValueError("user_grad_cosine_freq must be a non-negative integer")
-        if self.critic_user_memory or self.user_loss_agg_mode != "none":
+        if not isinstance(self.actor.user_adv_norm, bool):
+            raise ValueError("actor.user_adv_norm must be a bool")
+        if (
+            self.critic_user_memory
+            or self.user_loss_agg_mode != "none"
+            or self.actor.user_adv_norm
+        ):
             if self.algorithm != "ppo" or self.critic is None:
                 raise ValueError(
-                    "critic_user_memory and user_loss_agg_mode require algorithm='ppo' with a critic"
+                    "critic_user_memory, user_loss_agg_mode, and actor.user_adv_norm "
+                    "require algorithm='ppo' with a critic"
                 )
         for name in (
             "user_memory_window_long",

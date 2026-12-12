@@ -68,6 +68,8 @@ Options:
   --domain retail|mixed            Training task pack: retail (632) or mixed (Airline+Retail 1982) (default: mixed)
   --arm PRESET                     uacritic_emalen | uacritic_userseq128 | uacritic_bal |
                                    uacritic_turn_mean | uacritic_turn_sqrt |
+                                   uacritic_userwhiten_bal | uacritic_userwhiten_turn_mean |
+                                   uacritic_userwhiten_turn_sqrt |
                                    base_1user_27b_whiten | base_3user_whiten | grpo_3user_groupmixed | warmup
                                    (default: uacritic_emalen)
   --arm-name NAME                  Optional run directory name override
@@ -155,6 +157,7 @@ fi
 
 UA_AGG_MODE=""
 UA_MIN_TOK="0"
+UA_USER_ADV_NORM="false"
 case "${ARM_KIND}" in
   uacritic_emalen)
     ARM_NAME="${ARM_NAME:-${DOMAIN_PREFIX}-m1-uacritic-emalen-w${WARMUP_STEPS}mem}"
@@ -181,6 +184,24 @@ case "${ARM_KIND}" in
     ARM_NAME="${ARM_NAME:-${DOMAIN_PREFIX}-m1-uacritic-turnsqrt${USER_TURN_MIN_TOKENS}-w${WARMUP_STEPS}mem}"
     DEFAULT_JOB_PREFIX="lgx-${DOMAIN_PREFIX}-ua-tsqrt-6g"
     UA_AGG_MODE="turn_sqrt"
+    ;;
+  uacritic_userwhiten_bal|userwhiten_bal)
+    ARM_NAME="${ARM_NAME:-${DOMAIN_PREFIX}-m1-uacritic-userwhiten-bal-w${WARMUP_STEPS}mem}"
+    DEFAULT_JOB_PREFIX="lgx-${DOMAIN_PREFIX}-ua-uwbal-6g"
+    UA_AGG_MODE="user_bal"
+    UA_USER_ADV_NORM="true"
+    ;;
+  uacritic_userwhiten_turn_mean|userwhiten_turn_mean)
+    ARM_NAME="${ARM_NAME:-${DOMAIN_PREFIX}-m1-uacritic-userwhiten-turnmean${USER_TURN_MIN_TOKENS}-w${WARMUP_STEPS}mem}"
+    DEFAULT_JOB_PREFIX="lgx-${DOMAIN_PREFIX}-ua-uwtmean-6g"
+    UA_AGG_MODE="turn_mean"
+    UA_USER_ADV_NORM="true"
+    ;;
+  uacritic_userwhiten_turn_sqrt|userwhiten_turn_sqrt)
+    ARM_NAME="${ARM_NAME:-${DOMAIN_PREFIX}-m1-uacritic-userwhiten-turnsqrt${USER_TURN_MIN_TOKENS}-w${WARMUP_STEPS}mem}"
+    DEFAULT_JOB_PREFIX="lgx-${DOMAIN_PREFIX}-ua-uwtsqrt-6g"
+    UA_AGG_MODE="turn_sqrt"
+    UA_USER_ADV_NORM="true"
     ;;
   base_1user_27b_whiten)
     ARM_NAME="${ARM_NAME:-${DOMAIN_PREFIX}-base-1user-27b-whiten}"
@@ -336,7 +357,7 @@ PPO_4GPU_OVRS=(
 )
 
 case "${ARM_KIND}" in
-  warmup|uacritic_emalen|uacritic_userseq128|uacritic_bal|uacritic_turn_mean|uacritic_turn_sqrt|turn_mean|turn_sqrt)
+  warmup|uacritic_emalen|uacritic_userseq128|uacritic_bal|uacritic_turn_mean|uacritic_turn_sqrt|turn_mean|turn_sqrt|uacritic_userwhiten_bal|uacritic_userwhiten_turn_mean|uacritic_userwhiten_turn_sqrt|userwhiten_bal|userwhiten_turn_mean|userwhiten_turn_sqrt)
     WARMUP_ROOT="\$STUDY_ROOT/${WARMUP_ARM}"
     WARMUP_MEM="\$WARMUP_ROOT/user_memory_state.json"
     (
@@ -384,6 +405,7 @@ case "${ARM_KIND}" in
               "critic.path=\${WARMUP_CRITIC_CKPT}" \
               "user_memory_init_path=\${WARMUP_MEM}" \
               num_critic_only_steps=0 \
+              actor.user_adv_norm="${UA_USER_ADV_NORM}" \
               user_loss_agg_mode="${UA_AGG_MODE}" \
               user_seq_min_tokens="${UA_MIN_TOK}" \
               user_turn_min_tokens="${USER_TURN_MIN_TOKENS}" \

@@ -55,6 +55,7 @@ actor:
   gradient_checkpointing: true
   # FFD packing (~13 packed passes/step across 3 DP ranks vs 64 single-episode passes).
   per_episode_microbatching: false
+  user_adv_norm: false
 
 critic:
   offload: false

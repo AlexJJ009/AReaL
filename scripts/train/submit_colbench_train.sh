@@ -40,7 +40,10 @@ Usage: submit_colbench_train.sh [options] [--dry-run|--submit]
 Options:
   --arm NAME                   Arm preset: 1user_whiten | 3user_whiten | uacritic_emalen |
                                uacritic_userseq128 | uacritic_bal | uacritic_turn_mean |
-                               uacritic_turn_sqrt | uacritic_turn_2arms | uacritic_3arms | warmup | all
+                               uacritic_turn_sqrt | uacritic_userwhiten_bal |
+                               uacritic_userwhiten_turn_mean | uacritic_userwhiten_turn_sqrt |
+                               uacritic_userwhiten_2arms | uacritic_turn_2arms | uacritic_3arms |
+                               *_nowarm (any uacritic_* preset without warmup) | warmup | all
                                (default: 1user_whiten)
   --checkpoint-every N         Save cadence in steps (default: 20)
   --train-steps N              Total training steps (default: 160)
@@ -79,10 +82,15 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-case "${ARM}" in
-  all|uacritic_3arms|uacritic_turn_2arms|1user_whiten|3user_whiten|uacritic_emalen|uacritic_userseq128|uacritic_bal|uacritic_turn_mean|uacritic_turn_sqrt|turn_mean|turn_sqrt|warmup) ;;
+BASE_ARM="${ARM%_nowarm}"
+case "${BASE_ARM}" in
+  all|uacritic_3arms|uacritic_turn_2arms|uacritic_userwhiten_2arms|1user_whiten|3user_whiten|uacritic_emalen|uacritic_userseq128|uacritic_bal|uacritic_turn_mean|uacritic_turn_sqrt|turn_mean|turn_sqrt|uacritic_userwhiten_bal|uacritic_userwhiten_turn_mean|uacritic_userwhiten_turn_sqrt|userwhiten_bal|userwhiten_turn_mean|userwhiten_turn_sqrt|warmup) ;;
   *) echo "ERROR: Unsupported --arm '${ARM}'" >&2; exit 2 ;;
 esac
+if [[ "${ARM}" == *_nowarm && ( "${BASE_ARM}" == "1user_whiten" || "${BASE_ARM}" == "3user_whiten" || "${BASE_ARM}" == "warmup" || "${BASE_ARM}" == "all" ) ]]; then
+  echo "ERROR: _nowarm suffix is only valid on uacritic_* presets (got '${ARM}')" >&2
+  exit 2
+fi
 
 SUB_FLAG="--dry-run"
 if [[ "${DO_SUBMIT}" -eq 1 ]]; then
