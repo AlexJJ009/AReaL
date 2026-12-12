@@ -323,6 +323,16 @@ eval_and_prune_arm() {
   if [[ "$POST_TRAIN_EVAL_PRUNE" -ne 1 ]]; then
     return 0
   fi
+  if [[ -f "\${arm_root}/eval_curve_summary.json" ]]; then
+    if [[ "$POST_TRAIN_UNSEEN_EVAL" -eq 0 ]]; then
+      echo "=== [Post-Train Eval] SKIP \${arm_root} (Seen-3 summary already complete) ==="
+      return 0
+    fi
+    if [[ -f "\${arm_root}/unseen_eval_summary.json" ]] && python3 -c "import json,sys; sys.exit(0 if json.load(open(sys.argv[1])).get('complete') else 1)" "\${arm_root}/unseen_eval_summary.json" 2>/dev/null; then
+      echo "=== [Post-Train Eval] SKIP \${arm_root} (Seen-3 + Stage-2 Unseen already complete) ==="
+      return 0
+    fi
+  fi
   echo "=== [Post-Train 3+1 Fast Eval: 3 Dedicated User GPUs + 1 Policy GPU] \${arm_root} ==="
   stop_seen_users
   mkdir -p "\$EVAL_STATE_DIR/cuda-lib" "\$D/sglang-qwen38-serve/workspace" "\${arm_root}/launch"

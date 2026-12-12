@@ -366,3 +366,85 @@ def test_unified_submit_scripts_dry_run_succeeds(cmd):
 def test_unified_submit_scripts_reject_invalid_args(bad_cmd):
     proc = subprocess.run(bad_cmd, capture_output=True, text=True, check=False)
     assert proc.returncode != 0
+
+
+def test_watch_handoff_rjob_unseen_mode_guard_and_trigger(tmp_path):
+    run_root = tmp_path / "arm"
+    run_root.mkdir()
+    fake_rjob = tmp_path / "fake_rjob.sh"
+    fake_rjob.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [[ "$4" == "old-job" ]]; then\n'
+        '  echo "rjob old-job: Running"\n'
+        "else\n"
+        '  echo "rjob new-job: Inqueue"\n'
+        "fi\n",
+        encoding="utf-8",
+    )
+    fake_rjob.chmod(0o755)
+    watcher = str(REPO_ROOT / "scripts/colbench/watch_handoff_rjob.sh")
+    env = {"PATH": "/usr/bin:/bin", "RJOB_BIN": str(fake_rjob)}
+
+    # Before unseen_eval_summary.json is complete, watcher must wait (not trigger).
+    (run_root / "unseen_eval_summary.json").write_text(
+        json.dumps({"complete": False, "checkpoints": []}), encoding="utf-8"
+    )
+    p1 = subprocess.run(
+        [
+            "bash",
+            watcher,
+            "--ready-mode",
+            "unseen",
+            "--run-root",
+            str(run_root),
+            "--old-job",
+            "old-job",
+            "--new-job",
+            "new-job",
+            "--settle-sec",
+            "0",
+            "--once",
+            "--dry-run",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert p1.returncode == 0
+    assert "Waiting (ready=0 unseen_complete=0" in p1.stdout
+
+    # Once complete=True, watcher must trigger handoff in dry-run.
+    (run_root / "unseen_eval_summary.json").write_text(
+        json.dumps(
+            {
+                "complete": True,
+                "checkpoints": [{"completed_users": 5, "total_users": 5}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    p2 = subprocess.run(
+        [
+            "bash",
+            watcher,
+            "--ready-mode",
+            "unseen",
+            "--run-root",
+            str(run_root),
+            "--old-job",
+            "old-job",
+            "--new-job",
+            "new-job",
+            "--settle-sec",
+            "0",
+            "--once",
+            "--dry-run",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert p2.returncode == 0
+    assert "[DRY-RUN] Would stop old-job and hand off to new-job" in p2.stdout
