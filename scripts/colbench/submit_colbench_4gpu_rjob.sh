@@ -93,6 +93,8 @@ EVAL_EVERY="${EVAL_EVERY:-20}"
 CHECKPOINT_KEEP="${CHECKPOINT_KEEP:-2}"
 ONLINE_EVAL_ENABLED="${ONLINE_EVAL_ENABLED:-0}"
 POST_TRAIN_EVAL_PRUNE="${POST_TRAIN_EVAL_PRUNE:-1}"
+POST_TRAIN_UNSEEN_EVAL="${POST_TRAIN_UNSEEN_EVAL:-1}"
+POST_TRAIN_UNSEEN_POOL="${POST_TRAIN_UNSEEN_POOL:-unseen5}"
 EVAL_BEST_METRIC="${EVAL_BEST_METRIC:-eval/reward_mean}"
 PER_GPU_EVAL_CONCURRENCY="${PER_GPU_EVAL_CONCURRENCY:-64}"
 MIN_FREE_GIB="${MIN_FREE_GIB:-45}"
@@ -266,20 +268,35 @@ if [[ "\$_avail_gib" =~ ^[0-9]+$ ]] && (( _avail_gib < $MIN_FREE_GIB )); then
   exit 1
 fi
 
-if [[ "$ONLINE_EVAL_ENABLED" -eq 1 ]]; then
-  echo "=== [0] Booting 3 Qwen users + Dedicated Async Eval Policy Server on GPU \$COLBENCH_USER_GPU ==="
-  COLBENCH_WITH_ASYNC_EVAL=1 bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" start all
-  COLBENCH_WITH_ASYNC_EVAL=1 bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" smoke all
-else
-  echo "=== [0] Booting 3 Qwen users ONLY (online eval disabled -> full GPU0 KV pool) on GPU \$COLBENCH_USER_GPU ==="
-  COLBENCH_WITH_ASYNC_EVAL=0 \
-  COLBENCH_USER_MAX_RUNNING=128 \
-  QWEN38_27B_MEM_FRACTION=0.46 \
-  QWEN3_4B_MEM_FRACTION=0.18 \
-  QWEN35_4B_MEM_FRACTION=0.18 \
-    bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" start all
-  COLBENCH_WITH_ASYNC_EVAL=0 bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" smoke all
-fi
+SEEN_USERS_RUNNING=0
+ensure_seen_users_running() {
+  if [[ "\$SEEN_USERS_RUNNING" -eq 1 ]]; then
+    return 0
+  fi
+  if [[ "$ONLINE_EVAL_ENABLED" -eq 1 ]]; then
+    echo "=== [Seen Users] Booting 3 Qwen users + Dedicated Async Eval Policy Server on GPU \$COLBENCH_USER_GPU ==="
+    COLBENCH_WITH_ASYNC_EVAL=1 bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" start all
+    COLBENCH_WITH_ASYNC_EVAL=1 bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" smoke all
+  else
+    echo "=== [Seen Users] Booting 3 Qwen users ONLY (online eval disabled -> full GPU0 KV pool) on GPU \$COLBENCH_USER_GPU ==="
+    COLBENCH_WITH_ASYNC_EVAL=0 \
+    COLBENCH_USER_MAX_RUNNING=128 \
+    QWEN38_27B_MEM_FRACTION=0.46 \
+    QWEN3_4B_MEM_FRACTION=0.18 \
+    QWEN35_4B_MEM_FRACTION=0.18 \
+      bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" start all
+    COLBENCH_WITH_ASYNC_EVAL=0 bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" smoke all
+  fi
+  SEEN_USERS_RUNNING=1
+}
+stop_seen_users() {
+  if [[ "\$SEEN_USERS_RUNNING" -eq 1 ]]; then
+    COLBENCH_WITH_ASYNC_EVAL="${ONLINE_EVAL_ENABLED}" bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" stop all || true
+    SEEN_USERS_RUNNING=0
+    sleep 5
+  fi
+}
+ensure_seen_users_running
 
 STUDY_ROOT="\$D/ppo-runs/colbench-user-aware-ppo"
 mkdir -p "\$STUDY_ROOT"
@@ -362,6 +379,7 @@ eval_and_prune_arm() {
       return 1
     fi
   done
+  ensure_seen_users_running
   local eval_rc=0
   \$REPO/.venv/bin/python -u \$REPO/scripts/colbench/eval_colbench_arm_ckpts_4gpu.py \
     --run-root "\${arm_root}" \
@@ -373,6 +391,17 @@ eval_and_prune_arm() {
     --finalize-staging \
     --prune-recover \
     2>&1 | tee -a "\${arm_root}/launch/post_train_eval_3gpu.log" || eval_rc=\$?
+  if [[ "\$eval_rc" -eq 0 && "$POST_TRAIN_UNSEEN_EVAL" -eq 1 ]]; then
+    echo "=== [Post-Train Stage-2 Unseen Eval (${POST_TRAIN_UNSEEN_POOL}) on best+latest] \${arm_root} ==="
+    stop_seen_users
+    \$REPO/.venv/bin/python -u \$REPO/scripts/colbench/eval_colbench_arm_unseen.py \
+      --run-root "\${arm_root}" \
+      --user-gpu "\$COLBENCH_USER_GPU" \
+      --policy-urls "http://127.0.0.1:30091,http://127.0.0.1:30092" \
+      --user-pool "$POST_TRAIN_UNSEEN_POOL" \
+      --per-gpu-concurrency "$PER_GPU_EVAL_CONCURRENCY" \
+      2>&1 | tee -a "\${arm_root}/launch/post_train_unseen_eval.log" || eval_rc=\$?
+  fi
   stop_post_eval_servers
   sleep 5
   return "\$eval_rc"
@@ -432,6 +461,7 @@ if [[ "$RUN_1USER_WHITEN" -eq 1 ]]; then
       echo "=== SKIP training $ARM_1USER (globalstep${FINAL_GLOBALSTEP} already complete) ==="
     else
       wait_for_gpfs_headroom "$BETWEEN_ARM_MIN_FREE_GIB"
+      ensure_seen_users_running
       echo "=== Arm 1 (1user_whiten): $ARM_1USER (${TRAIN_STEPS} steps, online_eval=$ONLINE_EVAL_ENABLED) ==="
       env "\${COMMON_ENV[@]}" bash "\$REPO/scripts/colbench/run_colbench_ppo.sh" 1user_whiten formal
     fi
@@ -446,6 +476,7 @@ if [[ "$RUN_UACRITIC_EMALEN" -eq 1 ]]; then
       echo "=== SKIP training $ARM_UAEMA (globalstep${FINAL_GLOBALSTEP} already complete) ==="
     else
       wait_for_gpfs_headroom "$BETWEEN_ARM_MIN_FREE_GIB"
+      ensure_seen_users_running
       echo "=== Arm 2 (UA-PPO user_ema_len): $ARM_UAEMA (${TRAIN_STEPS} steps, online_eval=$ONLINE_EVAL_ENABLED) ==="
       env "\${COMMON_ENV[@]}" bash "\$REPO/scripts/colbench/run_colbench_ppo.sh" uacritic_emalen formal
     fi
@@ -460,6 +491,7 @@ if [[ "$RUN_UACRITIC_USERSEQ" -eq 1 ]]; then
       echo "=== SKIP training $ARM_UASEQ (globalstep${FINAL_GLOBALSTEP} already complete) ==="
     else
       wait_for_gpfs_headroom "$BETWEEN_ARM_MIN_FREE_GIB"
+      ensure_seen_users_running
       echo "=== Arm 3 (UA-PPO user_seq128): $ARM_UASEQ (${TRAIN_STEPS} steps, online_eval=$ONLINE_EVAL_ENABLED) ==="
       env "\${COMMON_ENV[@]}" bash "\$REPO/scripts/colbench/run_colbench_ppo.sh" uacritic_userseq128 formal
     fi
@@ -474,6 +506,7 @@ if [[ "$RUN_UACRITIC_BAL" -eq 1 ]]; then
       echo "=== SKIP training $ARM_UABAL (globalstep${FINAL_GLOBALSTEP} already complete) ==="
     else
       wait_for_gpfs_headroom "$BETWEEN_ARM_MIN_FREE_GIB"
+      ensure_seen_users_running
       echo "=== Arm 4 (UA-PPO user_bal): $ARM_UABAL (${TRAIN_STEPS} steps, online_eval=$ONLINE_EVAL_ENABLED) ==="
       env "\${COMMON_ENV[@]}" bash "\$REPO/scripts/colbench/run_colbench_ppo.sh" uacritic_bal formal
     fi
@@ -488,6 +521,7 @@ if [[ "$RUN_3USER_WHITEN" -eq 1 ]]; then
       echo "=== SKIP training $ARM_3USER (globalstep${FINAL_GLOBALSTEP} already complete) ==="
     else
       wait_for_gpfs_headroom "$BETWEEN_ARM_MIN_FREE_GIB"
+      ensure_seen_users_running
       echo "=== Arm 3 (3user_whiten): $ARM_3USER (${TRAIN_STEPS} steps, online_eval=$ONLINE_EVAL_ENABLED) ==="
       env "\${COMMON_ENV[@]}" bash "\$REPO/scripts/colbench/run_colbench_ppo.sh" 3user_whiten formal
     fi
