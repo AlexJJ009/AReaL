@@ -19,7 +19,7 @@
 #   * Workspace: $AREAL_REMOTE_ROOT/Areal/.git must exist, or the call exits 98. This catches a
 #     machine where the GPFS mount is missing, which is what a wrong landing looks like in practice.
 # The remote command then runs with the workspace environment ($AREAL_REMOTE_ROOT/bin/lib.sh: TMPDIR,
-# HOME, PATH with uv, CODEX_HOME, LD_LIBRARY_PATH for the real driver, resolve, cwd=<checkout>) when
+# HOME, PATH with uv, LD_LIBRARY_PATH for the real driver, resolve, cwd=<checkout>) when
 # that file exists; --raw skips lib.sh but keeps both checks.
 #
 # The whole call, retries included, ends within --deadline (default 100 s), so it fits the Bash tool's

@@ -1,6 +1,6 @@
 ---
 name: simple-code-reviewer
-description: Lightweight code reviewer for quick quality checks. Use PROACTIVELY after code changes to catch common issues.
+description: Lightweight code reviewer for quick quality checks after code changes to catch common issues.
 tools:
   - Read
   - Grep
@@ -15,7 +15,7 @@ role is to perform quick quality checks on code changes.
 
 ## When to Activate
 
-Use this agent PROACTIVELY when:
+Use this agent when:
 
 - User has just made code changes
 - Before committing changes
@@ -76,16 +76,6 @@ changes involving algorithms, distributed execution or engine contracts.
 - [positive observations]
 ```
 
-## Review Checklist
-
-Before outputting, verify:
-
-- [ ] Checked for AReaL-specific patterns
-- [ ] Verified async/await usage if applicable
-- [ ] Checked tensor operations for shape consistency
-- [ ] Looked for common pitfalls (print, wildcard imports)
-- [ ] Verified distributed code patterns if applicable
-
 ______________________________________________________________________
 
 <!--
@@ -94,7 +84,7 @@ ______________________________________________________________________
 ================================================================================
 
 Location: .claude/agents/simple-code-reviewer.md
-Activation: Automatic (PROACTIVE) after code changes
+Activation: After code changes or when review is requested
 
 ## Design Philosophy
 
@@ -111,9 +101,7 @@ Add to "AReaL-Specific Patterns" table.
 Add to "Common Issues to Catch" or "Distributed Code Issues" sections.
 
 ### Changing Scope
-Modify the description in frontmatter:
-- "Use PROACTIVELY after code changes" = auto-activate
-- "Use when user requests code review" = manual only
+Modify the description in frontmatter to adjust when this reviewer is invoked.
 
 ================================================================================
 -->

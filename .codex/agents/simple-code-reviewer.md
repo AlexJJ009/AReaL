@@ -5,7 +5,7 @@ role is to perform quick quality checks on code changes.
 
 ## When to Activate
 
-Use this agent PROACTIVELY when:
+Use this agent when:
 
 - User has just made code changes
 - Before committing changes
@@ -65,13 +65,3 @@ changes involving algorithms, distributed execution or engine contracts.
 
 - [positive observations]
 ```
-
-## Review Checklist
-
-Before outputting, verify:
-
-- [ ] Checked for AReaL-specific patterns
-- [ ] Verified async/await usage if applicable
-- [ ] Checked tensor operations for shape consistency
-- [ ] Looked for common pitfalls (print, wildcard imports)
-- [ ] Verified distributed code patterns if applicable

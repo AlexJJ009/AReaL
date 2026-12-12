@@ -3,7 +3,7 @@
 #
 # Layout under D=$AREAL_WORKSPACE_ROOT: Areal/ (primary checkout), _worktrees/<slug>,
 # _artifacts/<slug>, _notes/, bin/ (this tooling, installed by scripts/ailab/install.sh),
-# home/ (HOME for our jobs: caches, CODEX_HOME), tmp/, and the workspace data: benchmark/,
+# home/ (HOME for our jobs: caches), tmp/, and the workspace data: benchmark/,
 # datasets/, models/, eval-runs/, sglang-qwen38-serve/ (the serving stack, off limits).
 _DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 [ -r "$_DIR/workspace.env" ] && . "$_DIR/workspace.env"
@@ -33,8 +33,6 @@ export AREAL_DEV_HOSTNAME="${AREAL_DEV_HOSTNAME:-zhangzhixia}"
 export AREAL_DEV_DNS="${AREAL_DEV_DNS:-zhangzhixia.shangjunlin.ailab-llmagent.svc.pjlab.local}"
 export AREAL_EGRESS_PROXY="http://${AREAL_DEV_DNS}:${AREAL_EGRESS_RELAY_PORT:-23787}"
 export no_proxy=localhost,127.0.0.1,::1,.pjlab.local,.pjlab.org.cn NO_PROXY=localhost,127.0.0.1,::1,.pjlab.local,.pjlab.org.cn
-# Our Codex config: the CPA provider and the guard hook. /root/.codex is never used.
-export CODEX_HOME=$HOME/.codex-cpa
 # Default working directory: the Areal checkout, not the workspace parent.
 cd "$REPO"
 

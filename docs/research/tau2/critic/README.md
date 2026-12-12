@@ -3,6 +3,8 @@
 critic-only 训练了好几轮（479、499、510），验证集上的 EV 一直在 0 附近，最好也只有 0.1–0.2。这里记录扩数据、value
 head、数据配比、EV 上限和 case study。
 
+- [privileged-critic-design.md](privileged-critic-design.md)：剧本 critic 的设计记录，已实现（开关
+  `critic_user_scenario`）。
 - [critic0-expanded-data.md](critic0-expanded-data.md)：critic₀ 扩数据实验（478–480）。
 - [value-head.md](value-head.md)：优化器与 value head（决策见
   [ADR 0012](../decisions/0012-critic-head-init.md)）。

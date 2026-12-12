@@ -77,8 +77,8 @@ tau2-bench
    这一个领域），但没人回答弱用户训练的损失有多少能靠修正 credit 挽回。
 
 **对实验设计的修正**（2026-10-11 历史记录；下述 `analysis.md`、`appendix-method-draft-16.11.md` 已于
-2026-11-17 删除，存档见 git 提交 `c86fb2a` 与
-[research-direction/README.md](research-direction/README.md)）：
+2026-11-17 删除，存档见 git 提交 `c86fb2a` 与 `research-direction/README.md`（已移出工作树，见
+`tau2/README.md`））：
 
 - E1 改称"AutoForge 式整条 mask"，作为 baseline（已改入 analysis.md §4、analysis.md §5）。
 - 不再引用 Coverage, Not Targeting（2609.02417）：τ² 结论只来自一次 policy 更新（LoRA），主结果

@@ -89,8 +89,9 @@ supporting RLVRWorkflow, MultiTurnWorkflow, and other workflow implementations.
 
 ### 1. Adding a New Model Architecture
 
-To add support for a new HuggingFace model in ArchonEngine, use the `/add-archon-model`
-skill which provides a semi-automated guide. The process involves:
+To add support for a new HuggingFace model in ArchonEngine, use the `add-archon-model`
+skill (`.agents/skills/add-archon-model/SKILL.md`), which provides a semi-automated
+guide. The process involves:
 
 1. **Analyze** the target model's HF source code (config.json, modeling files)
 1. **Select reference**: `qwen2` (dense) or `qwen3` (dense + MoE + QK norm)

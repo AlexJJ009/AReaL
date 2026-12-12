@@ -193,13 +193,17 @@ uv run pytest tests/test_<name>.py
 # CI marker selection; the workflow also excludes the other inference backend
 uv run pytest -m "not slow or ci" <relevant-existing-test-file>
 
-# Run with verbose output
-uv run pytest -v
+# Run with verbose output (always pass explicit test files)
+uv run pytest tests/test_<name>.py -v
 
 # Run distributed tests (requires torchrun and multi-GPU)
 # Note: Usually invoked via pytest test files
 torchrun --nproc_per_node=2 tests/torchrun/run_<test>.py
 ```
+
+**Execution boundary:** Never run bare `uv run pytest` or full test suites on the shared
+AiLab dev host (`zhangzhixia`, low CPU/RAM cgroup). Run targeted CPU test files locally
+in WSL, and dispatch GPU or heavy test runs to a GPU worker.
 
 <!--
 ================================================================================

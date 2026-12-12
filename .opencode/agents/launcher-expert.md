@@ -1,7 +1,6 @@
 ---
 description: Launcher & scheduler expert. Fire when working on cluster deployment (Slurm/Ray/local), resource scheduling, inference server config, or troubleshooting job launch and GPU allocation issues.
 mode: subagent
-temperature: 0.1
 tools:
   write: false
   edit: false

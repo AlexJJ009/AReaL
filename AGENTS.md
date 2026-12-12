@@ -40,33 +40,17 @@ availability, paths and launch tools belong in the current workspace instruction
 
 ### Where the work runs
 
-The AiLab side is two machines sharing one GPFS workspace (`$D`): the dev machine
-`zhangzhixia` and a disposable GPU worker pod. The workspace instructions
-(`scripts/ailab/AGENTS-workspace.md`) and `scripts/ailab/workspace.env` hold the
-hostnames, paths and launch tools.
-
-- **Write code in WSL, move it with git.** Editing, static checks, pre-commit and small
-  CPU tests happen in the WSL checkout. The bare `AReaL.git` on the workspace
-  (`$D/AReaL.git`, WSL remote `ailab`) is the common source for every AiLab checkout:
-  `git push ailab <branch>` here, then
-  `git fetch ailab && git merge --ff-only ailab/<branch>` in `$D/Areal`. No patch files
-  are passed between the two sides, and nothing is edited over SSH except a Codex task
-  dispatched with `bin/dispatch.sh`, whose changes are reviewed before they are
-  committed.
-- **Never build or run a test suite on the dev machine.** `zhangzhixia` has 3 cores and
-  a 6.0 GiB cgroup memory limit and is shared with the phai-relay project (on its
-  predecessor `science-agent`, a direct `pytest` took load to 130 and blocked SSH for an
-  hour, phai-relay 2026-11-16). `uv sync` and any CUDA-stack install are the same kind
-  of load. The dev machine is for git and shared phai-relay egress/mirror services only.
-- **Heavy work goes to the GPU worker, detached.** Queue it rather than holding the SSH
-  session: `areal-ssh "pueue add -- <cmd>"` or `run-job.sh <branch> <task> -- <cmd>`,
-  then poll with `areal-wait`. A fresh pod needs `scripts/ailab/bootstrap.sh --no-codex`
-  first.
-- The WSL `.claude/hooks/bash_guard.py` refuses a build or test aimed at the dev
-  machine, and a `git commit` or `git push` run over `areal-ssh` -- a commit made on
-  that side diverges the checkout and the next `--ff-only` sync refuses. Writing a file
-  over SSH is not blocked: until something commits it, it is only a dirty checkout.
-  `# guard:allow <reason>` overrides the guard on the user's explicit request only.
+- **Write and commit locally, sync via git.** Edit code, run `pre-commit`, commit, and
+  run small CPU checks in WSL; move changes to AiLab through git remote `ailab`
+  (`$D/AReaL.git` -> `git fetch ailab && git merge --ff-only ailab/<branch>`). No patch
+  files, no code edits or commits over SSH, and no remote Codex dispatch.
+- **Never build or run test suites on the shared dev host.** `uv sync`, CUDA installs,
+  and `pytest` suites must not run on the AiLab dev host (low CPU/RAM cgroup shared with
+  phai-relay).
+- **Run heavy jobs detached on a GPU worker.** Hostnames, GPFS paths, launch tools
+  (`areal-ssh`, `areal-wait`, `pueue`, `run-job.sh`, `bootstrap.sh`), and guard rules
+  live in the workspace `AGENTS.md` (WSL outer `AGENTS.md` and
+  `scripts/ailab/AGENTS-workspace.md`).
 
 ### LLM APIs for users and judges
 
@@ -83,7 +67,7 @@ ______________________________________________________________________
 
 ## Quick reference
 
-**Tech stack**: Python 3.12+ | PyTorch | FSDP2 / Megatron / Archon | SGLang / vLLM
+**Tech stack**: Python 3.11-3.12 | PyTorch | FSDP2 / Megatron / Archon | SGLang / vLLM
 
 ```bash
 # Environment
@@ -170,13 +154,11 @@ ______________________________________________________________________
 
 **Logging**: `areal.utils.logging.getLogger(name)` with **PascalCase** names -- never
 `print` or `getLogger(__name__)`. Per-rank format: `[{Component} Rank {N}]`. Register
-new loggers with color in `areal/utils/logging.py`.
+new loggers in `areal/utils/logging.py` (see `.claude/rules/code-style.md` for color
+categories and level guidelines).
 
-**Performance**:
-
-- No GPU-CPU sync in hot paths (`.item()`, `.tolist()`, `print(tensor)`).
-- Batch ops over Python loops on tensor elements.
-- Explicit `dtype`/`device`; `torch.Size` assertions for shape validation.
+**Performance**: no GPU-CPU sync in hot paths (`.item()`, `.tolist()`, `print(tensor)`);
+prefer batch ops over Python loops; explicit `dtype`/`device` and `torch.Size` checks.
 
 **Typing & imports**: explicit type hints; reuse `areal/api/cli_args.py` dataclasses; no
 wildcard imports; heavy optional deps inside functions.
@@ -192,33 +174,43 @@ Fire the appropriate **expert subagent** or **load a skill** based on what you'r
 working on. Experts are read-only consultants with deep domain knowledge; skills are
 step-by-step implementation guides.
 
-| Working on...                | Fire subagent      | Load skill          |
-| ---------------------------- | ------------------ | ------------------- |
-| FSDP engine code             | `fsdp-expert`      | --                  |
-| Archon engine / new model    | `archon-expert`    | `add-archon-model`  |
-| Megatron engine code         | `megatron-expert`  | --                  |
-| RL algorithms / PPO / GRPO   | `algorithm-expert` | --                  |
-| Launcher / scheduler / infra | `launcher-expert`  | `debug-distributed` |
-| New reward function          | --                 | `add-reward`        |
-| New dataset loader           | --                 | `add-dataset`       |
-| New rollout workflow         | --                 | `add-workflow`      |
-| Unit tests                   | --                 | `add-unit-tests`    |
-| Distributed debugging        | --                 | `debug-distributed` |
+| Working on...                | Fire subagent               | Load skill          |
+| ---------------------------- | --------------------------- | ------------------- |
+| FSDP engine code             | `fsdp-engine-expert`        | --                  |
+| Archon engine / new model    | `archon-engine-expert`      | `add-archon-model`  |
+| Megatron engine code         | `megatron-engine-expert`    | --                  |
+| RL algorithms / PPO / GRPO   | `algorithm-expert`          | --                  |
+| Launcher / scheduler / infra | `launcher-scheduler-expert` | `debug-distributed` |
+| New reward function          | --                          | `add-reward`        |
+| New dataset loader           | --                          | `add-dataset`       |
+| New rollout workflow         | --                          | `add-workflow`      |
+| Unit tests                   | --                          | `add-unit-tests`    |
+| Distributed debugging        | --                          | `debug-distributed` |
+| Dependency upgrade           | --                          | `upgrade-deps`      |
+| Translating a doc to Chinese | --                          | `translate-doc-zh`  |
+
+Those subagent names match the `name:` field of `.claude/agents/*.md`. OpenCode and
+Codex register shorter aliases (`fsdp-expert`, `archon-expert`, `megatron-expert`,
+`launcher-expert`, `algorithm-expert`). `upgrade-deps` and `translate-doc-zh` live only
+under `.agents/skills/`.
 
 **How to invoke experts and skills** (platform-specific):
 
-| Platform | Fire expert subagent                                                               | Load skill                                         |
-| -------- | ---------------------------------------------------------------------------------- | -------------------------------------------------- |
-| OpenCode | `task(subagent_type="<name>", load_skills=[], run_in_background=true, prompt="…")` | `skill(name="<name>")` or `load_skills=["<name>"]` |
-| Codex    | Invoke registered subagent by canonical name (see `.codex/config.toml`)            | Reference `.agents/skills/<name>/SKILL.md`         |
+| Platform             | Fire expert subagent                                                                | Load skill                                                           |
+| -------------------- | ----------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
+| Claude Code          | Subagent by `name:` (auto-routed or explicit via `.claude/agents/*.md`)             | `/<name>` or `.claude/skills/<name>/SKILL.md` / `.agents/skills/...` |
+| Antigravity / Gemini | Subagent with `.claude/agents/<name>.md` (or read file directly)                    | Read `.agents/skills/<name>/SKILL.md`                                |
+| OpenCode             | `task(subagent_type="<alias>", load_skills=[], run_in_background=true, prompt="…")` | `skill(name="<name>")` or `load_skills=["<name>"]`                   |
+| Codex                | Invoke registered subagent by alias (see `.codex/config.toml`)                      | Reference `.agents/skills/<name>/SKILL.md`                           |
 
 **Harness layout**:
 
-| Component         | OpenCode                                | Codex                                                  |
-| ----------------- | --------------------------------------- | ------------------------------------------------------ |
-| Root instructions | `AGENTS.md`                             | `AGENTS.md`                                            |
-| Agent configs     | `.opencode/agents/*.md` (frontmatter)   | `.codex/config.toml` + `.codex/agents/*.toml` + `*.md` |
-| Skills            | `.opencode/skills/` + `.agents/skills/` | `.agents/skills/<name>/SKILL.md`                       |
+| Platform             | Root instructions          | Agent configs                                          | Skills                                 | Path rules                          |
+| -------------------- | -------------------------- | ------------------------------------------------------ | -------------------------------------- | ----------------------------------- |
+| Claude Code          | `CLAUDE.md` (`@AGENTS.md`) | `.claude/agents/*.md`                                  | `.claude/skills/`, `.agents/skills/`   | `.claude/rules/*.md` (auto-loaded)  |
+| Antigravity / Gemini | `AGENTS.md`                | `.claude/agents/*.md`                                  | `.agents/skills/<name>/SKILL.md`       | Read `.claude/rules/*.md` on demand |
+| OpenCode             | `AGENTS.md`                | `.opencode/agents/*.md`                                | `.opencode/skills/`, `.agents/skills/` | Read `.claude/rules/*.md` on demand |
+| Codex                | `AGENTS.md`                | `.codex/config.toml` + `.codex/agents/*.toml` + `*.md` | `.agents/skills/<name>/SKILL.md`       | Read `.claude/rules/*.md` on demand |
 
 Implementation and maintenance skills live in `.agents/skills/`. For local review,
 inspect the diff with the relevant domain expert and run the focused verification checks
@@ -240,72 +232,30 @@ manage weight updates. *Training engines* consume rollout tensors, compute PPO/G
 updates, and broadcast weight versions (FSDP2, Megatron, or Archon).
 
 **Weight versioning**: async workflows require version alignment via `WeightUpdateMeta`
-(`areal/api/engine_api.py`). Critical for correctness across distributed training.
+(defined in `areal/api/io_struct.py`). Critical for correctness across distributed
+training.
 
-**Observability**: emit metrics via `stats_tracker.get()`, persist artifacts under
-`dump_dir`, checkpoint via `areal/utils/saver.py` / `recover.py`.
+**Observability**: emit metrics via `stats_tracker.get()`, persist trajectories under
+`fileroot` with `dump_to_file`, checkpoint via `areal/utils/saver.py` / `recover.py`.
 
 **Launcher / scheduler**: training requires cluster setup (local / Ray / Slurm) via
-configs in `areal/infra/launcher/`. See `launcher-expert` for deployment guidance.
+configs in `areal/infra/launcher/`. See `launcher-scheduler-expert` (Codex/OpenCode:
+`launcher-expert`) for deployment guidance.
 
 ______________________________________________________________________
 
-## API & config rules
+## Path-scoped rules
 
-*Applies to: `areal/api/**`*
+Claude Code auto-loads `.claude/rules/*.md` via `paths:` frontmatter. Antigravity /
+Gemini, Codex, and OpenCode agents should read the matching file before editing those
+paths:
 
-- **Field ordering**: required -> common optional -> rare optional -> internal (`_`
-  prefix).
-- **Validation**: `__post_init__` with `ValueError` and clear message.
-- **Backward compat**: add fields with defaults; deprecate before removing; avoid type
-  changes.
-- **CLI**: use `Literal` for enum choices; all public configs need docstrings with
-  constraints.
-
-______________________________________________________________________
-
-## Distributed code rules
-
-*Applies to: `areal/engine/**`, `areal/experimental/**`*
-
-- Never create global process groups at module level; always pass `process_group`
-  explicitly.
-- `dist.get_rank(group)` not `dist.get_rank()` when group matters.
-- DeviceMesh dimensions must match `ArchonParallelDims`: `dp_shard`, `tp`, `cp`, `ep`,
-  `etp`.
-- All-reduce: all ranks must call. Broadcast: explicit `src`. Barrier: debugging only.
-
-| Issue         | Cause                            | Fix                       |
-| ------------- | -------------------------------- | ------------------------- |
-| Hang          | Mismatched collective calls      | All ranks call same op    |
-| Wrong results | Incorrect `ReduceOp`             | Check SUM vs MEAN         |
-| OOM           | Unsharded tensor on wrong device | Verify DTensor placements |
-
-Debug env vars: `TORCH_DISTRIBUTED_DEBUG=DETAIL`, `NCCL_DEBUG=INFO`,
-`CUDA_LAUNCH_BLOCKING=1`. See the `debug-distributed` skill for the full workflow.
-
-______________________________________________________________________
-
-## Testing rules
-
-*Applies to: `**/tests/**`, `test_*.py`*
-
-| Marker                                  | When                                |
-| --------------------------------------- | ----------------------------------- |
-| `@pytest.mark.slow`                     | > 30s (excluded unless marked `ci`) |
-| `@pytest.mark.slow` + `@pytest.mark.ci` | Slow but must run in CI             |
-| `@pytest.mark.asyncio`                  | Async tests                         |
-
-- Naming: `test_<what>_<condition>_<expected>()` with Arrange/Act/Assert.
-- GPU: skip gracefully (`@pytest.mark.skipif(not CUDA_AVAILABLE, reason="...")`).
-- Distributed mocking: `torch.distributed.fake_pg`; don't mock FSDP/DTensor internals.
-- Assertions: `torch.testing.assert_close()` with explicit `rtol`/`atol`; prefer
-  `tmp_path`, `monkeypatch`.
-
-Select test files by their actual dependencies. Top-level `tests/test_*.py` includes GPU
-and service-dependent tests. Some distributed checks use one host, while others need
-multiple GPUs or nodes. The CI marker filter is `(not slow or ci)` with an additional
-backend exclusion; see `.github/workflows/test-areal.yml`.
+| Paths                                      | Rule file                      | Covers                                                                 |
+| ------------------------------------------ | ------------------------------ | ---------------------------------------------------------------------- |
+| `**/*.py`                                  | `.claude/rules/code-style.md`  | Logger palette, tensor shapes, in-place ops, naming & imports          |
+| `areal/api/**`                             | `.claude/rules/api-config.md`  | Dataclass field ordering, `__post_init__`, backward compat, CLI fields |
+| `areal/engine/**`, `areal/experimental/**` | `.claude/rules/distributed.md` | Process groups, DeviceMesh/DTensor, collectives, NCCL debug            |
+| `**/tests/**`, `*_test.py`, `test_*.py`    | `.claude/rules/testing.md`     | Pytest markers (`slow`/`ci`), GPU skips, `fake_pg`, `assert_close`, CI |
 
 ______________________________________________________________________
 

@@ -1,7 +1,6 @@
 ---
 description: ArchonEngine configuration and usage expert. Fire when working on MoE model training, expert/pipeline parallelism, adding new model architectures, or troubleshooting Archon-related issues.
 mode: subagent
-temperature: 0.1
 tools:
   write: false
   edit: false

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Usage: areal-wait [--on gpu|dev] [--every SECONDS] [--max SECONDS] <kind> <args...>
-# Waits for a job in the AReaL workspace by polling its non-blocking bin/check.sh (kinds: codex, job).
+# Waits for a job in the AReaL workspace by polling its non-blocking bin/check.sh (kinds: job, pueue).
 # Start it with run_in_background; it exits 0 when the job finished (printing its result), 2 when
 # check.sh cannot tell eight polls in a row, 3 on timeout, 98/99 when areal-ssh could not verify the
 # machine it landed on. Connection failures are retried by areal-ssh and do not end the wait.

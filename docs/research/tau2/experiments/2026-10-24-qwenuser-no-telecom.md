@@ -7,7 +7,7 @@
 | 设计 / 执行 / 批准 | GongxunLi / Claude / GongxunLi                                                               |
 | 代码               | `codex/sao-math`，沿用 run 3 的源码快照 `tau2-ppo-qwenuser-20261021/src-41dde039`            |
 | 产物目录           | `_artifacts/AReaL/codex-sao-math/tau2-ppo-qwenuser-20261021/`（与 run 3 同一目录，便于对照） |
-| 相关文档           | [../research-direction/reflection-20261024.md](../research-direction/reflection-20261024.md) |
+| 相关文档           | `research-direction/reflection-20261024.md`（已移出工作树，见 `tau2/README.md`）             |
 
 ## 1. 背景
 
@@ -345,7 +345,7 @@ run 4 的轨迹 case study（Codex
 
 训练 716、DeepSeek 评测 717、Qwen 评测 718 都成功完成。下表取自各 checkpoint 的 `summary.json` 和
 `main.log`，由 `docs/research/tau2/scripts/collect_brief_tables.py` 汇总到
-`research-direction/brief-20261030/{eval_mean4.csv,train_per_step.csv}`。mean@4（%），agent
+`research-direction/brief-20261030/{eval_mean4.csv,train_per_step.csv}`（已移出工作树）。mean@4（%），agent
 / 用户 / judge T=0，infra 剔除 0 条；Qwen 评测 run 2′/3′ 是两次 attempt 平均，s43 只有一次。
 
 | 配置                   | DeepSeek 用户 A / R / T，第 120 步 | 第 90 步 R / T | Qwen 用户 A / R，第 120 步 | EV（101–120） | 训练 reward（1–20 → 101–120） |

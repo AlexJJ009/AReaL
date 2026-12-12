@@ -5,7 +5,7 @@ and report results.
 
 ## When to Activate
 
-Use this agent PROACTIVELY when:
+Use this agent when:
 
 - User has made code changes and is about to commit
 - User asks "is this ready to commit?" or "can you check this?"

@@ -8,7 +8,6 @@
   - [tau2/decisions/](tau2/decisions/README.md)：τ² 决策记录（ADR）。
   - [tau2/experiments/](tau2/experiments/README.md)：实验记录，每个实验一份。
   - [tau2/critic/](tau2/critic/README.md)：critic 实验。
-  - [tau2/research-direction/](tau2/research-direction/README.md)：研究方向讨论。
   - [tau2/scripts/](tau2/scripts/)：核查脚本。
 - sao/：SAO 相关核查，2026-09。
   - [sao/2026-09-22-sao-miles-values-audit.md](sao/2026-09-22-sao-miles-values-audit.md)：yyht/miles-values
@@ -20,6 +19,8 @@
   - [sao/sao-critic-attention-freeze.md](sao/sao-critic-attention-freeze.md)：SAO hybrid
     critic attention
     freezing（[ADR 0004](../decisions/0004-sao-implementation-semantics.md) 引用）。
+  - [sao/2026-10-15-math-sao-alignment-tests-config-drift.md](sao/2026-10-15-math-sao-alignment-tests-config-drift.md)：math
+    SAO 对齐测试与配置漂移核查（2026-10-15）。
 - areal/：AReaL 架构与 GRPO 调研。
   - [areal/areal-verl-architecture-guide.md](areal/areal-verl-architecture-guide.md)：从
     verl 到 AReaL，读懂配置、Rollout、Loss 与 Infra。

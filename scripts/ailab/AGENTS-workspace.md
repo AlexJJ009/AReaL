@@ -1,21 +1,19 @@
 # SLE GPU worker — machine rules for the AReaL workspace
 
-Rules for every agent (Codex, Claude) working in the AReaL workspace on the AiLab SLE
-GPU worker. Code conventions and the research rules are in the repository's `AGENTS.md`,
-which Codex reads inside the worktree; **this file holds what only the machine decides**
-(hardware limits, drivers, disk, network, model endpoints). It is installed as
-`$AREAL_WORKSPACE_ROOT/AGENTS.md` by `install.sh` and prepended to every Codex prompt by
-`bin/dispatch.sh`, because Codex only discovers `AGENTS.md` files inside its worktree
-and cannot see this file.
+Rules for every agent working in the AReaL workspace on the AiLab SLE GPU worker. Code
+conventions and the research rules are in the repository's `AGENTS.md`; **this file
+holds what only the machine decides** (hardware limits, drivers, disk, network, model
+endpoints). It is installed as `$AREAL_WORKSPACE_ROOT/AGENTS.md` by `install.sh`, which
+is where an agent entering the workspace from outside the checkout finds it.
 
 The machine is an AiLab GPU worker pod in quota group `llmagent_sle_gpu`, entered from
-WSL with `areal-ssh` (`--on gpu`, the default). **Which pod, and how many cards,
-changes**: as of 2026-11-28 (under account `shangjunlin`, workspace
-`ws-ea43b9c5d0d0de2e`) it is `ws-ea43b9c5d0d0de2e-worker-tvcdn` with 128 CPU, 1024 GiB
-RAM and eight H200 of 140 GiB. Earlier pods varied widely (from 12 CPU / 64 GiB up to
-128 CPU / 1024 GiB). **Never plan from the numbers in this paragraph** -- run
-`/usr/bin/nvidia-smi` and `bin/doctor.sh`. The pod is named in exactly one place, the
-`areal-gpu` entry of WSL's `~/.ssh/config`.
+WSL with `areal-ssh` (`--on gpu`, the default). **Which pod it is, how many cores and
+how much RAM it has, and how many cards are free all change**, and the cards are shared
+with other people, so no count is written down here: read the live state with
+`/usr/bin/nvidia-smi` (cards, and what is already resident on them) and `bin/doctor.sh`
+(mounts, driver, workspace). Pods have ranged from 12 CPU / 64 GiB to 128 CPU / 1024
+GiB, which is the only reason to check rather than assume. The pod is named in exactly
+one place, the `areal-gpu` entry of WSL's `~/.ssh/config`, under account `shangjunlin`.
 
 **Check which resource is scarce before planning; it is not the same on every pod.** On
 the small pods host RAM bound everything, and that failure is worth knowing because it
@@ -25,18 +23,18 @@ training process for a colocated 4B critic, and exceeding the limit kills one wo
 while the remaining ranks keep running -- the job reports an error minutes later, when a
 collective finds the dead peer. That is how the 2026-11-22 run on `t9m2w` (64 GiB) died.
 Read such kills with `dmesg -T | grep -i oom-kill` and match `oom_memcg` against the
-pod's cgroup. On a 1024 GiB pod it is not the constraint: a 5-GPU PPO run with a
-colocated critic peaked near 41 GiB of 1024 and load average 11 of 128 cores. **Disk
-is**: the shared GPFS fileset is 4.0 TB (~989 GiB free as of 2026-11-28), shared with
-colleagues' data, and one 2-step PPO arm writes 108 GB (16 GB of actor + critic weights
-per save, plus a 92 GB `recover_checkpoint` overwritten in place). Check `df` on the
+pod's cgroup. On a large pod it is not the constraint: a 5-GPU PPO run with a colocated
+critic peaked near 41 GiB and load average 11. **Disk often is**: the GPFS fileset is
+shared with colleagues' data, and one 2-step PPO arm writes 108 GB (16 GB of actor +
+critic weights per save, plus a 92 GB `recover_checkpoint` overwritten in place). Free
+space is not recorded here because it moves -- check `df -h /root/phai-data` on the
 fileset, not on `/`, which is tmpfs and always looks empty.
 
 The **pod is disposable**: its rootfs is tmpfs, there is no init system, background
 processes die with the pod, and the platform may reclaim it. Nothing worth keeping may
 live only on the pod -- everything goes to the workspace on GPFS. After a pod change run
-`scripts/ailab/bootstrap.sh --no-codex`: the workspace survives, but the pueue daemon
-and anything else that was a process do not.
+`scripts/ailab/bootstrap.sh`: the workspace survives, but the pueue daemon and anything
+else that was a process do not.
 
 The second machine is the **dev machine** `zhangzhixia` (dev root `/root/phai-dev`,
 entered with `areal-ssh --on dev`): **3 cores, 6.0 GiB cgroup RAM limit** (7.9 GiB VM,
@@ -68,32 +66,30 @@ by `bin/lib.sh`), not `/tmp`; files worth keeping go to the task's artifact dire
 
 ## Layout
 
-| Path                                 | Contents                                                                                                |
-| ------------------------------------ | ------------------------------------------------------------------------------------------------------- |
-| `Areal/`                             | Primary checkout on `codex/sao-math` (remote `alex`: the public GitHub fork)                            |
-| `AReaL.git`                          | Bare repository: the common source every checkout here fetches from (WSL remote `ailab`)                |
-| `_worktrees/<slug>/`                 | One worktree per branch; `<slug>` is the branch name with `/` → `-`                                     |
-| `_artifacts/<slug>/<task>/`          | Task outputs: `BRIEF.md`, `logs/`, `REPORT.md`, evidence, run outputs (see below)                       |
-| `_notes/`                            | Long-lived records that outlive any single task: backlog, grants, decision logs (see below)             |
-| `bin/`                               | Workspace tools, installed from `Areal/scripts/ailab/`; each script's header says how to use it         |
-| `home/`, `tmp/`                      | `HOME` of the dev tools (uv cache, `CODEX_HOME`), and `TMPDIR`                                          |
-| `benchmark/`, `datasets/`, `models/` | Benchmark checkouts (τ²-bench, AgentNoiseBench), their data and model weights                           |
-| `eval-runs/<date>-<name>/`           | One evaluation campaign per directory: **outputs only**; the harness is `Areal/scripts/benchmark/eval/` |
-| `sglang-qwen38-serve/`               | The self-hosted SGLang service on GPUs 4–7: `bin/serve.sh`, `serve.env`, state. Off limits              |
+| Path                                 | Contents                                                                                                                 |
+| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------ |
+| `Areal/`                             | Primary checkout on `codex/sao-math` (remote `alex`: the public GitHub fork)                                             |
+| `AReaL.git`                          | Bare repository: the common source every checkout here fetches from (WSL remote `ailab`)                                 |
+| `_worktrees/<slug>/`                 | One worktree per branch; `<slug>` is the branch name with `/` → `-`                                                      |
+| `_artifacts/<slug>/<task>/`          | Task outputs: `BRIEF.md`, `logs/`, `REPORT.md`, evidence, run outputs (see below)                                        |
+| `_notes/`                            | Long-lived records that outlive any single task: backlog, grants, decision logs (see below)                              |
+| `bin/`                               | Workspace tools, installed from `Areal/scripts/ailab/`; each script's header says how to use it                          |
+| `home/`, `tmp/`                      | `HOME` of the dev tools (uv cache) and `TMPDIR`                                                                          |
+| `benchmark/`, `datasets/`, `models/` | Benchmark checkouts (τ²-bench, AgentNoiseBench), their data and model weights                                            |
+| `eval-runs/<date>-<name>/`           | One evaluation campaign per directory: **outputs only**; the harness is `Areal/scripts/benchmark/eval/`                  |
+| `sglang-qwen38-serve/`               | Another project's self-hosted SGLang service; it holds some of the cards. `bin/serve.sh`, `serve.env`, state. Off limits |
 
 The `<slug>` for the primary checkout (`Areal/`) is derived from its branch name, e.g.
 `codex-sao-math` — not `main`.
 
 `bin/` holds the binaries that must survive a pod change (`uv`, `uvx`, `pueue`,
 `pueued`) plus the tooling `scripts/ailab/install.sh` copies in; `bootstrap.sh` runs
-that install and starts the pueue daemon. `codex` (0.170.0) is already on `PATH` as
-`/usr/local/bin/codex`, a symlink into a colleague's read-only release directory — treat
-it as borrowed, not ours.
+that install and starts the pueue daemon.
 
 ### `_artifacts` vs `_notes`
 
 **`_artifacts/<slug>/<task>/`** — everything a single task produces. Each task gets its
-own subdirectory under the branch slug. Contents: the brief that started the task, Codex
+own subdirectory under the branch slug. Contents: the brief that started the task, job
 logs, the task's REPORT, evidence files, run outputs. **Cleanup**: delete a task's
 directory once its findings are committed or recorded elsewhere. Smoke tests, failed
 experiments and disposable probes should be cleaned up promptly; don't let them
@@ -109,18 +105,17 @@ worktree so they survive branch deletion. Keep them current; delete completed it
   is a bare repository and the common source for every checkout here; WSL has it as
   remote `ailab`. The flow is `git push ailab <branch>` in WSL, then
   `git fetch ailab && git merge --ff-only ailab/<branch>` here. Both sides are shallow
-  clones, so the bare repository has `receive.shallowUpdate true`. The one exception is
-  a Codex task dispatched with `bin/dispatch.sh`, which edits inside its own worktree
-  and leaves the result uncommitted for review.
+  clones, so the bare repository has `receive.shallowUpdate true`. Writing a file here
+  over SSH is not fatal -- until something commits it, it is only a dirty checkout --
+  but committing here diverges the checkout and the next `--ff-only` sync refuses.
 - Create worktrees only with `bin/new-worktree.sh <branch> [<base>]`. Branches are
   `codex/<topic>`, merged back into `codex/sao-math`.
 - A worktree holds source changes only. Run outputs, data copies and logs go to the
   artifact directory.
-- Claude starts Codex with WSL `areal-codex` (runs `bin/dispatch.sh` detached) and waits
-  with `areal-wait codex <branch> <task>`. Long jobs start with
-  `bin/run-job.sh <branch> <task> -- <command>` and report through `bin/check.sh job`.
-- Codex leaves its changes uncommitted and runs focused tests; Claude reviews and
-  commits. Codex never pushes, never opens PRs and never uses `gh`.
+- Long jobs start detached with `bin/run-job.sh <branch> <task> -- <command>` or
+  `pueue add -- <command>`, and report through `bin/check.sh job` /
+  `bin/check.sh pueue`; WSL `areal-wait` polls them. Never hold an SSH session open for
+  a long job: it is capped at 100 s.
 - A Python environment is rebuilt with the workspace's `uv` and the
   `UV_PYTHON_INSTALL_DIR` from `bin/workspace.env`, so the interpreter it records lives
   on GPFS and works from both machines. `Areal/.venv` predates the current root: its
@@ -139,21 +134,22 @@ worktree so they survive branch deletion. Keep them current; delete completed it
 
 ## GPUs
 
-The cards are local to the pod and **shared**: on the current four-H200 pod all four
-were carrying ~120 GiB of a colleague's SGLang service on 2026-11-19. That Qwen3.8-27B
-service is another project's; do not stop or reconfigure it to free a card unless the
-user says so. **Read `/usr/bin/nvidia-smi` and claim only what is actually free** -- a
-run sized for four cards can find none, and `nvidia-smi` called without the real driver
-directory on `LD_LIBRARY_PATH` prints nothing and exits 0 rather than failing. A GPU
-run, GPU evaluation or paid API job needs the user's approval first (see the repository
-`AGENTS.md`); Codex states in its REPORT what it would run, and Claude decides.
+The cards are local to the pod and **shared**: on 2026-11-19 every card on the pod of
+the day was carrying ~120 GiB of a colleague's SGLang service. That Qwen3.8-27B service
+is another project's; do not stop or reconfigure it to free a card unless the user says
+so. **Read `/usr/bin/nvidia-smi` and claim only what is actually free** -- a run sized
+for four cards can find none, and `nvidia-smi` called without the real driver directory
+on `LD_LIBRARY_PATH` prints nothing and exits 0 rather than failing. A GPU run, GPU
+evaluation or paid API job needs the user's approval first (see the repository
+`AGENTS.md`): state in the report what you would run and let the user decide.
 
 ## Disk
 
-The GPFS mount holding the workspace had ~1.38 TB free on 2026-11-19 and is shared with
-colleagues' directories, so free space is not ours alone. The pod's own rootfs is tmpfs
-and vanishes with the pod — never write data there. Check `df -h /root/phai-data` before
-writing anything large; any script writing GB-scale output must stop below 40 GB free.
+The GPFS mount holding the workspace is shared with colleagues' directories, so free
+space is not ours alone and no figure for it is kept in this file. The pod's own rootfs
+is tmpfs and vanishes with the pod — never write data there. Check
+`df -h /root/phai-data` before writing anything large; any script writing GB-scale
+output must stop below 40 GB free.
 
 ## Network and keys
 
@@ -167,10 +163,8 @@ writing anything large; any script writing GB-scale output must stop below 40 GB
   `bin/lib.sh`). As of 2026-11-28, `zhangzhixia` runs phai-relay's Shape A thin dev-root
   (Nexus, egress relay and CPA are not started yet; phai-relay owns starting them). The
   dev machine itself exits through `httpproxy-headless.kubebrain.svc.pjlab.local:3128`.
-- Remote Codex / CPA (`:$AREAL_CPA_PORT`, `8317`) is currently disabled in this
-  workspace (`--no-codex` / `AREAL_SKIP_CODEX=1`). Which models are approved for users
-  and judges is the repository `AGENTS.md`'s decision, not this file's; never switch
-  model or endpoint without the user's approval.
+- Which models are approved for users and judges is the repository `AGENTS.md`'s
+  decision, not this file's; never switch model or endpoint without the user's approval.
 - The self-hosted SGLang endpoint (Qwen3.8-27B-FP8, 262144 context) is
   `http://127.0.0.1:23000/v1` on the worker when started via
   `/root/phai-data/lgx/sglang-qwen38-serve/bin/serve.sh`, with bearer auth. Its key is

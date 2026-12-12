@@ -10,10 +10,10 @@ BIN_DIR="${HOME}/.local/bin"
 CFG_DIR="${HOME}/.config/areal-ailab"
 
 mkdir -p "$BIN_DIR" "$CFG_DIR"
-for tool in areal-ssh areal-wait areal-codex; do
+for tool in areal-ssh areal-wait; do
   install -m 755 "$HERE/$tool" "$BIN_DIR/$tool"
 done
 install -m 644 "$AILAB_DIR/workspace.env" "$CFG_DIR/workspace.env"
 
-echo "installed areal-{ssh,wait,codex} -> $BIN_DIR"
+echo "installed areal-{ssh,wait} -> $BIN_DIR"
 echo "installed workspace.env -> $CFG_DIR/workspace.env"

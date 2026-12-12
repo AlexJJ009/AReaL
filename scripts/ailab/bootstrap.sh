@@ -1,17 +1,18 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Usage: bootstrap.sh [--no-codex]   Brings a freshly allocated AiLab worker (or the dev machine) up to a
+# Usage: bootstrap.sh   Brings a freshly allocated AiLab worker (or the dev machine) up to a
 # working AReaL workspace, then hands over to install.sh + doctor.sh. Idempotent: safe to re-run.
 #
 # Run it after every pod change. The GPFS workspace itself survives -- checkout, binaries, caches, data all
 # live under AREAL_WORKSPACE_ROOT -- but the pod's own state does not: no process survives, so the pueue
 # daemon is gone, and /root is a fresh rootfs.
 #
-#   areal-ssh --raw 'cd /root/phai-data/lgx/Areal && scripts/ailab/bootstrap.sh --no-codex'
-#
-# --no-codex skips the Codex provider config and its guard hook (passed to install.sh): use it on a worker
-# that only runs evaluation or training.
+#   areal-ssh --raw 'cd /root/phai-data/lgx/Areal && scripts/ailab/bootstrap.sh'
 set -euo pipefail
+if [ $# -gt 0 ]; then
+  echo "bootstrap.sh takes no arguments; got: $*" >&2
+  exit 2
+fi
 HERE=$(cd "$(dirname "$0")" && pwd)
 if [ -r "$HERE/workspace.env" ]; then . "$HERE/workspace.env"; fi
 : "${AREAL_WORKSPACE_ROOT:?Set AREAL_WORKSPACE_ROOT in workspace.env or environment}"
@@ -76,4 +77,4 @@ fi
 
 [ "$rc" = 0 ] || { echo "bootstrap: stopping, fix the FAIL lines above" >&2; exit "$rc"; }
 echo "== install =="
-exec "$HERE/install.sh" "$@"
+exec "$HERE/install.sh"

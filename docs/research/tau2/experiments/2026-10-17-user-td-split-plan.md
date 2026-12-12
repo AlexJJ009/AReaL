@@ -1,10 +1,13 @@
 # 实验计划：按用户回复拆 TD 误差（user-boundary TD split）
 
-状态：**提案，待用户确认**（2026-10-17）。§7 的待定项定下来之前，不启动任何 GPU 任务。
+状态：**已执行**（提案写于 2026-10-17）。β=0.5 为 run
+631（[ppo-beta05-eval-drop](../ppo-beta05-eval-drop/REPORT.md)）， β=1 为 run
+649（[ppo-privileged-649-midrun](../ppo-privileged-649-midrun/REPORT.md)）； 检测器一侧的结果见
+[user-error-detectors](../user-error-detectors/REPORT.md)。 下文保留原提案内容，其中的待定项和"不启动 GPU
+任务"门控已不再适用。
 
-方法定义见
-[../research-direction/problem-and-plan.md](../research-direction/problem-and-plan.md)
-§4。代码开关已合并进 `codex/sao-math`（`946369e`）：
+方法定义见 `research-direction/problem-and-plan.md` §4（已移出工作树，见 `tau2/README.md`）。代码开关已合并进
+`codex/sao-math`（`946369e`）：
 
 - `train_user_boundary_values`：在用户边界的 value\[$b$\] 上加 critic loss；
 - `user_td_beta`：用户段的系数 $\beta$。
@@ -80,7 +83,7 @@
   checkpoint（`…/ppo-formal-qwen3-v3-ext/checkpoints/.../critic/epoch19epochstep5globalstep119`），在
   PPO 最后几个 epoch 的训练 rollout 上做一次 forward，不训练。
 - $U$ 先用 value\[$b-1$\] 近似：value\[$b$\] 没训练过，读出来的数没有意义。近似的误差见
-  [problem-and-plan.md](../research-direction/problem-and-plan.md) §4.1。按边界数只涉及约
+  `research-direction/problem-and-plan.md` §4.1（已移出工作树，见 `tau2/README.md`）。按边界数只涉及约
   7%（2,683 段中 180 段生成 `<|im_end|>` 的概率 \< 0.9，全部在用户边界上），但**方向是把 (a)
   估高**：在这些位置，value\[$b-1$\] 还含着 agent "停不停"的决定，这部分 agent 随机性会被算进用户段。所以 (a)
   要分别报"全部边界"和"去掉这 180 类边界"两个数，接近 20% 阈值时不算通过。

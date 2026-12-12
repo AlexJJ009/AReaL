@@ -1,8 +1,11 @@
-# Round 2: Qwen3.5 XCCL GPU investigation (in progress)
+# Round 2: Qwen3.5 XCCL GPU investigation
 
 Started 2026-10-14. Baseline 315617b9; original round-1 edits preserved. Eight local
-A100 80GB GPUs were empty at start. No crash result yet. Logs and experiment commands
-will be recorded under round2/.
+A100 80GB GPUs were empty at start. Logs and experiment commands were recorded under
+round2/. **Outcome: the root cause was found and fixed on 2026-10-14 (`d8f72c51`,
+`6bf1d96e`); the fix and its verification are recorded in
+[infra-issues.md §3](../infra-issues.md).** This report is the round-2 record as written
+during the investigation.
 
 The first experiment uses the original 1 actor + 1 TP1 server harness with actor TMS and
 offload/onload. No API, pueue scheduling, commits, rebase or cli_args.py edits are

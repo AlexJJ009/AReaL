@@ -2,22 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # Usage: check.sh <kind> <args...>   Non-blocking: exit 0 = finished (prints the result), 1 = still running
 # (prints one status line), 2 = cannot tell (prints why). WSL `areal-wait` polls it; nothing here sleeps.
-#   codex <branch> <task>       Codex task finished: dispatch gone and logs/codex-last.txt present
 #   job <branch> <task>         a detached job wrote EXIT= to <task>/logs/job.txt (see bin/run-job.sh)
 #   pueue <id>                  a pueue task left Queued/Running (prints its final status)
 . "$(dirname "$0")/lib.sh"
 kind=${1:-}; shift || true
 case $kind in
-  codex)
-    resolve "$1" 2>/dev/null || { echo "no worktree for $1"; exit 2; }
-    TD=$ART/$2; log=$TD/logs/codex
-    pid=$(cat "$TD/logs/dispatch.pid" 2>/dev/null)
-    # The pid file is written by areal-codex; the cmdline check keeps a reused pid from reading as running.
-    if [ -n "$pid" ] && tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q "dispatch.sh $1 $2 "; then
-      echo "running; events $(( $(date +%s) - $(stat -c %Y "$log-events.jsonl" 2>/dev/null || echo 0) ))s ago"; exit 1
-    fi
-    [ -s "$log-last.txt" ] || { echo "exited without last.txt"; tail -n 5 "$log-stderr.txt" "$TD/logs/dispatch.txt" 2>/dev/null; exit 2; }
-    cat "$log-last.txt"; exit 0 ;;
   job)
     resolve "$1" 2>/dev/null || { echo "no worktree for $1"; exit 2; }
     out=$ART/$2/logs/job.txt
@@ -39,5 +28,5 @@ case $kind in
       Queued|Running|Paused) echo "$st"; exit 1 ;;
       *) echo "$st"; exit 0 ;;
     esac ;;
-  *) sed -n 3,7p "$0"; exit 2 ;;
+  *) sed -n 3,6p "$0"; exit 2 ;;
 esac

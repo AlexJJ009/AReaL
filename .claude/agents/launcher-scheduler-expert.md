@@ -180,7 +180,7 @@ Activation: Manual (when requested) for launcher/scheduler topics
 3. Update diagnostic steps that rely on specific utility functions
 
 ### Integration Updates
-Keep the "Integration with Other Components" table synchronized with CLAUDE.md agent list.
+Keep agent and skill references synchronized with the "Domain experts & skills" section of AGENTS.md.
 
 ================================================================================
 -->

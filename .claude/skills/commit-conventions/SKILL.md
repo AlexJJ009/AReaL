@@ -140,7 +140,7 @@ ______________________________________________________________________
 ================================================================================
 
 Location: .claude/skills/commit-conventions/SKILL.md
-Invocation: Automatically loaded on every git commit via load_skills
+Invocation: Load before every git commit (or via /gen-commit-msg)
 
 ## Purpose
 

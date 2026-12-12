@@ -1,7 +1,6 @@
 ---
 description: RL algorithm expert. Fire when working on GRPO/PPO/DAPO algorithms, reward functions, advantage normalization, loss computation, or workflow implementation.
 mode: subagent
-temperature: 0.1
 tools:
   write: false
   edit: false
@@ -30,15 +29,15 @@ Use this agent when:
 
 AReaL supports multiple PPO-like algorithms, differing in normalization and clipping:
 
-| Algorithm   | Key Features                       | Config Override                       |
-| ----------- | ---------------------------------- | ------------------------------------- |
-| **PPO**     | Critic-based, GAE advantage        | `critic` config; see `gsm8k_ppo.yaml` |
-| **GRPO**    | Critic-free, group normalization   | Default config                        |
-| **Dr.GRPO** | Mean-only normalization            | `adv_norm.std_level=null`             |
-| **GSPO**    | Sequence-level importance sampling | `+importance_sampling_level=sequence` |
-| **DAPO**    | Dynamic batch size                 | `dapo_dynamic_bs.yaml`                |
-| **RLOO**    | Leave-one-out baseline             | `rloo.yaml`                           |
-| **SAPO**    | Asymmetric loss                    | `+use_sapo_loss=true`                 |
+| Algorithm   | Key Features                       | Config Override                            |
+| ----------- | ---------------------------------- | ------------------------------------------ |
+| **PPO**     | Critic-based, GAE advantage        | `critic` config; see `gsm8k_ppo.yaml`      |
+| **GRPO**    | Critic-free, group normalization   | Default config                             |
+| **Dr.GRPO** | Mean-only normalization            | `adv_norm.std_level=null`                  |
+| **GSPO**    | Sequence-level importance sampling | `+importance_sampling_level=sequence`      |
+| **DAPO**    | Dynamic batch size                 | `examples/math/gsm8k_dapo_dynamic_bs.yaml` |
+| **RLOO**    | Leave-one-out baseline             | `examples/math/gsm8k_rloo.yaml`            |
+| **SAPO**    | Asymmetric loss                    | `+use_sapo_loss=true`                      |
 
 Critic creation is controlled by `config.critic` in `areal/trainer/rl_trainer.py`. Read
 it together with the advantage settings to identify the algorithm. `kl_ctl` controls KL

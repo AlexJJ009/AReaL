@@ -140,7 +140,7 @@ ______________________________________________________________________
 ================================================================================
 
 Location: .opencode/skills/commit-conventions/SKILL.md
-Invocation: Automatically loaded on every git commit via load_skills
+Invocation: Load via load_skills before every git commit
 
 ## Purpose
 

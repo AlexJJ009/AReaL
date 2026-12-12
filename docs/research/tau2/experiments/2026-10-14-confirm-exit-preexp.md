@@ -1,13 +1,13 @@
 # 实验记录：确认节点的用户离开率（M4）
 
-| 项                 | 内容                                                                                                                                                                                                 |
-| ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 编号               | EXP-2026-10-14-confirm-exit                                                                                                                                                                          |
-| 状态               | 草案（2026-10-14），待批准执行（花 API 费用）                                                                                                                                                        |
-| 设计 / 执行 / 批准 | Claude / Codex / GongxunLi                                                                                                                                                                           |
-| 代码               | 执行时新写的脚本先合入 `codex/sao-math` 再运行；用户模拟器用 v3 运行时的固定代码 `user-sim-20261012/pinned-worktrees-v3/AReaL/tau2-v3-e0fdf4a3`                                                      |
-| 产物目录           | `_artifacts/AReaL/codex-sao-math/user-sim-20261012/m4-confirm-exit-20261014/`                                                                                                                        |
-| 相关文档           | `../research-direction/problem-and-plan.md` §1（两种伤害）、`../research-direction/motivation-review-20261013.md` §7（M4）、`../user-simulator.md`、`../user-sim-case-study-v3/REPORT.md` §4.1（U1） |
+| 项                 | 内容                                                                                                                                                                                                                 |
+| ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 编号               | EXP-2026-10-14-confirm-exit                                                                                                                                                                                          |
+| 状态               | 草案（2026-10-14），待批准执行（花 API 费用）                                                                                                                                                                        |
+| 设计 / 执行 / 批准 | Claude / Codex / GongxunLi                                                                                                                                                                                           |
+| 代码               | 执行时新写的脚本先合入 `codex/sao-math` 再运行；用户模拟器用 v3 运行时的固定代码 `user-sim-20261012/pinned-worktrees-v3/AReaL/tau2-v3-e0fdf4a3`                                                                      |
+| 产物目录           | `_artifacts/AReaL/codex-sao-math/user-sim-20261012/m4-confirm-exit-20261014/`                                                                                                                                        |
+| 相关文档           | `research-direction/problem-and-plan.md` §1（两种伤害）、`research-direction/motivation-review-20261013.md` §7（M4）（两份均已移出工作树）、`../user-simulator.md`、`../user-sim-case-study-v3/REPORT.md` §4.1（U1） |
 
 ## 1. 目的
 

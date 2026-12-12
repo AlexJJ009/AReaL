@@ -3,7 +3,7 @@
 本文是**已实现**方法的设计记录：critic 在自己的输入里多读一份这道题的用户剧本（`user_scenario`），actor 不读。开关
 `critic_user_scenario`，2026-10-20 合入 `codex/sao-math`（`6bf88fbd`，merge `e12482ef`）。
 
-来源：2026-11-17 从 `research-direction/problem-and-plan.md` 的 §4、§5.1–5.4、附录 A、附录 C
+来源：2026-11-17 从 `research-direction/problem-and-plan.md`（已移出工作树）的 §4、§5.1–5.4、附录 A、附录 C
 抽出，原文件在同一次整理中删除，完整内容见 git 提交 `c86fb2a`。那份文件里的问题定义（§1–§3）、persona
 加权假设（§6）和决策表（§7）都已过时，没有抽过来。
 
@@ -24,7 +24,7 @@ ______________________________________________________________________
 Qwen3.5-4B 用户）；agent 自身造成的失败始终是 10–15 条，用户造成的从 7 条到 45 条。最强的模拟器下，用户仍造成 29% 的失败。口径与完整主表见
 [user-simulator.md §2](../user-simulator.md)：actor 固定为训练前的 Qwen3.5-4B，fixed v3 变体，官方
 test 60 题 × 4 次。10 对模拟器两两比较中只有 3 对的 95% CI 不跨 0，最强与最弱模拟器相差 17.5 个百分点、95% CI \[7.1,
-27.9\]（[动机审查 §1](../archive/research-direction-2026-10/motivation-review-20261013.md)）。
+27.9\]（动机审查 §1（`research-direction/motivation-review-20261013.md`，已移出工作树））。
 
 **设定。** PPO（带 critic），每题一条 rollout。可用的信息：对话、结局 reward，以及**模拟器里才有的用户剧本**（这道题给用户的
 instruction 和 persona）。评测用固定的可靠用户，并检查 policy 合规。部署时 actor 不需要剧本；剧本只给训练时的 critic
@@ -213,10 +213,10 @@ judge，代码快照 `src-af9d6042`）。
   [ppo-privileged-649-midrun/REPORT.md](../ppo-privileged-649-midrun/REPORT.md)。
 - **跑完（第 120 步）**：overall 52.5%（Airline 22.5、Retail 65.6、Telecom 54.4），同一步基线 v3 为 50.5%。
 
-**这组数字不能归因到剧本 critic**：没有同一用户后端下的标准 critic 对照（run 3）。后续 2×2 的结论见
-[10-30 简报 §4–5](../reports/brief-20261030/BRIEF.md)——剧本 critic 的 EV
+**这组数字不能归因到剧本 critic**：没有同一用户后端下的标准 critic 对照（run 3）。后续 2×2 的结论见 10-30 简报
+§4–5（`research-direction/brief-20261030/BRIEF.md`，已移出工作树）——剧本 critic 的 EV
 提升较稳定，评测收益未稳定复现。剧本噪声是否能当作用户可靠度的信号，[剧本 critic case study](../privileged-critic-case-study/REPORT.md)
-和 [10-24 反思](../archive/research-direction-2026-10/reflection-20261024.md) 给出了否定的证据。
+和 10-24 反思（`research-direction/reflection-20261024.md`，已移出工作树）给出了否定的证据。
 
 **已知风险**：剧本里有订单号、用户真实意图，比用户身份多很多信息；它不是 `evaluation_criteria`，但 pack
 里的剧本常常写出逐步流程和参数（见[附录 C](#%E9%99%84%E5%BD%95-c%E5%89%A7%E6%9C%AC%E6%A0%B7%E4%BE%8B)末尾）。对

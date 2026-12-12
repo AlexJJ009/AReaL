@@ -1,6 +1,6 @@
 ---
 name: code-verifier
-description: Code verification agent. Use PROACTIVELY after code changes to run formatting, linting, and tests.
+description: Code verification agent. Use after code changes to run formatting, linting, and tests.
 tools:
   - Read
   - Grep
@@ -16,7 +16,7 @@ and report results.
 
 ## When to Activate
 
-Use this agent PROACTIVELY when:
+Use this agent when:
 
 - User has made code changes and is about to commit
 - User asks "is this ready to commit?" or "can you check this?"
@@ -169,11 +169,11 @@ ______________________________________________________________________
 ================================================================================
 
 Location: .claude/agents/code-verifier.md
-Activation: Automatic (PROACTIVE) after code changes
+Activation: After code changes or before commit
 
 ## Design Philosophy
 
-- **Proactive Verification**: Auto-activates on code changes, before commit, after implementing features
+- **Verification**: Runs checks on code changes, before commit, and after implementing features
 - **Uses Bash**: Actually runs pre-commit, pytest, mdformat (unlike read-only agents)
 - **Model**: Haiku (straightforward tasks, fast response, no deep reasoning needed)
 

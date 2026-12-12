@@ -10,13 +10,13 @@ this directory is the source and `install.sh` puts it back.
 
 ## What the machines can and cannot do (updated 2026-11-28)
 
-| Item       | Result                                                                                                                                                                                                                                                                                          |
-| ---------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| GPU worker | Pod `ws-ea43b9c5d0d0de2e-worker-tvcdn` (account `shangjunlin`, 128 CPU, 1024 GiB RAM, 8 × H200). Rootfs is tmpfs and the platform may reclaim the pod: keep nothing of value on it                                                                                                              |
-| Drivers    | `/lib` and `/bin` point into the pod's shared rootfs, where 21 `libnvidia*`/`libcuda*` files and `nvidia-smi` are 0 bytes; the real driver is at `/usr/lib/x86_64-linux-gnu` (`bin/lib.sh` adds it to `LD_LIBRARY_PATH`). Call `/usr/bin/nvidia-smi`                                            |
-| Network    | The worker reaches no public host and no platform proxy. When phai-relay's shared services are up on `$AREAL_DEV_DNS` (`zhangzhixia.shangjunlin.ailab-llmagent.svc.pjlab.local`), dependencies use Nexus `:18080` and egress uses relay `:23787` (`$AREAL_EGRESS_PROXY`). Dev exits via `:3128` |
-| Models     | Self-hosted SGLang gateway `127.0.0.1:23000/v1` on the worker (bearer auth); remote Codex / CPA (`:8317`) is owned by phai-relay and disabled here (`--no-codex`)                                                                                                                               |
-| Disk       | GPFS 4.0 TB (~989 GiB free as of 2026-11-28), shared with colleagues' directories. Stop below the 40 GB floor                                                                                                                                                                                   |
+| Item       | Result                                                                                                                                                                                                                                                                                                                                                   |
+| ---------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| GPU worker | A disposable pod under account `shangjunlin`; its name lives only in `~/.ssh/config` (`areal-gpu`). Cores, RAM and card count change with the pod and the cards are shared, so they are not recorded here -- read them from `/usr/bin/nvidia-smi` and `bin/doctor.sh`. Rootfs is tmpfs and the platform may reclaim the pod: keep nothing of value on it |
+| Drivers    | `/lib` and `/bin` point into the pod's shared rootfs, where 21 `libnvidia*`/`libcuda*` files and `nvidia-smi` are 0 bytes; the real driver is at `/usr/lib/x86_64-linux-gnu` (`bin/lib.sh` adds it to `LD_LIBRARY_PATH`). Call `/usr/bin/nvidia-smi`                                                                                                     |
+| Network    | The worker reaches no public host and no platform proxy. When phai-relay's shared services are up on `$AREAL_DEV_DNS` (`zhangzhixia.shangjunlin.ailab-llmagent.svc.pjlab.local`), dependencies use Nexus `:18080` and egress uses relay `:23787` (`$AREAL_EGRESS_PROXY`). Dev exits via `:3128`                                                          |
+| Models     | Self-hosted SGLang gateway `127.0.0.1:23000/v1` on the worker (bearer auth)                                                                                                                                                                                                                                                                              |
+| Disk       | GPFS, shared with colleagues' directories. Free space moves and is not recorded here -- check `df -h /root/phai-data`; stop below the 40 GB floor                                                                                                                                                                                                        |
 
 ## Layout on the machine (`/root/phai-data/lgx`)
 
@@ -32,39 +32,28 @@ The workspace root and dev-host topology are declared once, in `workspace.env`; 
 (`wsl/install-wsl.sh` → `~/.config/areal-ailab/workspace.env`) and machine-side scripts
 read from it. Changing GPFS mounts means repointing `/root/phai-data`, and changing the
 dev machine means editing `workspace.env` once and re-running `wsl/install-wsl.sh` +
-`install.sh --no-codex`.
+`install.sh`.
 
 ## Install and check
 
 After every pod change, one command:
 
 ```bash
-areal-ssh --raw 'cd /root/phai-data/lgx/Areal && scripts/ailab/bootstrap.sh --no-codex'
+areal-ssh --raw 'cd /root/phai-data/lgx/Areal && scripts/ailab/bootstrap.sh'
 ```
 
 `bootstrap.sh` checks the GPFS mount and the real NVIDIA driver, installs the pueue
-config and starts the daemon (both gone with the old pod), then runs `install.sh`, the
-guard tests and `doctor.sh`. It is idempotent. `--raw` is needed only before the first
-install, because that is what puts `bin/lib.sh` on the machine; afterwards plain
-`areal-ssh` works. Drop `--no-codex` on a machine that will run Codex -- it then also
-wants `home/.codex-cpa/config.toml`.
+config and starts the daemon (both gone with the old pod), then runs `install.sh` and
+`doctor.sh`. It is idempotent. `--raw` is needed only before the first install, because
+that is what puts `bin/lib.sh` on the machine; afterwards plain `areal-ssh` works.
+`bootstrap.sh` and `install.sh` take no arguments and reject unexpected flags.
 
 ```bash
 areal-ssh 'scripts/ailab/install.sh'   # tooling only, after editing scripts/ailab/
 areal-ssh doctor.sh                    # before any long job
 ```
 
-`install.sh` never overwrites an existing `home/.codex-cpa/config.toml`. The config sets
-the CPA provider and keeps `*KEY*` out of the environment Codex's commands see; its
-`base_url` must match the machine the job runs on (loopback on the dev machine, the dev
-machine's DNS name from the worker). `uv` is installed in `home/.local/bin` (and
-`bin/`); `codex` must be the whole standalone release directory, not a lone binary: the
-binary starts, but every tool call then fails because `codex-code-mode-host` is missing,
-and `doctor.sh` checks for it. Both machines already have `/usr/local/bin/codex`
-(0.170.0) pointing into a colleague's read-only release directory, which satisfies that
-check; a copy of our own belongs in `home/.local/lib/codex/` with a symlink in
-`home/.local/bin`. The dispatch tooling under `bin/` is not installed as of 2026-11-18 —
-run `install.sh` before using the dispatch path.
+`uv` is installed in `home/.local/bin` (and `bin/`).
 
 ## Models
 
@@ -82,11 +71,10 @@ same two machines. The tools below are this project's: run
 `AReaL/scripts/ailab/wsl/install-wsl.sh` to install them into `~/.local/bin` and sync
 `~/.config/areal-ailab/workspace.env`.
 
-| Tool                                                              | Use                                                                                                                           |
-| ----------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
-| `areal-ssh [--on gpu\|dev] [--deadline S] [--raw] 'cmd'`          | run a command with the workspace environment (`bin/lib.sh`); verifies where it landed, retries only connection-setup failures |
-| `areal-codex [--on …] <branch> <task> <brief> [session]`          | (currently unused; `--no-codex`) upload brief and start `bin/dispatch.sh` detached                                            |
-| `areal-wait [--on …] [--every S] [--max S] codex\|job\|pueue ...` | poll `bin/check.sh` until the job ends; run it in the background                                                              |
+| Tool                                                       | Use                                                                                                                           |
+| ---------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| `areal-ssh [--on gpu\|dev] [--deadline S] [--raw] 'cmd'`   | run a command with the workspace environment (`bin/lib.sh`); verifies where it landed, retries only connection-setup failures |
+| `areal-wait [--on …] [--every S] [--max S] job\|pueue ...` | poll `bin/check.sh` until the job ends; run it in the background                                                              |
 
 `--on gpu` (the default) is the GPU worker, `--on dev` the dev machine; both mount this
 workspace, so either can read and edit the checkout. The SSH hosts are the
@@ -131,6 +119,5 @@ git push ailab codex/<topic>                                              # WSL
 areal-ssh 'git fetch ailab && git merge --ff-only ailab/codex/<topic>'    # $D/Areal
 ```
 
-Re-run `install.sh --no-codex` (and `wsl/install-wsl.sh` on WSL when `wsl/` or
-`workspace.env` changes) after editing `scripts/ailab/`; nothing re-runs them
-automatically.
+Re-run `install.sh` (and `wsl/install-wsl.sh` on WSL when `wsl/` or `workspace.env`
+changes) after editing `scripts/ailab/`; nothing re-runs them automatically.

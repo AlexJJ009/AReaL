@@ -1,7 +1,6 @@
 ---
 description: MegatronEngine usage and integration expert. Fire when working on pipeline-parallel training, Megatron configuration, or ultra-deep model training.
 mode: subagent
-temperature: 0.1
 tools:
   write: false
   edit: false

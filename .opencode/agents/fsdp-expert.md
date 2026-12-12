@@ -1,7 +1,6 @@
 ---
 description: FSDPEngine configuration and usage expert. Fire when working on FSDP2 engine integration, parallel strategy setup, weight sync, or troubleshooting FSDP-related issues.
 mode: subagent
-temperature: 0.1
 tools:
   write: false
   edit: false

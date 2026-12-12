@@ -28,20 +28,19 @@ completed" （`simulation_guidelines_voice.md:42`），文本版没有，措辞�
 **口径。** actor 固定为训练前的 Qwen3.5-4B（non-thinking，policy temperature 0）；fixed v3 变体；官方 test
 60 题（Airline 20、Retail 40）× 4 次。用户模拟器和 NL judge 都用各模型的默认模式：DeepSeek-Flash 和 Doubao 开
 thinking，此时 temperature 不生效；Qwen3.5-4B 用户关 thinking、temperature 0。NL judge 固定为
-DeepSeek-Flash（`9e7082dc` 起与用户解耦，见
-[problem-and-plan.md §3](research-direction/problem-and-plan.md)）。mean@4 等于 pass^1。超出
-32K 上下文的 episode 第一次出现就记 0 分并计入（6/4/3/1/3 条，依次为
+DeepSeek-Flash（`9e7082dc` 起与用户解耦，见 `research-direction/problem-and-plan.md` §3，已移出工作树，见
+`tau2/README.md`）。mean@4 等于 pass^1。超出 32K 上下文的 episode 第一次出现就记 0 分并计入（6/4/3/1/3 条，依次为
 DeepSeek、Turbo、Lite、GLM、Qwen；[ADR 0009](../../decisions/0009-official-tau2-runner-semantics.md)）。计分脚本
 `scripts/rescore/rescore.py`。
 
-| 用户模拟器             | 档位 | 模式            | 数据 | Airline mean@4 | Airline pass^4 | Retail mean@4 | Retail pass^4 | 合计 mean@4 | 合计 pass^4 |
-| ---------------------- | ---- | --------------- | ---- | -------------: | -------------: | ------------: | ------------: | ----------: | ----------: |
-| DeepSeek-Flash         | 中上 | thinking        | v3   |          0.525 |          0.350 |         0.806 |         0.600 |       0.713 |       0.517 |
-| Doubao 2.1 Turbo       | 中下 | thinking medium | v3   |          0.575 |          0.250 |         0.650 |         0.300 |       0.625 |       0.283 |
-| Qwen3.5-4B（自己部署） | 弱   | non-thinking T0 | v3   |          0.438 |          0.150 |         0.650 |         0.475 |       0.579 |       0.367 |
-| Doubao 2.1 Lite        |      | thinking medium | v3   |          0.575 |          0.400 |         0.756 |         0.475 |       0.696 |       0.450 |
-| GLM 5.3                |      | thinking        | v3   |          0.575 |          0.400 |         0.850 |         0.725 |       0.758 |       0.617 |
-| Haiku / Luna           |      |                 |      |           待跑 |                |               |               |             |             |
+| 用户模拟器             | 档位 | 模式            | 数据 |              Airline mean@4 | Airline pass^4 | Retail mean@4 | Retail pass^4 | 合计 mean@4 | 合计 pass^4 |
+| ---------------------- | ---- | --------------- | ---- | --------------------------: | -------------: | ------------: | ------------: | ----------: | ----------: |
+| DeepSeek-Flash         | 中上 | thinking        | v3   |                       0.525 |          0.350 |         0.806 |         0.600 |       0.713 |       0.517 |
+| Doubao 2.1 Turbo       | 中下 | thinking medium | v3   |                       0.575 |          0.250 |         0.650 |         0.300 |       0.625 |       0.283 |
+| Qwen3.5-4B（自己部署） | 弱   | non-thinking T0 | v3   |                       0.438 |          0.150 |         0.650 |         0.475 |       0.579 |       0.367 |
+| Doubao 2.1 Lite        |      | thinking medium | v3   |                       0.575 |          0.400 |         0.756 |         0.475 |       0.696 |       0.450 |
+| GLM 5.3                |      | thinking        | v3   |                       0.575 |          0.400 |         0.850 |         0.725 |       0.758 |       0.617 |
+| Haiku / Luna           |      |                 |      | 未排期（2026-10-14 起未跑） |                |               |               |             |             |
 
 数据：v3 是 2026-10-12 修过 7 道题的
 fixed-v3（[benchmark-variants.md §1.2.1](benchmark-variants.md)）。最强与最弱用户的总分差 17.9pp。

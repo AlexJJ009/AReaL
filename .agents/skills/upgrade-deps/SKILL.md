@@ -104,6 +104,8 @@ how AReaL uses that package's APIs:
 .agents/skills/upgrade-deps/
 ├── SKILL.md
 └── checklists/
+    ├── _TEMPLATE.md
+    ├── mbridge.md
     ├── megatron-core.md
     ├── megatron-bridge.md
     ├── vllm.md
@@ -311,11 +313,15 @@ changes if an upgraded package has Docker impact. The most common triggers are:
 
 **Base image change** (triggered by `sglang` upgrade):
 
-The Dockerfile base image is `lmsysorg/sglang:v{SGLANG_VERSION}-cu129-amd64-runtime`. If
-`sglang` was upgraded, update line 9 of the `Dockerfile`:
+The multi-stage `Dockerfile` uses `FROM lmsysorg/sglang:v{SGLANG_VERSION}-runtime` in
+both the builder stage (`AS builder`) and the runtime stage. If `sglang` was upgraded,
+update **every** `FROM lmsysorg/sglang:` line in `Dockerfile` to match the new tag
+(e.g.):
 
 ```dockerfile
-FROM lmsysorg/sglang:v{NEW_SGLANG_VERSION}-cu129-amd64-runtime
+FROM lmsysorg/sglang:v{NEW_SGLANG_VERSION}-runtime AS builder
+# ...
+FROM lmsysorg/sglang:v{NEW_SGLANG_VERSION}-runtime
 ```
 
 Verify that the new base image tag exists on Docker Hub / GHCR before committing.
@@ -362,6 +368,7 @@ section):
 
 - `megatron-core` (imports as `megatron.core`)
 - `megatron-bridge` (imports as `megatron.bridge`)
+- `mbridge` (imports as `mbridge`)
 - `transformers`
 - `sglang`
 - `vllm`
@@ -382,22 +389,18 @@ For each updated focused package that has a checklist file under `checklists/`:
 #### 6a. Clone upstream source
 
 Read the checklist frontmatter to get `github` and `branch_template`. Clone or checkout
-the target version:
+the target version into a temporary directory outside the repository root:
 
 ```bash
-REPO_ROOT=$(pwd)
-PKG_DIR="${REPO_ROOT}/<package>-src"
+WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/areal-upgrade-deps.XXXXXX")
+PKG_DIR="${WORK_DIR}/<package>-src"
 VERSION="<target_version>"
 # Validate VERSION to prevent command injection
 if [[ ! "$VERSION" =~ ^[a-zA-Z0-9._/-]+$ ]]; then
   echo "Error: Invalid version format: $VERSION"; exit 1
 fi
 BRANCH=$(echo "<branch_template>" | sed "s/\${VERSION}/$VERSION/")
-if [ ! -d "$PKG_DIR" ]; then
-  git clone --depth 1 --branch "$BRANCH" "https://github.com/<github>.git" "$PKG_DIR"
-else
-  (cd "$PKG_DIR" && git fetch origin && git checkout "$BRANCH")
-fi
+git clone --depth 1 --branch "$BRANCH" "https://github.com/<github>.git" "$PKG_DIR"
 ```
 
 If cloning fails (tag doesn't exist, etc.), report to the user immediately.
@@ -452,10 +455,10 @@ This ensures the checklist remains an accurate reference for future upgrades.
 
 #### 6f. Clean up cloned repositories
 
-Remove the cloned upstream source directories to avoid cluttering the workspace:
+Remove the temporary directory holding cloned upstream sources:
 
 ```bash
-rm -rf "${REPO_ROOT}/<package>-src"
+rm -rf "${WORK_DIR}"
 ```
 
 ### Step 7: Run Pre-Commit
@@ -484,7 +487,7 @@ ______________________________________________________________________
 | `megatron-bridge` | `checklists/megatron-bridge.md` | ✅ 7 API entries (AutoBridge, LoRA, save/load HF, monkey-patch guard)                                                                              |
 | `mbridge`         | `checklists/mbridge.md`         | ✅ 14 API entries (AutoBridge, Bridge properties, weight mappings, LLMBridge subclassing, register_model, monkey-patch target)                     |
 | `vllm`            | `checklists/vllm.md`            | ✅ 14 API entries (entrypoints, LoRA manager, worker V0/V1, tool parsers, CLI)                                                                     |
-| `sglang`          | `checklists/sglang.md`          | ✅ 14 API entries (HTTP endpoints, tool/reasoning parsers, CLI flags, version guards)                                                              |
+| `sglang`          | `checklists/sglang.md`          | ✅ 19 API entries (HTTP endpoints, tool/reasoning parsers, CLI flags, version guards)                                                              |
 | `transformers`    | `checklists/transformers.md`    | ✅ 12 API entries (Auto\* classes, tokenizer, flash attention monkey-patches, Qwen VL internals, LR schedulers)                                    |
 | `peft`            | `checklists/peft.md`            | ✅ 4 API entries (LoraConfig, TaskType, get_peft_model, weight key format)                                                                         |
 | `torchao`         | `checklists/torchao.md`         | ✅ 5 API entries (fp8_blockwise_mm, enable_fp8_linear/experts, shard validation, Triton kernels)                                                   |

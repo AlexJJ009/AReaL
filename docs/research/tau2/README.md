@@ -25,8 +25,8 @@
   v3/v4 标注上的离线验证 （G+T recall 约 80%，U3 约 57%；约 30% 的 agent 致败被误判为用户错误）。
 - [user-error-detectors/](user-error-detectors/REPORT.md)：规则、gold、因果 judge 三类检测器在标注集和
   critic 前向边界上的离线比较。训练轨迹上用户致败几乎都是 U1，失败门控的 U1 规则 precision 约 82%，judge 没有增量；
-  这是当时的检测器选择；10-19 后已放弃检测器主线，原因见 `problem-and-plan.md §3`（2026-11-17 删除，见
-  [research-direction/](research-direction/README.md)）。
+  这是当时的检测器选择；10-19 后已放弃检测器主线，原因见 2026-10 草案 `research-direction/problem-and-plan.md`
+  §3（已移出工作树，见本文末「2026-10 方法草案」）。
 
 ### 训练
 
@@ -52,14 +52,11 @@
 - [infra-issues.md](infra-issues.md)：proxy 容量泄漏、Qwen3 加速配置、SAO 推权重崩溃。
 - [eval-throughput-baseline.md](eval-throughput-baseline.md)：经验卡，4 卡 H200 上 Qwen3-4B
   纯评测的吞吐基线、serving 配置与一轮 τ²+NoiseBench 的墙钟（2026-11-18）。
-- [selfcheck-prompt-pre-experiment.md](selfcheck-prompt-pre-experiment.md)：self-check
-  提示词的 离线预实验（2026-11-19，27B 打分）：`full` 对 `clean` 有 +18.1pp 区分度而 `lite` 没有；107 个事件 全被判
-  `verifiable`，于是 Q 恒为 1.0、ω 不动——方法层面的冲突，不是实现 bug。
-- [selfcheck-v5-pre-experiment.md](selfcheck-v5-pre-experiment.md)：5.0 提示词的离线预实验
-  （2026-11-24 记录，已停）：自变量为用户模拟器强弱（Qwen3-4B / Qwen3.5-4B / CPA 火山按量
-  `deepseek-v4-1-flash-261017`），含环境排障、DeepSeek
-  成本探针、初步打分（§2.5–2.7）与代码改动（`9ff3a22`、`3dda89b`）；后续实测表明 4B 自检召回与精度不可用，27B
-  外部打分无法回避蒸馏质疑，Self-Check 主线已于 2026-11-25 放弃（DeepSeek 档未排入付费运行）。
+- Self-Check 两次离线预实验（2026-11-19 / 11-24）的结论，完整记录只写在已废弃的 `codex/selfcheck-omega`
+  分支上，没有并入本分支：提示词 `full` 对 `clean` 有 +18.1pp 区分度而 `lite` 没有，但 107 个事件全被判 `verifiable`，Q
+  恒为 1.0、ω 不动——是方法层面的冲突，不是实现 bug；换用户模拟器强弱（Qwen3-4B / Qwen3.5-4B /
+  `deepseek-v4-1-flash-261017`）后，4B 自检的召回与精度不可用，27B 外部打分无法回避蒸馏质疑。**Self-Check 主线已于
+  2026-11-25 放弃。**
 - [issues/](issues/)：给 Codex 的 issue 记录。
   - [issues/2026-10-19-volcano-deepseek-model-switch.md](issues/2026-10-19-volcano-deepseek-model-switch.md)：火山
     plan 上 260910 在 10-19 03:26 被静默换成 261017，636 作废，训练用户改为豆包 Turbo（642）。
@@ -82,10 +79,29 @@
 
 - [related-work.md](related-work.md)：相关工作与撞车检查。
 
-- [research-direction/](research-direction/README.md)：2026-10 的问题定义与方法草案，已在 11-17
-  整理：当前方法设计在飞书文档，过时的草案已删除，保留的记录见
-  [archive/research-direction-2026-10/](archive/research-direction-2026-10/README.md)。
+- 2026-10 的问题定义与方法草案（原 `research-direction/`）已移出工作树，见本文末。
 
 - [decisions/](decisions/README.md)：决策记录（ADR）。
 
 - [experiments/](experiments/README.md)：实验记录：每个实验一份，含假设、设置、运行记录和结果。
+
+## 2026-10 方法草案（已移出工作树）
+
+2026-10 的问题定义、方法草案和论文计划原在 `docs/research/tau2/research-direction/`， **2026-12-11
+整体移出工作树**：当前方法和当时差别已经很大，这些文稿留在仓库里只会被检索到并误当成现行方案。**不要据它们实现或修改当前方法。**
+
+内容没有丢，在 git 历史里（也在 remote `ailab` / `alex` / `phai` 的 `codex/sao-math` 上）。 需要查某一份时：
+
+```bash
+git show aff8f5d:docs/research/tau2/research-direction/problem-and-plan.md
+git show aff8f5d --stat -- docs/research/tau2/research-direction   # 看当时有哪些文件
+```
+
+移出的 12 份：`problem-and-plan.md`（10-19/10-20 问题定义与 PPO 推导）、`analysis.md`、
+`paper-roadmap.md`（10-14/10-16 论文计划）、`motivation-review-20261013.md`、
+`reflection-20261024.md`、`discussion-20261026-qwenuser-runs.md`、
+`m2-additive-vs-multiplicative-20261022.md`、`appendix-method-draft-16.11.md`（已暂停， ADR
+0010）、`appendix-math-review-codex.md`、`brief-20261030/`（10-30 英文简报 + 两个指标
+CSV）、`related-work.md`（2026-10-11 旧副本，已被根目录 `related-work.md` 取代）、`README.md`。
+
+ADR 0010、0011 和几份 10 月实验记录仍按文件名引用其中几份作为当时的依据；那些引用已改成纯文本， 不再是链接。

@@ -141,7 +141,7 @@ ______________________________________________________________________
 
 Canonical location: .agents/skills/commit-conventions/SKILL.md
 Mirrors: .opencode/skills/commit-conventions/SKILL.md, .claude/skills/commit-conventions/SKILL.md
-Invocation: Automatically loaded on every git commit (all platforms)
+Invocation: Load before every git commit (all platforms)
 
 ## Purpose
 

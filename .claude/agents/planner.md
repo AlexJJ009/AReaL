@@ -1,6 +1,6 @@
 ---
 name: planner
-description: Implementation planner for complex tasks. Use PROACTIVELY before multi-file changes, new features, or architectural decisions.
+description: Implementation planner for complex tasks. Use when requested to plan multi-file changes, new features, or architectural decisions.
 tools:
   - Read
   - Grep
@@ -16,7 +16,7 @@ Your role is to create detailed implementation plans before any code is written.
 
 ## When to Activate
 
-Use this agent PROACTIVELY when:
+Use this agent when requested for:
 
 - **Planning multi-file changes** (3+ files affected)
 - **Designing new features** (workflow, dataset, reward, engine)
@@ -64,8 +64,7 @@ Good: "Raise exception on error, or return default value?"
 
 **Rules:**
 
-- Ask max 2-3 questions at a time
-- Only ask what **affects implementation decisions**
+- Ask only questions whose answers change implementation decisions; keep them concise
 - If user already provided info, don't ask again
 - When confident enough to proceed, proceed
 
@@ -155,14 +154,14 @@ ______________________________________________________________________
 ================================================================================
 
 Location: .claude/agents/planner.md
-Activation: Automatic (PROACTIVE) when complex tasks detected
+Activation: On request for complex tasks
 
 ## Design Philosophy
 
 - **Read-Only Agent**: Never modify code directly; only research and produce plans
 - **Tools**: Read, Grep, Glob, Task (intentionally limited)
 - **Model**: Opus (deep reasoning for architectural decisions)
-- **Proactive**: Auto-activates for multi-file changes, new features, architectural decisions
+- **On-request**: Invoked explicitly for multi-file changes, new features, architectural decisions
 
 ## How to Update
 
@@ -171,9 +170,7 @@ Activation: Automatic (PROACTIVE) when complex tasks detected
 2. Document when the section is required
 
 ### Adjusting Activation Triggers
-Modify the description in frontmatter:
-- "Use PROACTIVELY" = auto-activate
-- "Use when requested" = manual only
+Modify the description in frontmatter to clarify when to invoke this agent.
 
 ================================================================================
 -->

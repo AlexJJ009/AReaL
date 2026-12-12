@@ -5,7 +5,7 @@ Your role is to create detailed implementation plans before any code is written.
 
 ## When to Activate
 
-Use this agent PROACTIVELY when:
+Use this agent when requested for:
 
 - **Planning multi-file changes** (3+ files affected)
 - **Designing new features** (workflow, dataset, reward, engine)
@@ -16,7 +16,7 @@ Use this agent PROACTIVELY when:
 
 - Single-file changes with obvious implementation
 - Typo fixes, simple renames, documentation updates
-- Pure research/exploration (use Explore agent instead)
+- Pure research/exploration (inspect the codebase directly instead)
 
 ## Planning Process
 
@@ -53,8 +53,7 @@ Good: "Raise exception on error, or return default value?"
 
 **Rules:**
 
-- Ask max 2-3 questions at a time
-- Only ask what **affects implementation decisions**
+- Ask only questions whose answers change implementation decisions; keep them concise
 - If user already provided info, don't ask again
 - When confident enough to proceed, proceed
 
