@@ -320,3 +320,79 @@ def test_checkpoint_staging_eval_gate_failure_guard_and_restore_roundtrip(
     ) == "critic-step10"
     assert not (default_dir / f".ARCHIVED_{c10}.txt").exists()
     assert not (critic_dir / f".ARCHIVED_{c10}.txt").exists()
+
+
+def test_asymmetric_critic_first_offload_and_actor_eval_hold(tmp_path: Path):
+    """Offline-eval mode: Critics stage immediately as newer steps land, Actors wait for eval."""
+    repo_root = Path(__file__).resolve().parents[1]
+    sweeper = repo_root / "scripts/ailab/checkpoint_stage_sweeper.sh"
+    daemon = repo_root / "scripts/ailab/ppo_gdrive_stage_daemon.sh"
+
+    ppo_runs = tmp_path / "ppo-runs"
+    staging = ppo_runs / "_gdrive_staging"
+    state_dir = ppo_runs / "_gdrive_archive"
+    cloud = tmp_path / "fake_gdrive_cloud"
+    fake_gd = tmp_path / "gd"
+    _write_fake_gd(fake_gd, cloud)
+
+    study = "colbench-user-aware-ppo"
+    arm = "colbench-m1-uacritic-emalen-w20mem"
+    run_root = ppo_runs / study / arm
+    default_dir = run_root / "checkpoints" / "root" / study / arm / "default"
+    critic_dir = run_root / "checkpoints" / "root" / study / arm / "critic"
+
+    c20 = "epoch0epochstep19globalstep19"
+    c40 = "epoch0epochstep39globalstep39"
+    for role_dir, tag in ((default_dir, "actor"), (critic_dir, "critic")):
+        _make_ckpt(role_dir, c20, f"{tag}-step20")
+        _make_ckpt(role_dir, c40, f"{tag}-step40")
+
+    # Configure per-run .sweeper.env (same mechanism used to hot-patch live runs).
+    (run_root / ".sweeper.env").write_text(
+        "ACTOR_REQUIRE_EVAL_EVIDENCE=1\n"
+        "CRITIC_REQUIRE_EVAL_EVIDENCE=0\n"
+        "CRITIC_CHECKPOINT_KEEP=1\n",
+        encoding="utf-8",
+    )
+
+    env = {
+        **os.environ,
+        "GD_BIN": str(fake_gd),
+        "PPO_RUNS_ROOT": str(ppo_runs),
+        "LOCAL_ROOT": str(ppo_runs),
+        "STAGING_ROOT": str(staging),
+        "STATE_DIR": str(state_dir),
+        "REMOTE_ROOT": "research/multi-user-ppo/runs",
+        "CHECKPOINT_KEEP": "2",
+        "REQUIRE_EVAL_EVIDENCE": "0",
+    }
+
+    # During training (no eval JSONs yet): Critic c20 stages immediately, both Actors stay on GPFS!
+    subprocess.run(
+        ["bash", str(sweeper), "sweep-once", str(run_root)], env=env, check=True
+    )
+    assert (default_dir / c20).is_dir() and (default_dir / c40).is_dir()
+    assert not (critic_dir / c20).exists()
+    assert (critic_dir / c40).is_dir()
+
+    # Finalize with CRITIC_CHECKPOINT_KEEP=0 moves remaining Critic c40 too, without COPY_ONLY on unevaluated Actors.
+    (run_root / ".sweeper.env").write_text(
+        "ACTOR_REQUIRE_EVAL_EVIDENCE=1\n"
+        "CRITIC_REQUIRE_EVAL_EVIDENCE=0\n"
+        "CRITIC_CHECKPOINT_KEEP=0\n",
+        encoding="utf-8",
+    )
+    subprocess.run(
+        ["bash", str(sweeper), "finalize", str(run_root)], env=env, check=True
+    )
+    assert not (critic_dir / c40).exists()
+    assert (default_dir / c20).is_dir() and (default_dir / c40).is_dir()
+    assert list(staging.rglob("*.COPY_ONLY.json")) == []
+
+    # Parallel daemon (--workers 2) uploads both Critic checkpoints and frees staging cleanly.
+    subprocess.run(
+        ["bash", str(daemon), "--once", "--workers", "2"], env=env, check=True
+    )
+    assert (critic_dir / f".ARCHIVED_{c20}.txt").is_file()
+    assert (critic_dir / f".ARCHIVED_{c40}.txt").is_file()
+    assert (default_dir / c20).is_dir() and (default_dir / c40).is_dir()

@@ -414,11 +414,20 @@ EOF
 
 run_pass() {
   local -a manifests=()
+  local -a critic_manifests=()
+  local -a other_manifests=()
   while IFS= read -r -d '' mf; do
-    manifests+=("${mf}")
+    if [[ "${mf}" == */critic/* ]]; then
+      critic_manifests+=("${mf}")
+    else
+      other_manifests+=("${mf}")
+    fi
   done < <(
     find "${STAGING_ROOT}" -type f \( -name '*.READY.json' -o -name '*.COPY_ONLY.json' \) -not -name '.*' -print0 2>/dev/null | sort -z
   )
+  # Prioritize Critic checkpoints ahead of Actor checkpoints so unused Critic weights
+  # leave GPFS first while Actor weights finish offline evaluation.
+  manifests=("${critic_manifests[@]}" "${other_manifests[@]}")
   if [[ "${#manifests[@]}" -eq 0 ]]; then
     return 0
   fi

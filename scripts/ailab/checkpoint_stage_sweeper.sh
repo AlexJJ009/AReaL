@@ -43,12 +43,27 @@ GPFS_ROOT="${GPFS_ROOT:-/mnt/shared-storage-gpfs2/gpfs2-agent-sle/phai-labs}"
 PPO_RUNS_ROOT="${PPO_RUNS_ROOT:-${GPFS_ROOT}/lgx/ppo-runs}"
 STAGING_ROOT="${STAGING_ROOT:-${PPO_RUNS_ROOT%/}/_gdrive_staging}"
 CHECKPOINT_KEEP="${CHECKPOINT_KEEP:-2}"
+ACTOR_CHECKPOINT_KEEP="${ACTOR_CHECKPOINT_KEEP:-}"
+CRITIC_CHECKPOINT_KEEP="${CRITIC_CHECKPOINT_KEEP:-}"
 CHECKPOINT_KEEP_MODE="${CHECKPOINT_KEEP_MODE:-best_latest}"
 BEST_METRIC="${BEST_METRIC:-eval/reward_mean}"
 REQUIRE_EVAL_EVIDENCE="${REQUIRE_EVAL_EVIDENCE:-auto}"
+ACTOR_REQUIRE_EVAL_EVIDENCE="${ACTOR_REQUIRE_EVAL_EVIDENCE:-inherit}"
+CRITIC_REQUIRE_EVAL_EVIDENCE="${CRITIC_REQUIRE_EVAL_EVIDENCE:-inherit}"
+
+# Optional per-run override file (allows hot-updating policy for a live training run).
+if [[ -f "${RUN_ROOT}/.sweeper.env" ]]; then
+  # shellcheck disable=SC1091
+  source "${RUN_ROOT}/.sweeper.env"
+fi
+
+ACTOR_CHECKPOINT_KEEP="${ACTOR_CHECKPOINT_KEEP:-${CHECKPOINT_KEEP}}"
+CRITIC_CHECKPOINT_KEEP="${CRITIC_CHECKPOINT_KEEP:-${CHECKPOINT_KEEP}}"
 
 python3 - "${ACTION}" "${RUN_ROOT}" "${PPO_RUNS_ROOT}" "${STAGING_ROOT}" \
-  "${CHECKPOINT_KEEP}" "${CHECKPOINT_KEEP_MODE}" "${BEST_METRIC}" "${REQUIRE_EVAL_EVIDENCE}" <<'PY'
+  "${ACTOR_CHECKPOINT_KEEP}" "${CRITIC_CHECKPOINT_KEEP}" \
+  "${CHECKPOINT_KEEP_MODE}" "${BEST_METRIC}" \
+  "${REQUIRE_EVAL_EVIDENCE}" "${ACTOR_REQUIRE_EVAL_EVIDENCE}" "${CRITIC_REQUIRE_EVAL_EVIDENCE}" <<'PY'
 from __future__ import annotations
 
 import json
@@ -63,16 +78,20 @@ from pathlib import Path
     run_root_raw,
     ppo_runs_raw,
     staging_raw,
-    keep_raw,
+    actor_keep_raw,
+    critic_keep_raw,
     keep_mode,
     best_metric,
     require_eval_mode,
-) = sys.argv[1:9]
+    actor_eval_mode,
+    critic_eval_mode,
+) = sys.argv[1:12]
 
 run_root = Path(run_root_raw).resolve()
 ppo_runs_root = Path(ppo_runs_raw).resolve()
 staging_root = Path(staging_raw).resolve()
-keep = int(keep_raw)
+actor_keep = int(actor_keep_raw)
+critic_keep = int(critic_keep_raw)
 ckpt_base = run_root / "checkpoints"
 if not ckpt_base.is_dir():
     sys.exit(0)
@@ -107,16 +126,22 @@ for sub in ("evidence/online-eval", "evidence/async-eval"):
         if cname:
             completed_by_name[cname] = rec
 
-if require_eval_mode == "1":
-    enforce_eval_gate = True
-elif require_eval_mode == "0":
-    enforce_eval_gate = False
-else:
-    enforce_eval_gate = has_evidence_dir
+def resolve_eval_gate(mode_str: str) -> bool:
+    if mode_str == "inherit":
+        mode_str = require_eval_mode
+    if mode_str == "1":
+        return True
+    if mode_str == "0":
+        return False
+    return has_evidence_dir
+
+
+enforce_actor_eval_gate = resolve_eval_gate(actor_eval_mode)
+enforce_critic_eval_gate = resolve_eval_gate(critic_eval_mode)
 
 # Determine best checkpoint name across completed evidence records.
 best_name = ""
-if keep_mode == "best_latest" and keep >= 2:
+if keep_mode == "best_latest" and max(actor_keep, critic_keep) >= 2:
     best_score: float | None = None
     best_ver = -1
     for cname, rec in completed_by_name.items():
@@ -159,6 +184,10 @@ for engine_dir in sorted(ckpt_base.rglob("*")):
     if not engine_dir.is_dir() or engine_dir.name not in ("default", "critic"):
         continue
     engine_role = engine_dir.name
+    role_keep = critic_keep if engine_role == "critic" else actor_keep
+    role_eval_gate = (
+        enforce_critic_eval_gate if engine_role == "critic" else enforce_actor_eval_gate
+    )
     entries: list[tuple[int, Path]] = []
     for child in engine_dir.iterdir():
         if not child.is_dir():
@@ -173,14 +202,16 @@ for engine_dir in sorted(ckpt_base.rglob("*")):
     entries.sort(key=lambda x: x[0])
 
     keep_names: set[str] = set()
-    if len(entries) <= keep:
+    if role_keep <= 0:
+        keep_names = set()
+    elif len(entries) <= role_keep:
         keep_names = {p.name for _, p in entries}
     else:
         present_names = {p.name for _, p in entries}
-        if best_name and best_name in present_names:
+        if best_name and best_name in present_names and role_keep >= 2:
             keep_names.add(best_name)
         for _, p in reversed(entries):
-            if len(keep_names) >= keep:
+            if len(keep_names) >= role_keep:
                 break
             keep_names.add(p.name)
 
@@ -188,8 +219,8 @@ for engine_dir in sorted(ckpt_base.rglob("*")):
         cname = cdir.name
         if cname in keep_names:
             continue
-        if enforce_eval_gate and cname not in completed_by_name:
-            # Wait until online evaluation completes for this checkpoint step.
+        if role_eval_gate and cname not in completed_by_name:
+            # Wait until evaluation completes for this checkpoint step.
             continue
 
         rel_path = rel_to_runs_root(cdir)
@@ -239,6 +270,8 @@ for engine_dir in sorted(ckpt_base.rglob("*")):
         latest_name = retained[-1][1].name if retained else ""
         for gs, cdir in retained:
             cname = cdir.name
+            if role_eval_gate and cname not in completed_by_name:
+                continue
             synced_marker = engine_dir / f".SYNCED_GDRIVE_{cname}.txt"
             rel_path = rel_to_runs_root(cdir)
             copy_manifest = staging_root / f"{rel_path}.COPY_ONLY.json"
