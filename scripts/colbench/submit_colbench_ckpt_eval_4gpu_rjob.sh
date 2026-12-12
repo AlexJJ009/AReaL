@@ -20,6 +20,7 @@ DO_SUBMIT=0
 ARM_NAME="${ARM_NAME:-colbench-base-3user-whiten}"
 PRIORITY="${PRIORITY:-5}"
 NODE_TAG="${NODE_TAG:-}"
+NUM_GPUS="${NUM_GPUS:-4}"
 WAIT_FINAL_GLOBALSTEP="${WAIT_FINAL_GLOBALSTEP:-159}"
 PER_GPU_CONCURRENCY="${PER_GPU_CONCURRENCY:-48}"
 
@@ -45,20 +46,36 @@ while [[ $# -gt 0 ]]; do
       NODE_TAG="$2"
       shift 2
       ;;
+    --gpus)
+      NUM_GPUS="$2"
+      shift 2
+      ;;
     --wait-final-globalstep)
       WAIT_FINAL_GLOBALSTEP="$2"
       shift 2
       ;;
     *)
-      echo "Usage: $0 [--arm <arm_dir_name>] [--priority 5] [--node-tag <tag>] [--wait-final-globalstep 159] [--dry-run|--submit]" >&2
+      echo "Usage: $0 [--arm <arm_dir_name>] [--gpus 2|4] [--priority 5] [--node-tag <tag>] [--wait-final-globalstep 159] [--dry-run|--submit]" >&2
       exit 2
       ;;
   esac
 done
 
-NUM_CPUS="${NUM_CPUS:-32}"
-MEM_MIB="${MEM_MIB:-393216}"
-PRIVILEGED="${PRIVILEGED:-1}"
+if (( NUM_GPUS < 2 || NUM_GPUS > 4 )); then
+  echo "ERROR: --gpus must be between 2 and 4 (got ${NUM_GPUS})" >&2
+  exit 2
+fi
+NUM_POLICY_GPUS=$(( NUM_GPUS - 1 ))
+NUM_CPUS="${NUM_CPUS:-$(( NUM_GPUS * 8 ))}"
+MEM_MIB="${MEM_MIB:-$(( NUM_GPUS * 98304 ))}"
+PRIVILEGED="${PRIVILEGED:-auto}"
+if [[ "${PRIVILEGED}" == "auto" ]]; then
+  if [[ "${NODE_TAG}" == *0111* ]]; then
+    PRIVILEGED=1
+  else
+    PRIVILEGED=0
+  fi
+fi
 STUDY_NAME="${COLBENCH_STUDY_NAME:-colbench-user-aware-ppo}"
 RUN_ROOT="${RUN_ROOT:-/root/phai-data/lgx/ppo-runs/${STUDY_NAME}/${ARM_NAME}}"
 JOB_NAME="${JOB_NAME:-lgx-colbench-ckpt-eval-${ARM_NAME#colbench-}}"
@@ -107,7 +124,7 @@ cleanup_all() {
 }
 trap cleanup_all EXIT INT TERM
 
-echo "=== [Precheck] Atomic 4-GPU selection (<2048 MiB used & unclaimed) ==="
+echo "=== [Precheck] Atomic ${NUM_GPUS}-GPU selection (<2048 MiB used & unclaimed) ==="
 mkdir -p /dev/shm
 FREE_GPUS_CSV=""
 (
@@ -124,9 +141,12 @@ FREE_GPUS_CSV=""
     echo "\$_smi"
     FREE_GPUS_CSV="\$(echo "\$_smi" | awk -F',' -v claimed=",\$CLAIMED_CSV," '{gsub(/ /,"",\$1); gsub(/ /,"",\$2); if(\$2+0 < 2048 && index(claimed, ","\$1",") == 0) printf "%s%s", (n++?",":""), \$1}')"
     _nfree="\$(echo "\$FREE_GPUS_CSV" | awk -F',' '{print (\$0==""?0:NF)}')"
-    if (( _nfree >= 4 )); then
+    if (( _nfree >= ${NUM_GPUS} )); then
       IFS=',' read -r -a _TMP_ARR <<< "\$FREE_GPUS_CSV"
-      printf '%s\n%s\n%s\n%s\n' "\${_TMP_ARR[0]}" "\${_TMP_ARR[1]}" "\${_TMP_ARR[2]}" "\${_TMP_ARR[3]}" > "\$CLAIM_FILE"
+      : > "\$CLAIM_FILE"
+      for _idx in \$(seq 0 $(( NUM_GPUS - 1 ))); do
+        printf '%s\n' "\${_TMP_ARR[\$_idx]}" >> "\$CLAIM_FILE"
+      done
       break
     fi
     if (( _g < 13 )); then sleep 10; fi
@@ -134,15 +154,22 @@ FREE_GPUS_CSV=""
 ) 8>/dev/shm/.colbench-gpu-claim.lock
 
 if [[ ! -s "\$CLAIM_FILE" ]]; then
-  echo "ERROR: Could not claim 4 clean GPUs (<2048 MiB used)" >&2
+  echo "ERROR: Could not claim ${NUM_GPUS} clean GPUs (<2048 MiB used)" >&2
   exit 1
 fi
 mapfile -t FREE_ARR < "\$CLAIM_FILE"
 export COLBENCH_USER_GPU="\${FREE_ARR[0]}"
-P_GPU1="\${FREE_ARR[1]}"
-P_GPU2="\${FREE_ARR[2]}"
-P_GPU3="\${FREE_ARR[3]}"
-echo "=== Selected 4 GPUs: user_gpu=\$COLBENCH_USER_GPU policy_3gpus=\$P_GPU1,\$P_GPU2,\$P_GPU3 ==="
+POLICY_GPUS=()
+POLICY_PORTS=()
+POLICY_URLS_LIST=()
+for _idx in \$(seq 1 ${NUM_POLICY_GPUS}); do
+  POLICY_GPUS+=("\${FREE_ARR[\$_idx]}")
+  _port=\$(( 30090 + _idx ))
+  POLICY_PORTS+=("\$_port")
+  POLICY_URLS_LIST+=("http://127.0.0.1:\${_port}")
+done
+POLICY_URLS_CSV="\$(IFS=','; echo "\${POLICY_URLS_LIST[*]}")"
+echo "=== Selected ${NUM_GPUS} GPUs: user_gpu=\$COLBENCH_USER_GPU policy_gpus=\${POLICY_GPUS[*]} ==="
 
 echo "=== [1/3] Booting 3 Seen Qwen user simulators on dedicated GPU \$COLBENCH_USER_GPU ==="
 COLBENCH_WITH_ASYNC_EVAL=0 \
@@ -186,11 +213,11 @@ start_policy_srv() {
       > "\$EVAL_STATE_DIR/policy-\${port}.log" 2>&1 < /dev/null
   ) &
 }
-start_policy_srv "\$P_GPU1" 30091
-start_policy_srv "\$P_GPU2" 30092
-start_policy_srv "\$P_GPU3" 30093
+for _i in "\${!POLICY_GPUS[@]}"; do
+  start_policy_srv "\${POLICY_GPUS[\$_i]}" "\${POLICY_PORTS[\$_i]}"
+done
 
-for port in 30091 30092 30093; do
+for port in "\${POLICY_PORTS[@]}"; do
   deadline=\$(( SECONDS + 360 ))
   while (( SECONDS < deadline )); do
     if python3 -I -c "import sys,urllib.request; r=urllib.request.build_opener(urllib.request.ProxyHandler({})).open('http://127.0.0.1:\${port}/health',timeout=5); sys.exit(0 if r.status==200 else 1)" 2>/dev/null; then
@@ -202,16 +229,16 @@ for port in 30091 30092 30093; do
 done
 rm -f "\$CLAIM_FILE" || true
 
-echo "=== [3/3] Evaluating all checkpoints under $RUN_ROOT across 3 full-GPU policy servers ==="
+echo "=== [3/3] Evaluating all checkpoints under $RUN_ROOT across ${NUM_POLICY_GPUS} full-GPU policy server(s) ==="
 mkdir -p "$RUN_ROOT/launch"
 \$REPO/.venv/bin/python -u \$REPO/scripts/colbench/eval_colbench_arm_ckpts_4gpu.py \
   --run-root "$RUN_ROOT" \
-  --policy-urls "http://127.0.0.1:30091,http://127.0.0.1:30092,http://127.0.0.1:30093" \
+  --policy-urls "\$POLICY_URLS_CSV" \
   --per-gpu-concurrency "$PER_GPU_CONCURRENCY" \
   --wait-final-globalstep "$WAIT_FINAL_GLOBALSTEP" \
   --finalize-staging \
   --prune-recover \
-  2>&1 | tee -a "$RUN_ROOT/launch/ckpt_eval_4gpu.log"
+  2>&1 | tee -a "$RUN_ROOT/launch/ckpt_eval_${NUM_GPUS}gpu.log"
 EOF
 )
 
@@ -222,7 +249,7 @@ RJOB_ARGS=(
   --charged-group llmagent_sle_gpu
   --private-machine group
   --priority "$PRIORITY"
-  --gpu 4
+  --gpu "$NUM_GPUS"
   --cpu "$NUM_CPUS"
   --memory "$MEM_MIB"
   -P 1
