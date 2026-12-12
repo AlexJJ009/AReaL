@@ -18,7 +18,17 @@ set -euo pipefail
 REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 
 DO_SUBMIT=0
-ARM="${ARM:-1user_whiten}"
+ARM="${ARM:-}"
+ARM_EXPLICIT=0
+CUSTOM_FLAG_SET=0
+COLBENCH_USERS="${COLBENCH_USERS:-3user}"
+COLBENCH_CRITIC_MEM="${COLBENCH_CRITIC_MEM:-1}"
+COLBENCH_CRITIC_SCENARIO="${COLBENCH_CRITIC_SCENARIO:-0}"
+COLBENCH_ADV_NORM="${COLBENCH_ADV_NORM:-std_only}"
+COLBENCH_LOSS_AGG="${COLBENCH_LOSS_AGG:-none}"
+WARMUP_KIND="${WARMUP_KIND:-auto}"
+COLBENCH_ARM_NAME="${COLBENCH_ARM_NAME:-}"
+EXTRA_OVRS=()
 NODE_TAG="${NODE_TAG:-}"
 PRIORITY="${PRIORITY:-2}"
 JOB_NAME="${JOB_NAME:-}"
@@ -38,13 +48,20 @@ usage() {
 Usage: submit_colbench_train.sh [options] [--dry-run|--submit]
 
 Options:
-  --arm NAME                   Arm preset: 1user_whiten | 3user_whiten | uacritic_emalen |
-                               uacritic_userseq128 | uacritic_bal | uacritic_turn_mean |
-                               uacritic_turn_sqrt | uacritic_userwhiten_bal |
-                               uacritic_userwhiten_turn_mean | uacritic_userwhiten_turn_sqrt |
-                               uacritic_userwhiten_2arms | uacritic_turn_2arms | uacritic_3arms |
-                               *_nowarm (any uacritic_* preset without warmup) | warmup | all
-                               (default: 1user_whiten)
+  --arm NAME                   Arm preset or 'custom' (auto-selected when composable flags are given):
+                               1user_whiten | 3user_whiten | 3user_whiten_w20 | warmup | warmup_blind |
+                               uacritic_emalen | uacritic_userseq128 | uacritic_bal |
+                               uacritic_turn_mean | uacritic_turn_sqrt |
+                               uacritic_userwhiten_bal | uacritic_userwhiten_turn_mean |
+                               uacritic_userwhiten_turn_sqrt | *_nowarm | custom | all
+  --users 3user|1user          [custom] User simulator pool (default: 3user)
+  --critic-mem 0|1             [custom] Enable <user_memory> Critic prefix (default: 1)
+  --critic-scenario 0|1        [custom] Enable hidden reference scenario Critic prefix (default: 0)
+  --adv-norm MODE              [custom] batch_whiten | std_only | user_whiten (default: std_only)
+  --loss-agg MODE              [custom] none | user_bal | turn_mean | turn_sqrt | user_seq | user_ema_len
+  --warmup MODE                [custom] none (0) | uacritic (1) | blind | auto (default: auto)
+  --arm-name DIR_NAME          [custom] Explicit output directory name under study root
+  --ovr KEY=VAL                [custom] Repeatable extra Hydra/CLI override passed to train.py
   --checkpoint-every N         Save cadence in steps (default: 20)
   --train-steps N              Total training steps (default: 160)
   --online-eval 0|1            Enable in-training online eval (default: 0)
@@ -66,7 +83,15 @@ while [[ $# -gt 0 ]]; do
     -h|--help) usage; exit 0 ;;
     --submit) DO_SUBMIT=1; shift ;;
     --dry-run) DO_SUBMIT=0; shift ;;
-    --arm) ARM="$2"; shift 2 ;;
+    --arm) ARM="$2"; ARM_EXPLICIT=1; shift 2 ;;
+    --users) COLBENCH_USERS="$2"; CUSTOM_FLAG_SET=1; shift 2 ;;
+    --critic-mem) COLBENCH_CRITIC_MEM="$2"; CUSTOM_FLAG_SET=1; shift 2 ;;
+    --critic-scenario) COLBENCH_CRITIC_SCENARIO="$2"; CUSTOM_FLAG_SET=1; shift 2 ;;
+    --adv-norm) COLBENCH_ADV_NORM="$2"; CUSTOM_FLAG_SET=1; shift 2 ;;
+    --loss-agg) COLBENCH_LOSS_AGG="$2"; CUSTOM_FLAG_SET=1; shift 2 ;;
+    --warmup) WARMUP_KIND="$2"; CUSTOM_FLAG_SET=1; shift 2 ;;
+    --arm-name) COLBENCH_ARM_NAME="$2"; CUSTOM_FLAG_SET=1; shift 2 ;;
+    --ovr) EXTRA_OVRS+=("$2"); CUSTOM_FLAG_SET=1; shift 2 ;;
     --checkpoint-every) CHECKPOINT_EVERY="$2"; shift 2 ;;
     --train-steps) TRAIN_STEPS="$2"; shift 2 ;;
     --online-eval) ONLINE_EVAL_ENABLED="$2"; shift 2 ;;
@@ -82,14 +107,30 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+if [[ "${ARM_EXPLICIT}" -eq 0 ]]; then
+  if [[ "${CUSTOM_FLAG_SET}" -eq 1 ]]; then
+    ARM="custom"
+  else
+    ARM="1user_whiten"
+  fi
+elif [[ "${CUSTOM_FLAG_SET}" -eq 1 && "${ARM}" != "custom" ]]; then
+  echo "ERROR: Composable flags (--users/--critic-mem/--adv-norm/--loss-agg/--warmup/--arm-name/--ovr) require --arm custom (or omit --arm)" >&2
+  exit 2
+fi
+
 BASE_ARM="${ARM%_nowarm}"
 case "${BASE_ARM}" in
-  all|uacritic_3arms|uacritic_turn_2arms|uacritic_userwhiten_2arms|1user_whiten|3user_whiten|uacritic_emalen|uacritic_userseq128|uacritic_bal|uacritic_turn_mean|uacritic_turn_sqrt|turn_mean|turn_sqrt|uacritic_userwhiten_bal|uacritic_userwhiten_turn_mean|uacritic_userwhiten_turn_sqrt|userwhiten_bal|userwhiten_turn_mean|userwhiten_turn_sqrt|warmup) ;;
+  all|custom|3user_whiten_w20|warmup_blind|uacritic_3arms|uacritic_turn_2arms|uacritic_userwhiten_2arms|1user_whiten|3user_whiten|uacritic_emalen|uacritic_userseq128|uacritic_bal|uacritic_turn_mean|uacritic_turn_sqrt|turn_mean|turn_sqrt|uacritic_userwhiten_bal|uacritic_userwhiten_turn_mean|uacritic_userwhiten_turn_sqrt|userwhiten_bal|userwhiten_turn_mean|userwhiten_turn_sqrt|warmup) ;;
   *) echo "ERROR: Unsupported --arm '${ARM}'" >&2; exit 2 ;;
 esac
-if [[ "${ARM}" == *_nowarm && ( "${BASE_ARM}" == "1user_whiten" || "${BASE_ARM}" == "3user_whiten" || "${BASE_ARM}" == "warmup" || "${BASE_ARM}" == "all" ) ]]; then
+if [[ "${ARM}" == *_nowarm && ( "${BASE_ARM}" == "1user_whiten" || "${BASE_ARM}" == "3user_whiten" || "${BASE_ARM}" == "3user_whiten_w20" || "${BASE_ARM}" == "warmup" || "${BASE_ARM}" == "warmup_blind" || "${BASE_ARM}" == "custom" || "${BASE_ARM}" == "all" ) ]]; then
   echo "ERROR: _nowarm suffix is only valid on uacritic_* presets (got '${ARM}')" >&2
   exit 2
+fi
+
+EXTRA_OVRS_B64=""
+if [[ "${#EXTRA_OVRS[@]}" -gt 0 ]]; then
+  EXTRA_OVRS_B64="$(printf '%s\n' "${EXTRA_OVRS[@]}" | base64 -w0)"
 fi
 
 SUB_FLAG="--dry-run"
@@ -97,7 +138,7 @@ if [[ "${DO_SUBMIT}" -eq 1 ]]; then
   SUB_FLAG="--submit"
 fi
 
-echo "[PLAN] colbench train: arm=${ARM} steps=${TRAIN_STEPS} ckpt_every=${CHECKPOINT_EVERY} online_eval=${ONLINE_EVAL_ENABLED} post_eval_prune=${POST_TRAIN_EVAL_PRUNE} unseen_eval=${POST_TRAIN_UNSEEN_EVAL} (${POST_TRAIN_UNSEEN_POOL}) priority=${PRIORITY} node_tag=${NODE_TAG:-<any>}"
+echo "[PLAN] colbench train: arm=${ARM} (users=${COLBENCH_USERS} cmem=${COLBENCH_CRITIC_MEM} adv=${COLBENCH_ADV_NORM} agg=${COLBENCH_LOSS_AGG} warmup=${WARMUP_KIND} name=${COLBENCH_ARM_NAME:-<auto>}) steps=${TRAIN_STEPS} ckpt_every=${CHECKPOINT_EVERY} online_eval=${ONLINE_EVAL_ENABLED} post_eval_prune=${POST_TRAIN_EVAL_PRUNE} unseen_eval=${POST_TRAIN_UNSEEN_EVAL} (${POST_TRAIN_UNSEEN_POOL}) priority=${PRIORITY} node_tag=${NODE_TAG:-<any>}"
 if [[ "${DO_SUBMIT}" -eq 0 ]] && ! command -v rjob >/dev/null 2>&1; then
   echo "[DRY-RUN] Would invoke scripts/colbench/submit_colbench_4gpu_rjob.sh --arm ${ARM} ${SUB_FLAG}"
   echo "[DRY-RUN] (rjob CLI not installed locally; plan validated successfully)"
@@ -118,4 +159,12 @@ exec env \
   EVAL_BEST_METRIC="${EVAL_BEST_METRIC}" \
   PER_GPU_EVAL_CONCURRENCY="${PER_GPU_EVAL_CONCURRENCY}" \
   STAGE2_EVAL_CONCURRENCY="${STAGE2_EVAL_CONCURRENCY}" \
+  COLBENCH_USERS="${COLBENCH_USERS}" \
+  COLBENCH_CRITIC_MEM="${COLBENCH_CRITIC_MEM}" \
+  COLBENCH_CRITIC_SCENARIO="${COLBENCH_CRITIC_SCENARIO}" \
+  COLBENCH_ADV_NORM="${COLBENCH_ADV_NORM}" \
+  COLBENCH_LOSS_AGG="${COLBENCH_LOSS_AGG}" \
+  WARMUP_KIND="${WARMUP_KIND}" \
+  COLBENCH_ARM_NAME="${COLBENCH_ARM_NAME}" \
+  EXTRA_OVRS_B64="${EXTRA_OVRS_B64}" \
   bash "${REPO_ROOT}/scripts/colbench/submit_colbench_4gpu_rjob.sh" --arm "${ARM}" "${SUB_FLAG}"

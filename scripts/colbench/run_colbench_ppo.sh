@@ -4,9 +4,11 @@
 #
 # Presets (PRESET argument):
 #   warmup               20-step pure critic + OnlineUserMemory warmup on 3 Qwen users
+#   warmup_blind         20-step pure blind-critic warmup (critic_user_memory=false) on 3 Qwen users
 #   1user_whiten         Arm 1: Standard single-user PPO (27B user) with batch-whitened GAE
 #   uacritic_userseq128  Arm 2: Full UA-PPO on 3 Qwen users (warm-started from warmup)
 #   3user_whiten         Arm 3: Standard 3-user PPO with batch-whitened GAE
+#   3user_whiten_w20     Reverse control: 3-user batch-whitened PPO warm-started from warmup_blind
 #   uacritic_bal         Optional ablation: UA-Critic + user_bal (token-balanced)
 #   uacritic_emalen      Optional ablation: UA-Critic + user_ema_len (per-user EMA mean length)
 #   uacritic_turn_mean   UA-Critic + turn_mean (Actor turn-mean, floor 64, cross-turn sum)
@@ -15,6 +17,7 @@
 #   uacritic_userwhiten_turn_mean UA-Critic + per-user adv_norm + turn_mean (floor 64)
 #   uacritic_userwhiten_turn_sqrt UA-Critic + per-user adv_norm + turn_sqrt (floor 64)
 #   *_nowarm             Append _nowarm to any uacritic_* preset (or USE_WARMUP=0) for cold-start
+#   custom               Generic composable arm configured via COLBENCH_{USERS,CRITIC_MEM,CRITIC_SCENARIO,ADV_NORM,LOSS_AGG} + WARMUP_KIND + [extra_overrides...]
 #
 # Usage:
 #   run_colbench_ppo.sh <PRESET> [formal|smoke] [--check-config] [extra_overrides...]
@@ -119,8 +122,10 @@ STAGE_TO_GDRIVE="${STAGE_TO_GDRIVE:-1}"
 ONLINE_EVAL_ENABLED="${ONLINE_EVAL_ENABLED:-1}"
 
 WARMUP_ARM="${WARMUP_ARM:-warmup-uacritic-3user-colbench-s${WARMUP_STEPS}}"
+BLIND_WARMUP_ARM="${BLIND_WARMUP_ARM:-warmup-blind-3user-colbench-s${WARMUP_STEPS}}"
 ARM_1USER="${ARM_1USER:-colbench-base-1user-27b-whiten}"
 ARM_3USER="${ARM_3USER:-colbench-base-3user-whiten}"
+ARM_3USER_W20="${ARM_3USER_W20:-colbench-base-3user-whiten-w${WARMUP_STEPS}}"
 ARM_UASEQ="${ARM_UASEQ:-colbench-m1-uacritic-userseq${USER_SEQ_MIN_TOKENS}-${WARM_TAG}}"
 ARM_UABAL="${ARM_UABAL:-colbench-m1-uacritic-bal-${WARM_TAG}}"
 ARM_UAEMA="${ARM_UAEMA:-colbench-m1-uacritic-emalen-${WARM_TAG}}"
@@ -167,6 +172,24 @@ append_warmup_overrides_if_enabled() {
   fi
 }
 
+append_blind_warmup_overrides_if_enabled() {
+  if [[ "${USE_WARMUP}" -ne 1 ]]; then
+    return 0
+  fi
+  local warmup_dir="${STUDY_ROOT}/${BLIND_WARMUP_ARM}"
+  local warmup_critic
+  warmup_critic="$(resolve_latest_critic_ckpt "${warmup_dir}")"
+  if [[ "${IS_CHECK_CONFIG}" -eq 0 && "${MODE}" == "formal" && "${ALLOW_COLD_START:-0}" != "1" ]]; then
+    if [[ -z "${warmup_critic}" || ! -d "${warmup_critic}" ]]; then
+      echo "ERROR: Missing blind warmup critic checkpoint under ${warmup_dir} (run 'warmup_blind' first)." >&2
+      exit 1
+    fi
+  fi
+  if [[ -n "${warmup_critic}" && -d "${warmup_critic}" ]]; then
+    PRESET_OVRS+=("critic.path=${warmup_critic}")
+  fi
+}
+
 PRESET_OVRS=()
 case "${PRESET}" in
   warmup)
@@ -179,6 +202,20 @@ case "${PRESET}" in
       "online_eval_enabled=false"
       "user_loss_agg_mode=none"
       "critic_user_memory=true"
+      "critic_user_scenario=false"
+      "user_grad_cosine_freq=0"
+    )
+    ;;
+  warmup_blind)
+    ARM="${COLBENCH_ARM_NAME:-${BLIND_WARMUP_ARM}}"
+    CONFIG_NAME="config_colbench_multi_user_ppo.yaml"
+    PRESET_OVRS=(
+      "total_train_epochs=1"
+      "total_train_steps=${WARMUP_STEPS}"
+      "num_critic_only_steps=${WARMUP_STEPS}"
+      "online_eval_enabled=false"
+      "user_loss_agg_mode=none"
+      "critic_user_memory=false"
       "critic_user_scenario=false"
       "user_grad_cosine_freq=0"
     )
@@ -212,6 +249,23 @@ case "${PRESET}" in
       "critic_user_scenario=false"
       "user_grad_cosine_freq=${GRAD_COS_FREQ}"
     )
+    ;;
+  3user_whiten_w20)
+    ARM="${COLBENCH_ARM_NAME:-${ARM_3USER_W20}}"
+    CONFIG_NAME="config_colbench_multi_user_ppo.yaml"
+    USE_WARMUP=1
+    PRESET_OVRS=(
+      "total_train_epochs=${TRAIN_EPOCHS}"
+      "total_train_steps=${TRAIN_STEPS}"
+      "num_critic_only_steps=0"
+      "actor.adv_norm.mean_level=batch"
+      "actor.adv_norm.std_level=batch"
+      "user_loss_agg_mode=none"
+      "critic_user_memory=false"
+      "critic_user_scenario=false"
+      "user_grad_cosine_freq=${GRAD_COS_FREQ}"
+    )
+    append_blind_warmup_overrides_if_enabled
     ;;
   uacritic_userseq128|user_seq)
     ARM="${COLBENCH_ARM_NAME:-${ARM_UASEQ}}"
@@ -358,6 +412,89 @@ case "${PRESET}" in
     )
     append_warmup_overrides_if_enabled
     ;;
+  custom)
+    C_USERS="${COLBENCH_USERS:-3user}"
+    C_CMEM="${COLBENCH_CRITIC_MEM:-1}"
+    C_CSCEN="${COLBENCH_CRITIC_SCENARIO:-0}"
+    C_ADV="${COLBENCH_ADV_NORM:-std_only}"
+    C_AGG="${COLBENCH_LOSS_AGG:-none}"
+    C_WKIND="${WARMUP_KIND:-auto}"
+
+    case "${C_USERS}" in
+      3user) CONFIG_NAME="config_colbench_multi_user_ppo.yaml" ;;
+      1user) CONFIG_NAME="config_colbench_ppo.yaml" ;;
+      *) echo "ERROR: COLBENCH_USERS must be 3user|1user (got ${C_USERS})" >&2; exit 2 ;;
+    esac
+    case "${C_CMEM}" in
+      1|true) C_CMEM_BOOL="true"; C_CTAG="uacritic" ;;
+      0|false) C_CMEM_BOOL="false"; C_CTAG="blind" ;;
+      *) echo "ERROR: COLBENCH_CRITIC_MEM must be 0|1 (got ${C_CMEM})" >&2; exit 2 ;;
+    esac
+    case "${C_CSCEN}" in
+      1|true) C_CSCEN_BOOL="true"; C_CTAG="${C_CTAG}scen" ;;
+      0|false) C_CSCEN_BOOL="false" ;;
+      *) echo "ERROR: COLBENCH_CRITIC_SCENARIO must be 0|1 (got ${C_CSCEN})" >&2; exit 2 ;;
+    esac
+    case "${C_ADV}" in
+      batch_whiten|whiten)
+        C_UADV_BOOL="false"; C_MEAN_LVL="batch"; C_STD_LVL="batch"; C_ATAG="whiten" ;;
+      std_only|uncentered)
+        C_UADV_BOOL="false"; C_MEAN_LVL="null"; C_STD_LVL="batch"; C_ATAG="stdonly" ;;
+      user_whiten|user_center|per_user)
+        C_UADV_BOOL="true"; C_MEAN_LVL="null"; C_STD_LVL="batch"; C_ATAG="userwhiten" ;;
+      *) echo "ERROR: COLBENCH_ADV_NORM must be batch_whiten|std_only|user_whiten (got ${C_ADV})" >&2; exit 2 ;;
+    esac
+    case "${C_AGG}" in
+      none|user_bal|turn_mean|turn_sqrt|user_seq|user_ema_len) ;;
+      *) echo "ERROR: Unsupported COLBENCH_LOSS_AGG=${C_AGG}" >&2; exit 2 ;;
+    esac
+    if [[ "${C_WKIND}" == "auto" ]]; then
+      if [[ "${USE_WARMUP}" -eq 0 ]]; then
+        C_WKIND="none"
+      elif [[ "${C_CMEM_BOOL}" == "true" ]]; then
+        C_WKIND="uacritic"
+      else
+        C_WKIND="blind"
+      fi
+    fi
+    case "${C_WKIND}" in
+      none|0) USE_WARMUP=0; C_WTAG="nowarm" ;;
+      uacritic|1) USE_WARMUP=1; C_WTAG="w${WARMUP_STEPS}mem" ;;
+      blind) USE_WARMUP=1; C_WTAG="w${WARMUP_STEPS}" ;;
+      *) echo "ERROR: WARMUP_KIND must be none|uacritic|blind|auto (got ${C_WKIND})" >&2; exit 2 ;;
+    esac
+
+    DEFAULT_CUSTOM_ARM="colbench-${C_USERS}-${C_CTAG}-${C_ATAG}-${C_AGG//_/}-${C_WTAG}"
+    ARM="${COLBENCH_ARM_NAME:-${DEFAULT_CUSTOM_ARM}}"
+    C_GCOS="${GRAD_COS_FREQ}"
+    if [[ "${C_USERS}" == "1user" ]]; then
+      C_GCOS=0
+    fi
+    PRESET_OVRS=(
+      "total_train_epochs=${TRAIN_EPOCHS}"
+      "total_train_steps=${TRAIN_STEPS}"
+      "num_critic_only_steps=0"
+      "actor.user_adv_norm=${C_UADV_BOOL}"
+      "actor.adv_norm.mean_level=${C_MEAN_LVL}"
+      "actor.adv_norm.std_level=${C_STD_LVL}"
+      "user_loss_agg_mode=${C_AGG}"
+      "user_seq_min_tokens=${USER_SEQ_MIN_TOKENS}"
+      "user_turn_min_tokens=${USER_TURN_MIN_TOKENS}"
+      "user_ema_len_clip_min=${USER_EMA_LEN_CLIP_MIN}"
+      "user_ema_len_clip_max=${USER_EMA_LEN_CLIP_MAX}"
+      "critic_user_memory=${C_CMEM_BOOL}"
+      "critic_user_scenario=${C_CSCEN_BOOL}"
+      "user_grad_cosine_freq=${C_GCOS}"
+    )
+    if [[ "${C_AGG}" != "user_seq" ]]; then
+      PRESET_OVRS+=("user_seq_min_tokens=0")
+    fi
+    if [[ "${C_WKIND}" == "uacritic" ]]; then
+      append_warmup_overrides_if_enabled
+    elif [[ "${C_WKIND}" == "blind" ]]; then
+      append_blind_warmup_overrides_if_enabled
+    fi
+    ;;
   *)
     echo "Unknown preset: ${PRESET}" >&2
     usage >&2
@@ -378,7 +515,7 @@ case "${MODE}" in
       "recover.freq_steps=2"
       "evaluator.freq_steps=2"
     )
-    if [[ "${PRESET}" == "warmup" ]]; then
+    if [[ "${PRESET}" == "warmup" || "${PRESET}" == "warmup_blind" ]]; then
       MODE_OVRS+=("num_critic_only_steps=2")
     fi
     ;;
@@ -468,7 +605,7 @@ SWEEPER_ACTOR_REQUIRE_EVAL="inherit"
 SWEEPER_CRITIC_REQUIRE_EVAL="inherit"
 SWEEPER_CRITIC_KEEP="${CRITIC_CHECKPOINT_KEEP:-${CHECKPOINT_KEEP}}"
 SWEEPER_CRITIC_FINALIZE_KEEP="${CRITIC_FINALIZE_KEEP:-${SWEEPER_CRITIC_KEEP}}"
-if [[ "${PRESET}" == "warmup" ]]; then
+if [[ "${PRESET}" == "warmup" || "${PRESET}" == "warmup_blind" ]]; then
   SWEEPER_REQUIRE_EVAL="0"
 elif [[ "${ONLINE_EVAL_ENABLED}" == "0" ]]; then
   # Offline-eval + prune-to-best+latest mode: hold both Actor and Critic checkpoints

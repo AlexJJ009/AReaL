@@ -754,3 +754,70 @@ def test_run_colbench_ppo_nowarm_presets_ignore_existing_warmup_artifacts(
         assert got["user_loss_agg_mode"] == exp_agg
         assert got["user_adv_norm"] is exp_uadv
         assert got["critic_user_memory"] is True
+
+    # Also verify blind warmup + 3user_whiten_w20 + generic composable `custom` mode:
+    blind_warmup_dir = study_root / "warmup-blind-3user-colbench-s20"
+    fake_blind_ckpt = (
+        blind_warmup_dir
+        / "checkpoints/root/colbench-user-aware-ppo/warmup-blind/critic/epoch0epochstep19globalstep19"
+    )
+    fake_blind_ckpt.mkdir(parents=True)
+
+    wb_check = _check_preset("warmup_blind")
+    assert wb_check["trial_name"] == "warmup-blind-3user-colbench-s20"
+    assert wb_check["critic_user_memory"] is False
+    assert wb_check["num_critic_only_steps"] == 20
+
+    w3u = _check_preset("3user_whiten_w20")
+    assert w3u["trial_name"] == "colbench-base-3user-whiten-w20"
+    assert w3u["critic_path"] == str(fake_blind_ckpt)
+    assert w3u["user_memory_init_path"] is None
+    assert w3u["critic_user_memory"] is False
+    assert w3u["adv_norm_mean_level"] == "batch"
+    assert w3u["user_loss_agg_mode"] == "none"
+
+    tsqrt_nw = _check_preset("uacritic_turn_sqrt_nowarm")
+    assert tsqrt_nw["trial_name"] == "colbench-m1-uacritic-turnsqrt64-nowarm"
+    assert tsqrt_nw["critic_path"] == tsqrt_nw["actor_path"]
+    assert tsqrt_nw["user_memory_init_path"] is None
+    assert tsqrt_nw["user_loss_agg_mode"] == "turn_sqrt"
+
+    # Generic `custom` preset composing arbitrary orthogonal switches + extra overrides:
+    proc_custom = subprocess.run(
+        [
+            "bash",
+            str(repo_root / "scripts/colbench/run_colbench_ppo.sh"),
+            "custom",
+            "formal",
+            "--check-config",
+            "user_turn_min_tokens=128",
+        ],
+        cwd=repo_root,
+        env={
+            **os.environ,
+            "COLBENCH_PPO_ARTIFACT_ROOT": str(tmp_path),
+            "COLBENCH_USERS": "3user",
+            "COLBENCH_CRITIC_MEM": "1",
+            "COLBENCH_ADV_NORM": "user_whiten",
+            "COLBENCH_LOSS_AGG": "turn_sqrt",
+            "WARMUP_KIND": "none",
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    clean_custom = re.sub(r"\x1b\[[0-9;]*m", "", proc_custom.stdout)
+    custom_cfg = yaml.safe_load(
+        clean_custom[
+            clean_custom.index("ColBench PPO resolved summary:\n")
+            + len("ColBench PPO resolved summary:\n") :
+        ]
+    )
+    assert (
+        custom_cfg["trial_name"] == "colbench-3user-uacritic-userwhiten-turnsqrt-nowarm"
+    )
+    assert custom_cfg["critic_path"] == custom_cfg["actor_path"]
+    assert custom_cfg["user_memory_init_path"] is None
+    assert custom_cfg["user_adv_norm"] is True
+    assert custom_cfg["user_loss_agg_mode"] == "turn_sqrt"
+    assert custom_cfg["user_turn_min_tokens"] == 128

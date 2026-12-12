@@ -49,7 +49,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     *)
-      echo "Usage: $0 [--arm all|uacritic_3arms|uacritic_turn_2arms|uacritic_userwhiten_2arms|1user_whiten|uacritic_userseq128|uacritic_emalen|uacritic_bal|uacritic_turn_mean|uacritic_turn_sqrt|uacritic_userwhiten_bal|uacritic_userwhiten_turn_mean|uacritic_userwhiten_turn_sqrt|3user_whiten|warmup] [--submit-3jobs] [--dry-run|--submit]" >&2
+      echo "Usage: $0 [--arm all|custom|3user_whiten_w20|warmup_blind|uacritic_3arms|uacritic_turn_2arms|uacritic_userwhiten_2arms|1user_whiten|uacritic_userseq128|uacritic_emalen|uacritic_bal|uacritic_turn_mean|uacritic_turn_sqrt|uacritic_userwhiten_bal|uacritic_userwhiten_turn_mean|uacritic_userwhiten_turn_sqrt|3user_whiten|warmup|*_nowarm] [--submit-3jobs] [--dry-run|--submit]" >&2
       exit 2
       ;;
   esac
@@ -115,6 +115,7 @@ BETWEEN_ARM_MIN_FREE_GIB="${BETWEEN_ARM_MIN_FREE_GIB:-140}"
 FINAL_GLOBALSTEP="$(( TRAIN_STEPS - 1 ))"
 
 WARMUP_ARM="${WARMUP_ARM:-warmup-uacritic-3user-colbench-s${WARMUP_STEPS}}"
+BLIND_WARMUP_ARM="${BLIND_WARMUP_ARM:-warmup-blind-3user-colbench-s${WARMUP_STEPS}}"
 ARM_1USER="${ARM_1USER:-colbench-base-1user-27b-whiten}"
 ARM_UASEQ="${ARM_UASEQ:-colbench-m1-uacritic-userseq${USER_SEQ_MIN_TOKENS}-${WARM_TAG}}"
 ARM_UABAL="${ARM_UABAL:-colbench-m1-uacritic-bal-${WARM_TAG}}"
@@ -125,8 +126,23 @@ ARM_UAUSERWHITENBAL="${ARM_UAUSERWHITENBAL:-colbench-m1-uacritic-userwhiten-bal-
 ARM_UAUSERWHITENTURNMEAN="${ARM_UAUSERWHITENTURNMEAN:-colbench-m1-uacritic-userwhiten-turnmean${USER_TURN_MIN_TOKENS}-${WARM_TAG}}"
 ARM_UAUSERWHITENTURNSQRT="${ARM_UAUSERWHITENTURNSQRT:-colbench-m1-uacritic-userwhiten-turnsqrt${USER_TURN_MIN_TOKENS}-${WARM_TAG}}"
 ARM_3USER="${ARM_3USER:-colbench-base-3user-whiten}"
+ARM_3USER_W20="${ARM_3USER_W20:-colbench-base-3user-whiten-w${WARMUP_STEPS}}"
+
+COLBENCH_USERS="${COLBENCH_USERS:-3user}"
+COLBENCH_CRITIC_MEM="${COLBENCH_CRITIC_MEM:-1}"
+COLBENCH_CRITIC_SCENARIO="${COLBENCH_CRITIC_SCENARIO:-0}"
+COLBENCH_ADV_NORM="${COLBENCH_ADV_NORM:-std_only}"
+COLBENCH_LOSS_AGG="${COLBENCH_LOSS_AGG:-none}"
+WARMUP_KIND="${WARMUP_KIND:-auto}"
+COLBENCH_ARM_NAME="${COLBENCH_ARM_NAME:-}"
+EXTRA_OVRS_B64="${EXTRA_OVRS_B64:-}"
 
 RUN_WARMUP_ONLY=0
+RUN_BLIND_WARMUP_ONLY=0
+RUN_NEEDS_BLIND_WARMUP=0
+RUN_NEEDS_UACRITIC_WARMUP=0
+RUN_3USER_WHITEN_W20=0
+RUN_CUSTOM=0
 RUN_UACRITIC_BAL=0
 RUN_UACRITIC_EMALEN=0
 RUN_UACRITIC_TURNMEAN=0
@@ -226,6 +242,63 @@ case "${BASE_TARGET_ARM}" in
     RUN_3USER_WHITEN=1
     DEFAULT_JOB_NAME="lgx-colbench-3user-whiten-4gpu"
     ;;
+  3user_whiten_w20)
+    RUN_1USER_WHITEN=0
+    RUN_UACRITIC_USERSEQ=0
+    RUN_3USER_WHITEN=0
+    RUN_3USER_WHITEN_W20=1
+    RUN_NEEDS_BLIND_WARMUP=1
+    USE_WARMUP=1
+    DEFAULT_JOB_NAME="lgx-colbench-3user-whiten-w20-4gpu"
+    ;;
+  warmup_blind)
+    RUN_BLIND_WARMUP_ONLY=1
+    RUN_1USER_WHITEN=0
+    RUN_UACRITIC_USERSEQ=0
+    RUN_3USER_WHITEN=0
+    DEFAULT_JOB_NAME="lgx-colbench-warmup-blind-4gpu"
+    ;;
+  custom)
+    RUN_1USER_WHITEN=0
+    RUN_UACRITIC_USERSEQ=0
+    RUN_3USER_WHITEN=0
+    RUN_CUSTOM=1
+    case "${COLBENCH_CRITIC_MEM}" in
+      1|true) _C_CTAG="uacritic"; _C_CMEM_BOOL="true" ;;
+      0|false) _C_CTAG="blind"; _C_CMEM_BOOL="false" ;;
+      *) echo "ERROR: COLBENCH_CRITIC_MEM must be 0|1" >&2; exit 2 ;;
+    esac
+    if [[ "${COLBENCH_CRITIC_SCENARIO}" == "1" || "${COLBENCH_CRITIC_SCENARIO}" == "true" ]]; then
+      _C_CTAG="${_C_CTAG}scen"
+    fi
+    case "${COLBENCH_ADV_NORM}" in
+      batch_whiten|whiten) _C_ATAG="whiten" ;;
+      std_only|uncentered) _C_ATAG="stdonly" ;;
+      user_whiten|user_center|per_user) _C_ATAG="userwhiten" ;;
+      *) echo "ERROR: COLBENCH_ADV_NORM must be batch_whiten|std_only|user_whiten" >&2; exit 2 ;;
+    esac
+    _EFF_WKIND="${WARMUP_KIND}"
+    if [[ "${_EFF_WKIND}" == "auto" ]]; then
+      if [[ "${USE_WARMUP}" -eq 0 ]]; then
+        _EFF_WKIND="none"
+      elif [[ "${_C_CMEM_BOOL}" == "true" ]]; then
+        _EFF_WKIND="uacritic"
+      else
+        _EFF_WKIND="blind"
+      fi
+    fi
+    case "${_EFF_WKIND}" in
+      none|0) USE_WARMUP=0; _C_WTAG="nowarm" ;;
+      uacritic|1) USE_WARMUP=1; RUN_NEEDS_UACRITIC_WARMUP=1; _C_WTAG="w${WARMUP_STEPS}mem" ;;
+      blind) USE_WARMUP=1; RUN_NEEDS_BLIND_WARMUP=1; _C_WTAG="w${WARMUP_STEPS}" ;;
+      *) echo "ERROR: WARMUP_KIND must be none|uacritic|blind|auto" >&2; exit 2 ;;
+    esac
+    WARMUP_KIND="${_EFF_WKIND}"
+    ARM_CUSTOM="${COLBENCH_ARM_NAME:-colbench-${COLBENCH_USERS}-${_C_CTAG}-${_C_ATAG}-${COLBENCH_LOSS_AGG//_/}-${_C_WTAG}}"
+    COLBENCH_ARM_NAME="${ARM_CUSTOM}"
+    DEFAULT_JOB_NAME="lgx-cb-${_C_CTAG:0:4}-${_C_ATAG:0:4}-${COLBENCH_LOSS_AGG//_/}-${_C_WTAG}-4gpu"
+    DEFAULT_JOB_NAME="${DEFAULT_JOB_NAME:0:46}"
+    ;;
   1user_whiten)
     RUN_1USER_WHITEN=1
     RUN_UACRITIC_USERSEQ=0
@@ -240,12 +313,12 @@ case "${BASE_TARGET_ARM}" in
     DEFAULT_JOB_NAME="lgx-colbench-warmup-4gpu"
     ;;
   *)
-    echo "Unknown --arm '${TARGET_ARM}' (expected all|uacritic_3arms|uacritic_turn_2arms|uacritic_userwhiten_2arms|1user_whiten|uacritic_userseq128|uacritic_emalen|uacritic_bal|uacritic_turn_mean|uacritic_turn_sqrt|uacritic_userwhiten_bal|uacritic_userwhiten_turn_mean|uacritic_userwhiten_turn_sqrt|3user_whiten|warmup)" >&2
+    echo "Unknown --arm '${TARGET_ARM}' (expected all|custom|3user_whiten_w20|warmup_blind|uacritic_3arms|uacritic_turn_2arms|uacritic_userwhiten_2arms|1user_whiten|uacritic_userseq128|uacritic_emalen|uacritic_bal|uacritic_turn_mean|uacritic_turn_sqrt|uacritic_userwhiten_bal|uacritic_userwhiten_turn_mean|uacritic_userwhiten_turn_sqrt|3user_whiten|warmup|*_nowarm)" >&2
     exit 2
     ;;
 esac
 
-if [[ "${USE_WARMUP}" -eq 0 && "${RUN_WARMUP_ONLY}" -eq 0 ]]; then
+if [[ "${USE_WARMUP}" -eq 0 && "${RUN_WARMUP_ONLY}" -eq 0 && "${RUN_BLIND_WARMUP_ONLY}" -eq 0 && "${RUN_CUSTOM}" -eq 0 ]]; then
   DEFAULT_JOB_NAME="${DEFAULT_JOB_NAME%-4gpu}-nw-4gpu"
 fi
 JOB_NAME="${JOB_NAME:-${DEFAULT_JOB_NAME}}"
@@ -539,6 +612,7 @@ COMMON_ENV=(
   EVAL_EVERY="$EVAL_EVERY"
   CHECKPOINT_KEEP="$CHECKPOINT_KEEP"
   WARMUP_ARM="$WARMUP_ARM"
+  BLIND_WARMUP_ARM="$BLIND_WARMUP_ARM"
   ARM_1USER="$ARM_1USER"
   ARM_UASEQ="$ARM_UASEQ"
   ARM_UABAL="$ARM_UABAL"
@@ -549,23 +623,45 @@ COMMON_ENV=(
   ARM_UAUSERWHITENTURNMEAN="$ARM_UAUSERWHITENTURNMEAN"
   ARM_UAUSERWHITENTURNSQRT="$ARM_UAUSERWHITENTURNSQRT"
   ARM_3USER="$ARM_3USER"
+  ARM_3USER_W20="$ARM_3USER_W20"
+  COLBENCH_USERS="$COLBENCH_USERS"
+  COLBENCH_CRITIC_MEM="$COLBENCH_CRITIC_MEM"
+  COLBENCH_CRITIC_SCENARIO="$COLBENCH_CRITIC_SCENARIO"
+  COLBENCH_ADV_NORM="$COLBENCH_ADV_NORM"
+  COLBENCH_LOSS_AGG="$COLBENCH_LOSS_AGG"
+  WARMUP_KIND="$WARMUP_KIND"
   STAGE_TO_GDRIVE="\$TRAIN_STAGE_TO_GDRIVE"
 )
 if [[ "$ONLINE_EVAL_ENABLED" -eq 1 ]]; then
   COMMON_ENV+=(COLBENCH_ASYNC_EVAL_URL=http://127.0.0.1:30090)
 fi
 
-if [[ "$RUN_WARMUP_ONLY" -eq 1 || ( "$USE_WARMUP" -eq 1 && ( "$RUN_UACRITIC_USERSEQ" -eq 1 || "$RUN_UACRITIC_EMALEN" -eq 1 || "$RUN_UACRITIC_BAL" -eq 1 || "$RUN_UACRITIC_TURNMEAN" -eq 1 || "$RUN_UACRITIC_TURNSQRT" -eq 1 || "$RUN_UACRITIC_USERWHITEN_BAL" -eq 1 || "$RUN_UACRITIC_USERWHITEN_TURNMEAN" -eq 1 || "$RUN_UACRITIC_USERWHITEN_TURNSQRT" -eq 1 ) ) ]]; then
+if [[ "$RUN_WARMUP_ONLY" -eq 1 || "$RUN_NEEDS_UACRITIC_WARMUP" -eq 1 || ( "$USE_WARMUP" -eq 1 && ( "$RUN_UACRITIC_USERSEQ" -eq 1 || "$RUN_UACRITIC_EMALEN" -eq 1 || "$RUN_UACRITIC_BAL" -eq 1 || "$RUN_UACRITIC_TURNMEAN" -eq 1 || "$RUN_UACRITIC_TURNSQRT" -eq 1 || "$RUN_UACRITIC_USERWHITEN_BAL" -eq 1 || "$RUN_UACRITIC_USERWHITEN_TURNMEAN" -eq 1 || "$RUN_UACRITIC_USERWHITEN_TURNSQRT" -eq 1 ) ) ]]; then
   WARMUP_MEM="\$STUDY_ROOT/$WARMUP_ARM/user_memory_state.json"
   (
     flock -x 9
     if [[ -f "\$WARMUP_MEM" ]] && find "\$STUDY_ROOT/$WARMUP_ARM/checkpoints" -type d -path '*/critic/epoch*globalstep*' 2>/dev/null | grep -q .; then
       echo "=== SKIP warmup ($WARMUP_ARM already complete) ==="
     else
+      ensure_seen_users_running
       echo "=== Warmup: $WARMUP_ARM (${WARMUP_STEPS} pure critic + OnlineUserMemory steps) ==="
       env "\${COMMON_ENV[@]}" bash "\$REPO/scripts/colbench/run_colbench_ppo.sh" warmup formal
     fi
   ) 9>"\$STUDY_ROOT/.lock-${WARMUP_ARM}"
+fi
+
+if [[ "$RUN_BLIND_WARMUP_ONLY" -eq 1 || "$RUN_NEEDS_BLIND_WARMUP" -eq 1 ]]; then
+  (
+    flock -x 9
+    if find "\$STUDY_ROOT/$BLIND_WARMUP_ARM/checkpoints" -type d -path '*/critic/epoch*globalstep*' 2>/dev/null | grep -q .; then
+      echo "=== SKIP blind warmup ($BLIND_WARMUP_ARM already complete) ==="
+    else
+      wait_for_gpfs_headroom "$MIN_FREE_GIB"
+      ensure_seen_users_running
+      echo "=== Blind Warmup: $BLIND_WARMUP_ARM (${WARMUP_STEPS} pure blind-critic steps, critic_user_memory=false) ==="
+      env "\${COMMON_ENV[@]}" bash "\$REPO/scripts/colbench/run_colbench_ppo.sh" warmup_blind formal
+    fi
+  ) 9>"\$STUDY_ROOT/.lock-${BLIND_WARMUP_ARM}"
 fi
 
 if [[ "$RUN_1USER_WHITEN" -eq 1 ]]; then
@@ -716,6 +812,43 @@ if [[ "$RUN_3USER_WHITEN" -eq 1 ]]; then
     fi
     eval_and_prune_arm "\$STUDY_ROOT/$ARM_3USER"
   ) 9>"\$STUDY_ROOT/.lock-${ARM_3USER}"
+fi
+
+if [[ "$RUN_3USER_WHITEN_W20" -eq 1 ]]; then
+  (
+    flock -n 9 || { echo "ERROR: Lock held for $ARM_3USER_W20" >&2; exit 1; }
+    if find "\$STUDY_ROOT/$ARM_3USER_W20/checkpoints" -type d -name "*globalstep${FINAL_GLOBALSTEP}" 2>/dev/null | grep -q .; then
+      echo "=== SKIP training $ARM_3USER_W20 (globalstep${FINAL_GLOBALSTEP} already complete) ==="
+    else
+      wait_for_gpfs_headroom "$BETWEEN_ARM_MIN_FREE_GIB"
+      ensure_seen_users_running
+      echo "=== Arm (3user_whiten_w20): $ARM_3USER_W20 (${TRAIN_STEPS} steps, blind w${WARMUP_STEPS} critic) ==="
+      env "\${COMMON_ENV[@]}" bash "\$REPO/scripts/colbench/run_colbench_ppo.sh" 3user_whiten_w20 formal
+    fi
+    eval_and_prune_arm "\$STUDY_ROOT/$ARM_3USER_W20"
+  ) 9>"\$STUDY_ROOT/.lock-${ARM_3USER_W20}"
+fi
+
+if [[ "$RUN_CUSTOM" -eq 1 ]]; then
+  CUSTOM_OVRS=()
+  if [[ -n "$EXTRA_OVRS_B64" ]]; then
+    while IFS= read -r _line; do
+      [[ -n "\$_line" ]] && CUSTOM_OVRS+=("\$_line")
+    done < <(printf '%s' "$EXTRA_OVRS_B64" | base64 -d)
+  fi
+  (
+    flock -n 9 || { echo "ERROR: Lock held for ${ARM_CUSTOM:-custom}" >&2; exit 1; }
+    if find "\$STUDY_ROOT/${ARM_CUSTOM}/checkpoints" -type d -name "*globalstep${FINAL_GLOBALSTEP}" 2>/dev/null | grep -q .; then
+      echo "=== SKIP training ${ARM_CUSTOM} (globalstep${FINAL_GLOBALSTEP} already complete) ==="
+    else
+      wait_for_gpfs_headroom "$BETWEEN_ARM_MIN_FREE_GIB"
+      ensure_seen_users_running
+      echo "=== Arm (custom): ${ARM_CUSTOM} (${TRAIN_STEPS} steps, users=${COLBENCH_USERS}, cmem=${COLBENCH_CRITIC_MEM}, adv=${COLBENCH_ADV_NORM}, agg=${COLBENCH_LOSS_AGG}, warmup=${WARMUP_KIND}) ==="
+      env "\${COMMON_ENV[@]}" COLBENCH_ARM_NAME="${ARM_CUSTOM}" \
+        bash "\$REPO/scripts/colbench/run_colbench_ppo.sh" custom formal "\${CUSTOM_OVRS[@]}"
+    fi
+    eval_and_prune_arm "\$STUDY_ROOT/${ARM_CUSTOM}"
+  ) 9>"\$STUDY_ROOT/.lock-${ARM_CUSTOM}"
 fi
 
 echo "=== ColBench 4-GPU RJob ($JOB_NAME) finished cleanly ==="
