@@ -17,7 +17,7 @@
 #      and one-line restore commands) and syncs it to Google Drive.
 #
 # Usage:
-#   ppo_gdrive_stage_daemon.sh [--daemon] [--interval SEC] [--once] [--dry-run] [--transfers N]
+#   ppo_gdrive_stage_daemon.sh [--daemon] [--interval SEC] [--once] [--dry-run] [--transfers N] [--workers N] [--relay NAME]
 set -euo pipefail
 
 GD_BIN="${GD_BIN:-}"
@@ -42,6 +42,8 @@ DAEMON_MODE=1
 INTERVAL_SEC=30
 DRY_RUN=0
 TRANSFERS=2
+WORKERS=1
+RELAY=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -65,6 +67,14 @@ while [[ $# -gt 0 ]]; do
       TRANSFERS="$2"
       shift 2
       ;;
+    --workers)
+      WORKERS="$2"
+      shift 2
+      ;;
+    --relay)
+      RELAY="$2"
+      shift 2
+      ;;
     -h|--help)
       sed -n '2,20p' "$0"
       exit 0
@@ -75,6 +85,11 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+GD_CMD=("${GD_BIN}")
+if [[ -n "${RELAY}" ]]; then
+  GD_CMD+=(--relay "${RELAY}")
+fi
 
 mkdir -p "${STAGING_ROOT}" "${STATE_DIR}/checksums"
 MANIFEST_TSV="${STATE_DIR}/moved.tsv"
@@ -261,7 +276,7 @@ tmp_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 tmp_path.replace(readme_path)
 PY
   if [[ "${DRY_RUN}" -eq 0 && -f "${run_root}/README.md" ]]; then
-    "${GD_BIN}" put "${run_root}/README.md" "${REMOTE_ROOT}/${study}/${arm}" --progress=false --stats=0 || true
+    "${GD_CMD[@]}" put "${run_root}/README.md" "${REMOTE_ROOT}/${study}/${arm}" --progress=false --stats=0 || true
   fi
 }
 
@@ -339,7 +354,7 @@ PY
   mv -f "${sha_file}.part" "${sha_file}"
 
   log "UPLOAD [${mode}] ${src_dir} -> gdrive:${dst}"
-  if ! "${GD_BIN}" put "${src_dir}" "${dst}" \
+  if ! "${GD_CMD[@]}" put "${src_dir}" "${dst}" \
     --drive-chunk-size 128M \
     --transfers "${TRANSFERS}" \
     --drive-stop-on-upload-limit \
@@ -349,12 +364,12 @@ PY
   fi
 
   log "CHECK [${mode}] ${src_dir} vs gdrive:${dst}"
-  if ! "${GD_BIN}" rclone check "${src_dir}" "gdrive:${dst}" --one-way --checkers 8; then
+  if ! "${GD_CMD[@]}" rclone check "${src_dir}" "gdrive:${dst}" --one-way --checkers 8; then
     log "ERROR gd rclone check FAILED for ${rel}; refusing to delete ${src_dir}"
     return 1
   fi
 
-  "${GD_BIN}" put "${sha_file}" "${REMOTE_ROOT}/_manifests/checksums" --progress=false --stats=0
+  "${GD_CMD[@]}" put "${sha_file}" "${REMOTE_ROOT}/_manifests/checksums" --progress=false --stats=0
 
   local ts_utc avail_after
   ts_utc="$(date -u -Is)"
@@ -386,11 +401,13 @@ EOF
     rm -f -- "${mfile}"
   fi
 
-  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-    "${ts_utc}" "${mode}" "${rel}" "gdrive:${dst}" "${bytes}" "${fcount}" "${safe_id}.sha256" "${avail_after}" >> "${MANIFEST_TSV}"
-  "${GD_BIN}" put "${MANIFEST_TSV}" "${REMOTE_ROOT}/_manifests" --progress=false --stats=0 || true
-
-  regenerate_run_readme "${run_root}" "${study}" "${arm}"
+  (
+    flock -x 9
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+      "${ts_utc}" "${mode}" "${rel}" "gdrive:${dst}" "${bytes}" "${fcount}" "${safe_id}.sha256" "${avail_after}" >> "${MANIFEST_TSV}"
+    "${GD_CMD[@]}" put "${MANIFEST_TSV}" "${REMOTE_ROOT}/_manifests" --progress=false --stats=0 || true
+    regenerate_run_readme "${run_root}" "${study}" "${arm}"
+  ) 9>"${STATE_DIR}/.meta.lock"
   log "DONE [${mode}] ${rel} (${gib} GiB, gpfs_avail=${avail_after})"
   return 0
 }
@@ -405,10 +422,32 @@ run_pass() {
   if [[ "${#manifests[@]}" -eq 0 ]]; then
     return 0
   fi
-  log "PASS found ${#manifests[@]} queued checkpoint manifest(s)"
+  log "PASS found ${#manifests[@]} queued checkpoint manifest(s) (workers=${WORKERS}, transfers=${TRANSFERS}, relay=${RELAY:-default})"
   local rc=0
+  if (( WORKERS <= 1 )); then
+    for mf in "${manifests[@]}"; do
+      if ! process_one_manifest "${mf}"; then
+        rc=1
+      fi
+    done
+    return "${rc}"
+  fi
+
+  local -a pids=()
+  local running=0
   for mf in "${manifests[@]}"; do
-    if ! process_one_manifest "${mf}"; then
+    process_one_manifest "${mf}" &
+    pids+=("$!")
+    running=$(( running + 1 ))
+    if (( running >= WORKERS )); then
+      if ! wait -n; then
+        rc=1
+      fi
+      running=$(( running - 1 ))
+    fi
+  done
+  for pid in "${pids[@]}"; do
+    if ! wait "${pid}"; then
       rc=1
     fi
   done
@@ -420,7 +459,7 @@ if [[ "${DAEMON_MODE}" -eq 0 ]]; then
   exit $?
 fi
 
-log "DAEMON START staging_root=${STAGING_ROOT} remote=gdrive:${REMOTE_ROOT} interval=${INTERVAL_SEC}s"
+log "DAEMON START staging_root=${STAGING_ROOT} remote=gdrive:${REMOTE_ROOT} interval=${INTERVAL_SEC}s workers=${WORKERS} transfers=${TRANSFERS} relay=${RELAY:-default}"
 while :; do
   run_pass || log "WARN pass had transient error(s); retrying after ${INTERVAL_SEC}s"
   sleep "${INTERVAL_SEC}"
