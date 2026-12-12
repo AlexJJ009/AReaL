@@ -277,7 +277,13 @@ def test_plan_2gpu_layout_and_seen_users():
     assert loc2["policy_gpu"] == 1
     assert loc2["judge_slot"]["gpu"] == 0
     for u, plan in loc2["serial_user_plans"].items():
-        assert plan["user_mem"] + plan["judge_mem"] <= 0.88, (
-            f"GPU0 local-fp8 budget too tight for {u}"
-        )
-        assert plan["policy_mem"] == 0.80
+        if plan.get("judge_on_policy_gpu"):
+            assert plan["user_mem"] <= 0.80, f"GPU0 budget too high for {u}"
+            assert plan["judge_mem"] + plan["policy_mem"] <= 0.90, (
+                f"GPU1 local-fp8+policy budget too tight for {u}"
+            )
+        else:
+            assert plan["user_mem"] + plan["judge_mem"] <= 0.88, (
+                f"GPU0 local-fp8 budget too tight for {u}"
+            )
+            assert plan["policy_mem"] == 0.80

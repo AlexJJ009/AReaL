@@ -157,14 +157,14 @@ def get_user_pool_specs(pool_name: str) -> tuple[tuple[str, ...], dict[str, dict
 
 
 _SERIAL_1GPU_USER_BUDGETS: dict[str, tuple[float, int]] = {
-    "ministral-3-3b": (0.30, 64),
-    "gemma-4-e4b": (0.40, 64),
+    "ministral-3-3b": (0.40, 96),
+    "gemma-4-e4b": (0.48, 96),
     "glm-4.7-flash": (0.62, 48),
-    "gemma-4-12b": (0.44, 64),
-    "glm-4.6v-flash": (0.40, 64),
-    "gpt-oss-20b": (0.40, 48),
-    "qwen3-4b": (0.40, 64),
-    "qwen35-4b": (0.40, 64),
+    "gemma-4-12b": (0.48, 64),
+    "glm-4.6v-flash": (0.44, 64),
+    "gpt-oss-20b": (0.44, 48),
+    "qwen3-4b": (0.48, 96),
+    "qwen35-4b": (0.50, 96),
     "qwen38-27b": (0.62, 48),
 }
 
@@ -188,7 +188,7 @@ def plan_colbench_layout(
             "policy_gpu": g0,
             "policy_port": 22020,
             "policy_mem_fraction": 0.26,
-            "policy_max_bs": 96,
+            "policy_max_bs": 128,
             "user_slots": {},
             "serial_user_budgets": {
                 u: _SERIAL_1GPU_USER_BUDGETS.get(u, (0.50, 48)) for u in order

@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
-"""3-GPU unseen cross-family evaluation suite (τ²-bench + AgentNoiseBench).
+"""1/2/3/4-GPU τ²-bench + AgentNoiseBench evaluation primitive.
 
-Evaluates trained checkpoints against 3 unseen non-Qwen user simulators:
-  - Weak:   mistralai/Ministral-3-3B-Instruct-2512
-  - Mid:    google/gemma-4-E4B-it
-  - Strong: zai-org/GLM-4.7-Flash
+Evaluates trained checkpoints against any selected user simulator pool (Seen-3
+Qwen or Unseen cross-family users: Ministral-3-3B, Gemma-4-E4B, Gemma-4-12B,
+GLM-4.7-Flash, GLM-4.6V-Flash, GPT-OSS-20B).
 
-Supports two NL-judge / NoiseBench-judge backends:
-  - external:  routes through a local normalizing proxy to a movable 27B-BF16
+Supports three NL-judge / NoiseBench-judge backends:
+  - external:  routes through a local normalizing proxy to a remote 27B-BF16
                gateway URL (or endpoint JSON) with `enable_thinking=false`.
-               3-GPU layout: GPU 0 = GLM-4.7-Flash, GPU 1 = Ministral + Gemma,
-               GPU 2 = 4B policy.
-  - local-fp8: self-contained 3-GPU fallback hosting local Qwen3.8-27B-FP8
-               with Ministral on GPU 0, GLM + Gemma on GPU 1, Policy on GPU 2.
+  - local-fp8: self-contained local Qwen3.8-27B-FP8 judge.
+  - local-8b:  self-contained lightweight local meta-llama/Llama-3.1-8B-Instruct judge.
+
+Supports 1-GPU (serial), 2-GPU (user/policy split), 3-GPU (parallel), and
+4-GPU (parallel with dedicated judge or 3 user GPUs + 1 policy GPU) layouts,
+plus `--port-offset` so an 8-GPU pod can run two 4-GPU shards side-by-side.
 """
 
 from __future__ import annotations
@@ -39,6 +40,12 @@ SHARED_HF_HUB = Path("/mnt/shared-storage-gpfs2/gpfs2-shared-public/huggingface/
 DEFAULT_JUDGE_API_KEY_FILE = (
     "/root/phai-data/root-config/phai-dev/home/.config/phai-keys/sglang-gateway.key"
 )
+LOCAL_8B_JUDGE_MODEL = "meta-llama/Llama-3.1-8B-Instruct"
+LOCAL_8B_JUDGE_HUB_DIR = SHARED_HF_HUB / "models--meta-llama--Llama-3.1-8B-Instruct"
+LOCAL_8B_JUDGE_FALLBACK_SNAPSHOT = str(
+    LOCAL_8B_JUDGE_HUB_DIR / "snapshots" / "0e9e39f249a16976918f6564b8830bc894c89659"
+)
+SUPPORTED_JUDGE_MODES = ("external", "local-fp8", "local-8b")
 DEFAULT_OUT_ROOT = D / "eval-runs/20261208-unseen-crossfamily"
 DEFAULT_CKPTS = (
     "base-sft-step0",
@@ -190,6 +197,28 @@ def resolve_hf_snapshot(hub_model_dir: Path) -> str:
             ):
                 return str(cand)
     return str(snaps_dir)
+
+
+def resolve_local_8b_judge_path(override: str | None = None) -> str:
+    """Resolve local Llama-3.1-8B-Instruct snapshot path for `--judge-mode local-8b`."""
+    if override:
+        return str(override)
+    cand = resolve_hf_snapshot(LOCAL_8B_JUDGE_HUB_DIR)
+    if (Path(cand) / "config.json").exists():
+        return cand
+    return LOCAL_8B_JUDGE_FALLBACK_SNAPSHOT
+
+
+def judge_requires_disable_thinking(
+    judge_mode: str, judge_model: str | None = None
+) -> bool:
+    """Return True when the judge backend needs Qwen/Gemma `enable_thinking=false`."""
+    if judge_mode == "local-8b":
+        return False
+    m = (judge_model or "").lower()
+    if "llama" in m or "mistral" in m:
+        return False
+    return True
 
 
 def get_unseen_user_specs() -> dict[str, dict]:
@@ -529,6 +558,100 @@ _SERIAL_1GPU_EXTERNAL_JUDGE_PLANS: dict[str, dict] = {
 }
 
 
+_SERIAL_1GPU_LOCAL_8B_PLANS: dict[str, dict] = {
+    "ministral-3-3b": {
+        "user_mem": 0.26,
+        "user_bs": 64,
+        "user_ctx": 32768,
+        "judge_mem": 0.22,
+        "judge_bs": 24,
+        "judge_ctx": 32768,
+        "policy_mem": 0.40,
+        "policy_bs": 64,
+    },
+    "gemma-4-e4b": {
+        "user_mem": 0.30,
+        "user_bs": 64,
+        "user_ctx": 32768,
+        "judge_mem": 0.22,
+        "judge_bs": 24,
+        "judge_ctx": 32768,
+        "policy_mem": 0.36,
+        "policy_bs": 64,
+    },
+    "glm-4.7-flash": {
+        "user_mem": 0.50,
+        "user_bs": 32,
+        "user_ctx": 32768,
+        "judge_mem": 0.18,
+        "judge_bs": 16,
+        "judge_ctx": 16384,
+        "policy_mem": 0.22,
+        "policy_bs": 48,
+    },
+    "gemma-4-12b": {
+        "user_mem": 0.34,
+        "user_bs": 48,
+        "user_ctx": 32768,
+        "judge_mem": 0.22,
+        "judge_bs": 24,
+        "judge_ctx": 32768,
+        "policy_mem": 0.32,
+        "policy_bs": 64,
+    },
+    "glm-4.6v-flash": {
+        "user_mem": 0.32,
+        "user_bs": 48,
+        "user_ctx": 32768,
+        "judge_mem": 0.22,
+        "judge_bs": 24,
+        "judge_ctx": 32768,
+        "policy_mem": 0.34,
+        "policy_bs": 64,
+    },
+    "gpt-oss-20b": {
+        "user_mem": 0.32,
+        "user_bs": 32,
+        "user_ctx": 32768,
+        "judge_mem": 0.22,
+        "judge_bs": 24,
+        "judge_ctx": 32768,
+        "policy_mem": 0.34,
+        "policy_bs": 64,
+    },
+    "qwen3-4b": {
+        "user_mem": 0.26,
+        "user_bs": 64,
+        "user_ctx": 32768,
+        "judge_mem": 0.22,
+        "judge_bs": 24,
+        "judge_ctx": 32768,
+        "policy_mem": 0.40,
+        "policy_bs": 64,
+    },
+    "qwen35-4b": {
+        "user_mem": 0.26,
+        "user_bs": 64,
+        "user_ctx": 32768,
+        "judge_mem": 0.22,
+        "judge_bs": 24,
+        "judge_ctx": 32768,
+        "policy_mem": 0.40,
+        "policy_bs": 64,
+    },
+    "qwen38-27b": {
+        "user_mem": 0.42,
+        "user_bs": 32,
+        "user_ctx": 32768,
+        "judge_mem": 0.20,
+        "judge_bs": 24,
+        "judge_ctx": 32768,
+        "policy_mem": 0.26,
+        "policy_bs": 48,
+    },
+}
+
+
 def _build_2gpu_user_plans(
     judge_mode: str, user_order: tuple[str, ...]
 ) -> dict[str, dict]:
@@ -544,9 +667,37 @@ def _build_2gpu_user_plans(
                 "judge_mem": 0.0,
                 "judge_bs": 0,
                 "judge_ctx": 0,
+                "judge_on_policy_gpu": False,
                 "policy_mem": 0.80,
                 "policy_bs": 96,
             }
+        elif judge_mode == "local-8b":
+            if u == "glm-4.7-flash":
+                # Keep GLM-4.7-Flash solo on GPU 0 (78% VRAM) and pair 8B judge (16 GiB)
+                # with 4B policy (8 GiB) on GPU 1 for huge KV headroom on both cards.
+                plans[u] = {
+                    "user_mem": 0.78,
+                    "user_bs": 48,
+                    "user_ctx": 65536,
+                    "judge_mem": 0.26,
+                    "judge_bs": 32,
+                    "judge_ctx": 32768,
+                    "judge_on_policy_gpu": True,
+                    "policy_mem": 0.58,
+                    "policy_bs": 80,
+                }
+            else:
+                plans[u] = {
+                    "user_mem": 0.56 if u == "qwen38-27b" else 0.58,
+                    "user_bs": 48 if heavy else 80,
+                    "user_ctx": 65536,
+                    "judge_mem": 0.28,
+                    "judge_bs": 32,
+                    "judge_ctx": 32768,
+                    "judge_on_policy_gpu": False,
+                    "policy_mem": 0.80,
+                    "policy_bs": 96,
+                }
         elif u == "glm-4.7-flash":
             # GLM-4.7-Flash weights (~57 GiB BF16) + 27B-FP8 judge (~57 GiB) cannot
             # share one GPU with adequate KV cache; put the judge on policy_gpu
@@ -578,87 +729,272 @@ def _build_2gpu_user_plans(
     return plans
 
 
+_USER_VRAM_WEIGHT: dict[str, tuple[float, int]] = {
+    "glm-4.7-flash": (0.56, 32),
+    "qwen38-27b": (0.44, 48),
+    "gemma-4-12b": (0.34, 64),
+    "gpt-oss-20b": (0.34, 48),
+    "glm-4.6v-flash": (0.30, 64),
+    "gemma-4-e4b": (0.28, 64),
+    "qwen35-4b": (0.26, 64),
+    "qwen3-4b": (0.24, 64),
+    "ministral-3-3b": (0.24, 64),
+}
+
+
+def _pack_users_onto_gpus(
+    user_order: tuple[str, ...],
+    user_gpus: list[int],
+    reserved_mem: dict[int, float] | None = None,
+    max_gpu_mem: float = 0.86,
+) -> dict[int, list[tuple[str, float, int]]]:
+    """Greedy heaviest-first bin packing of users onto dedicated user GPUs."""
+    res = dict(reserved_mem or {})
+    avail: dict[int, float] = {
+        g: round(max_gpu_mem - res.get(g, 0.0), 4) for g in user_gpus
+    }
+    buckets: dict[int, list[str]] = {g: [] for g in user_gpus}
+    used: dict[int, float] = {g: 0.0 for g in user_gpus}
+
+    # Place heaviest users first onto the GPU with the most free budget.
+    ordered_by_size = sorted(
+        user_order,
+        key=lambda u: _USER_VRAM_WEIGHT.get(u, (0.30, 48))[0],
+        reverse=True,
+    )
+    for u in ordered_by_size:
+        w, _ = _USER_VRAM_WEIGHT.get(u, (0.30, 48))
+        # Prefer an empty GPU first, otherwise the GPU with the largest remaining headroom.
+        best_g = max(
+            user_gpus,
+            key=lambda g: (
+                1 if not buckets[g] else 0,
+                avail[g] - used[g],
+                -len(buckets[g]),
+            ),
+        )
+        buckets[best_g].append(u)
+        used[best_g] += w
+
+    slots: dict[int, list[tuple[str, float, int]]] = {}
+    for g in user_gpus:
+        items = buckets[g]
+        if not items:
+            continue
+        cap = avail[g]
+        if len(items) == 1:
+            u = items[0]
+            _, bs = _USER_VRAM_WEIGHT.get(u, (0.30, 64))
+            slots[g] = [(u, round(min(cap, 0.82), 2), max(bs, 48))]
+        else:
+            raw_ws = [_USER_VRAM_WEIGHT.get(u, (0.30, 48))[0] for u in items]
+            tot_w = sum(raw_ws)
+            scale = cap / tot_w if tot_w > 0 else 1.0
+            packed: list[tuple[str, float, int]] = []
+            for u, rw in zip(items, raw_ws, strict=True):
+                _, bs = _USER_VRAM_WEIGHT.get(u, (0.30, 48))
+                frac = round(max(0.18, min(0.62, rw * scale)), 2)
+                packed.append((u, frac, bs))
+            # Clamp sum cleanly below cap so SGLang never OOMs on shared GPU.
+            while sum(x[1] for x in packed) > cap + 1e-6:
+                idx = max(range(len(packed)), key=lambda i: packed[i][1])
+                u, frac, bs = packed[idx]
+                packed[idx] = (u, round(frac - 0.02, 2), bs)
+            slots[g] = packed
+    return slots
+
+
 def plan_eval_layout(
     judge_mode: str,
     gpus: list[int],
     user_order: tuple[str, ...] = UNSEEN_USER_ORDER,
+    port_offset: int = 0,
 ) -> dict:
-    """Plan GPU placements for 1-GPU serial, 2-GPU split (user/policy), or 3-GPU parallel eval."""
+    """Plan GPU placements for 1-GPU serial, 2-GPU split, 3-GPU parallel, or 4-GPU parallel eval."""
+    if judge_mode not in SUPPORTED_JUDGE_MODES:
+        raise ValueError(f"Unsupported judge_mode: {judge_mode!r}")
+    po = int(port_offset)
     if len(gpus) == 1:
         g0 = gpus[0]
-        if judge_mode not in ("external", "local-fp8"):
-            raise ValueError(f"Unsupported judge_mode: {judge_mode!r}")
-        judge_slot = (
-            {"gpu": g0, "port": 31010, "mem_fraction": 0.42, "max_bs": 16}
-            if judge_mode == "local-fp8"
-            else None
-        )
-        plan_src = (
-            _SERIAL_1GPU_EXTERNAL_JUDGE_PLANS
-            if judge_mode == "external"
-            else _SERIAL_1GPU_USER_PLANS
-        )
+        if judge_mode == "external":
+            judge_slot = None
+            plan_src = _SERIAL_1GPU_EXTERNAL_JUDGE_PLANS
+        elif judge_mode == "local-8b":
+            judge_slot = {
+                "gpu": g0,
+                "port": 31010 + po,
+                "mem_fraction": 0.22,
+                "max_bs": 24,
+            }
+            plan_src = _SERIAL_1GPU_LOCAL_8B_PLANS
+        else:
+            judge_slot = {
+                "gpu": g0,
+                "port": 31010 + po,
+                "mem_fraction": 0.42,
+                "max_bs": 16,
+            }
+            plan_src = _SERIAL_1GPU_USER_PLANS
         return {
             "gpus": [g0],
             "serial_1gpu": True,
             "serial_by_user": True,
             "user_gpu": g0,
             "policy_gpu": g0,
-            "policy_port": 22020,
-            "judge_proxy_port": 30099,
+            "policy_port": 22020 + po,
+            "judge_proxy_port": 30099 + po,
             "user_slots": {},
             "judge_slot": judge_slot,
             "serial_user_plans": {u: dict(plan_src[u]) for u in user_order},
         }
     if len(gpus) == 2:
         g0, g1 = gpus
-        if judge_mode not in ("external", "local-fp8"):
-            raise ValueError(f"Unsupported judge_mode: {judge_mode!r}")
-        judge_slot = (
-            {"gpu": g0, "port": 31010, "mem_fraction": 0.44, "max_bs": 24}
-            if judge_mode == "local-fp8"
-            else None
-        )
+        if judge_mode == "external":
+            judge_slot = None
+        elif judge_mode == "local-8b":
+            judge_slot = {
+                "gpu": g0,
+                "port": 31010 + po,
+                "mem_fraction": 0.28,
+                "max_bs": 32,
+            }
+        else:
+            judge_slot = {
+                "gpu": g0,
+                "port": 31010 + po,
+                "mem_fraction": 0.44,
+                "max_bs": 24,
+            }
         return {
             "gpus": [g0, g1],
             "serial_1gpu": False,
             "serial_by_user": True,
             "user_gpu": g0,
             "policy_gpu": g1,
-            "policy_port": 22020,
-            "judge_proxy_port": 30099,
+            "policy_port": 22020 + po,
+            "judge_proxy_port": 30099 + po,
             "user_slots": {},
             "judge_slot": judge_slot,
             "serial_user_plans": _build_2gpu_user_plans(judge_mode, user_order),
         }
-    return plan_3gpu_layout(judge_mode, gpus)
+    if len(gpus) == 3:
+        return plan_3gpu_layout(judge_mode, gpus, user_order=user_order, port_offset=po)
+    if len(gpus) == 4:
+        return plan_4gpu_layout(judge_mode, gpus, user_order=user_order, port_offset=po)
+    raise ValueError(f"Expected 1, 2, 3, or 4 GPUs, got {gpus}")
 
 
-def plan_3gpu_layout(judge_mode: str, gpus: list[int]) -> dict:
+def plan_3gpu_layout(
+    judge_mode: str,
+    gpus: list[int],
+    user_order: tuple[str, ...] = UNSEEN_USER_ORDER,
+    port_offset: int = 0,
+) -> dict:
     """Plan GPU placements for 3 GPUs: users + optional local judge + 1 policy GPU."""
     if len(gpus) != 3:
         raise ValueError(f"Expected 1 or 3 GPUs, got {gpus}")
+    if judge_mode not in SUPPORTED_JUDGE_MODES:
+        raise ValueError(f"Unsupported judge_mode: {judge_mode!r}")
+    po = int(port_offset)
     g0, g1, g2 = gpus
-    if judge_mode == "external":
+    if user_order == UNSEEN_USER_ORDER and judge_mode == "external":
         user_slots = {
             g0: [("glm-4.7-flash", 0.72, 32)],
             g1: [("ministral-3-3b", 0.28, 64), ("gemma-4-e4b", 0.45, 64)],
         }
         judge_slot = None
-    elif judge_mode == "local-fp8":
+    elif user_order == UNSEEN_USER_ORDER and judge_mode == "local-fp8":
         user_slots = {
             g0: [("ministral-3-3b", 0.26, 48)],
             g1: [("glm-4.7-flash", 0.60, 24), ("gemma-4-e4b", 0.25, 48)],
         }
-        judge_slot = {"gpu": g0, "port": 31010, "mem_fraction": 0.55, "max_bs": 24}
-    else:
-        raise ValueError(f"Unsupported judge_mode: {judge_mode!r}")
+        judge_slot = {
+            "gpu": g0,
+            "port": 31010 + po,
+            "mem_fraction": 0.55,
+            "max_bs": 24,
+        }
+    elif judge_mode == "external":
+        user_slots = _pack_users_onto_gpus(user_order, [g0, g1], max_gpu_mem=0.84)
+        judge_slot = None
+    elif judge_mode == "local-8b":
+        judge_slot = {
+            "gpu": g0,
+            "port": 31010 + po,
+            "mem_fraction": 0.26,
+            "max_bs": 32,
+        }
+        user_slots = _pack_users_onto_gpus(
+            user_order, [g0, g1], reserved_mem={g0: 0.28}, max_gpu_mem=0.86
+        )
+    else:  # local-fp8 with non-default user_order
+        judge_slot = {
+            "gpu": g0,
+            "port": 31010 + po,
+            "mem_fraction": 0.48,
+            "max_bs": 24,
+        }
+        user_slots = _pack_users_onto_gpus(
+            user_order, [g0, g1], reserved_mem={g0: 0.50}, max_gpu_mem=0.86
+        )
     return {
         "gpus": gpus,
         "serial_1gpu": False,
+        "serial_by_user": False,
         "policy_gpu": g2,
-        "policy_port": 22020,
-        "judge_proxy_port": 30099,
+        "policy_port": 22020 + po,
+        "policy_mem": 0.80,
+        "policy_bs": 96,
+        "judge_proxy_port": 30099 + po,
+        "user_slots": user_slots,
+        "judge_slot": judge_slot,
+    }
+
+
+def plan_4gpu_layout(
+    judge_mode: str,
+    gpus: list[int],
+    user_order: tuple[str, ...] = UNSEEN_USER_ORDER,
+    port_offset: int = 0,
+) -> dict:
+    """Plan GPU placements for 4 GPUs:
+    - external: 3 User GPUs (g0,g1,g2) + 1 Policy GPU (g3)
+    - local-fp8 / local-8b: 2 User GPUs (g0,g1) + 1 dedicated Judge GPU (g2) + 1 Policy GPU (g3)
+    """
+    if len(gpus) != 4:
+        raise ValueError(f"Expected 4 GPUs, got {gpus}")
+    if judge_mode not in SUPPORTED_JUDGE_MODES:
+        raise ValueError(f"Unsupported judge_mode: {judge_mode!r}")
+    po = int(port_offset)
+    g0, g1, g2, g3 = gpus
+    if judge_mode == "external":
+        user_slots = _pack_users_onto_gpus(user_order, [g0, g1, g2], max_gpu_mem=0.84)
+        judge_slot = None
+    elif judge_mode == "local-8b":
+        user_slots = _pack_users_onto_gpus(user_order, [g0, g1], max_gpu_mem=0.86)
+        judge_slot = {
+            "gpu": g2,
+            "port": 31010 + po,
+            "mem_fraction": 0.75,
+            "max_bs": 64,
+        }
+    else:  # local-fp8
+        user_slots = _pack_users_onto_gpus(user_order, [g0, g1], max_gpu_mem=0.86)
+        judge_slot = {
+            "gpu": g2,
+            "port": 31010 + po,
+            "mem_fraction": 0.78,
+            "max_bs": 48,
+        }
+    return {
+        "gpus": gpus,
+        "serial_1gpu": False,
+        "serial_by_user": False,
+        "policy_gpu": g3,
+        "policy_port": 22020 + po,
+        "policy_mem": 0.82,
+        "policy_bs": 128,
+        "judge_proxy_port": 30099 + po,
         "user_slots": user_slots,
         "judge_slot": judge_slot,
     }
@@ -788,8 +1124,6 @@ def start_user_sglang_server(
         "1",
         "--context-length",
         str(ctx_len),
-        "--tool-call-parser",
-        spec["tool_parser"],
         "--dtype",
         spec["dtype"],
         "--kv-cache-dtype",
@@ -803,7 +1137,9 @@ def start_user_sglang_server(
         "--log-level",
         "warning",
     ]
-    if spec["reasoning_parser"]:
+    if spec.get("tool_parser"):
+        cmd.extend(["--tool-call-parser", spec["tool_parser"]])
+    if spec.get("reasoning_parser"):
         cmd.extend(["--reasoning-parser", spec["reasoning_parser"]])
     if spec.get("quantization"):
         cmd.extend(["--quantization", spec["quantization"]])
@@ -864,6 +1200,57 @@ def start_user_sglang_server(
     )
 
 
+def start_local_judge_server(
+    judge_mode: str,
+    gpu_id: int,
+    port: int,
+    log_path: Path,
+    max_bs: int,
+    mem_fraction: float,
+    context_length: int = 32768,
+    use_nextn: bool = False,
+    judge_model_override: str | None = None,
+    judge_path_override: str | None = None,
+) -> subprocess.Popen:
+    """Launch either local Qwen3.8-27B-FP8 or local Llama-3.1-8B-Instruct judge server."""
+    if judge_mode == "local-fp8":
+        proc, _, _ = ev.start_extra_27b_server(
+            gpu_id=gpu_id,
+            port=port,
+            log_path=log_path,
+            max_bs=max_bs,
+            mem_fraction=mem_fraction,
+            context_length=context_length,
+            use_nextn=use_nextn,
+        )
+        return proc
+    if judge_mode == "local-8b":
+        served = judge_model_override or LOCAL_8B_JUDGE_MODEL
+        model_path = resolve_local_8b_judge_path(judge_path_override)
+        spec = {
+            "model_path": model_path,
+            "served_name": served,
+            "port": port,
+            "tool_parser": None,
+            "reasoning_parser": None,
+            "dtype": "bfloat16",
+            "kv_cache_dtype": "auto",
+            "disable_thinking": False,
+            "reasoning_effort": None,
+            "context_length": context_length,
+        }
+        return start_user_sglang_server(
+            "local-8b-judge",
+            spec,
+            gpu_id,
+            mem_fraction,
+            max_bs,
+            log_path,
+            context_length=context_length,
+        )
+    raise ValueError(f"Cannot start local judge for judge_mode={judge_mode!r}")
+
+
 def write_unseen_nb_models_yaml(
     cfg_path: Path,
     ckpt_name: str,
@@ -872,6 +1259,7 @@ def write_unseen_nb_models_yaml(
     judge_proxy_url: str,
     judge_model_name: str,
     user_order: tuple[str, ...] | None = None,
+    judge_disable_thinking: bool = True,
 ) -> None:
     """Write AgentNoiseBench models.yaml mapping policy, selected users, and gpt-4o-mini."""
     u_ord = user_order or tuple(user_specs.keys())
@@ -923,8 +1311,17 @@ def write_unseen_nb_models_yaml(
             f"    model: {judge_model_name}",
             f"    base_url: {judge_proxy_url}/v1/chat/completions",
             "    max_tokens: 4096",
-            "    chat_template_kwargs:",
-            "      enable_thinking: false",
+        ]
+    )
+    if judge_disable_thinking:
+        lines.extend(
+            [
+                "    chat_template_kwargs:",
+                "      enable_thinking: false",
+            ]
+        )
+    lines.extend(
+        [
             "    headers:",
             '      Authorization: "Bearer EMPTY"',
             "",
@@ -1018,6 +1415,7 @@ def run_tau2_attached(
     repeats: int,
     port_base: int,
     tasks_filter: str | None = None,
+    judge_disable_thinking: bool = True,
 ) -> bool:
     """Run scripts.tau2.evaluate attaching to the already-running policy server."""
     out_dir = tau2_out / f"{ckpt['name']}__{user_name}"
@@ -1072,7 +1470,11 @@ def run_tau2_attached(
             f"econfig.nl_judge_llm=openai/{judge_model_name}",
             f"econfig.nl_judge_llm_base_url={judge_proxy_url}/v1",
             f"evaluation_rollout.max_concurrent_rollouts={spec['tau2_concurrency']}",
-            "++econfig.nl_judge_llm_args.extra_body.chat_template_kwargs.enable_thinking=false",
+            (
+                "++econfig.nl_judge_llm_args.extra_body.chat_template_kwargs.enable_thinking=false"
+                if judge_disable_thinking
+                else "~econfig.nl_judge_llm_args.extra_body"
+            ),
             *extra_user_args,
         ]
     )
@@ -1109,6 +1511,7 @@ def run_nb_unseen(
     nb_conc: int,
     max_steps: int,
     task_limit: int | None = None,
+    judge_disable_thinking: bool = True,
 ) -> tuple[str, str, str, str, int, float, int]:
     cond_name, noise_cat, user_noise, max_stn = cond
     out_dir = nb_out / ckpt_name / user_name
@@ -1130,6 +1533,7 @@ def run_nb_unseen(
         user_specs,
         judge_proxy_url,
         judge_model_name,
+        judge_disable_thinking=judge_disable_thinking,
     )
     cmd = [
         ev.NB_TAU2_BIN,
@@ -1358,13 +1762,66 @@ def write_summary(
     return out_path
 
 
-def resolve_checkpoints(ckpt_names: list[str]) -> list[dict]:
+def discover_arm_checkpoints(arm_run_root: Path) -> list[dict]:
+    """Discover ALL saved Actor checkpoints (`default/epoch*globalstep*`) under one arm run root."""
+    arm = arm_run_root.name
+    prefix = ev.ARM_ALIASES.get(arm, arm)
+    ckpt_dirs = sorted(
+        (
+            p
+            for p in arm_run_root.glob("checkpoints/root/*/*/default/epoch*globalstep*")
+            if p.is_dir() and (p / "config.json").exists()
+        ),
+        key=ev.parse_step_num,
+        reverse=True,
+    )
+    return [
+        {
+            "name": f"{prefix}-step{ev.parse_step_num(cdir)}",
+            "tau2_model": str(cdir),
+            "sglang_model": str(cdir),
+            "parser": "qwen",
+            "priority": 0,
+            "step_num": ev.parse_step_num(cdir),
+            "checkpoint_name": cdir.name,
+        }
+        for cdir in ckpt_dirs
+    ]
+
+
+def resolve_checkpoints(
+    ckpt_names: list[str], arm_run_root: Path | None = None
+) -> list[dict]:
+    if arm_run_root is not None:
+        all_arm = discover_arm_checkpoints(arm_run_root)
+        if not ckpt_names:
+            return all_arm
+        by_name = {c["name"]: c for c in all_arm}
+        selected = []
+        for name in ckpt_names:
+            if name not in by_name:
+                raise KeyError(f"Checkpoint {name!r} not found under {arm_run_root}")
+            selected.append(by_name[name])
+        return selected
+
     found = {c["name"]: c for c in ev.discover_checkpoints()}
     selected = []
+    study_root = D / "ppo-runs/user-aware-ppo"
     for name in ckpt_names:
-        if name not in found:
-            raise KeyError(f"Checkpoint {name!r} not found under {D / 'ppo-runs'}")
-        selected.append(found[name])
+        if name in found:
+            selected.append(found[name])
+            continue
+        # Fallback: resolve intermediate steps (<step100) directly from user-aware-ppo/<arm>
+        if "-step" in name and study_root.is_dir():
+            arm_guess, _, step_str = name.rpartition("-step")
+            if step_str.isdigit():
+                arm_dir = study_root / arm_guess
+                if arm_dir.is_dir():
+                    arm_map = {c["name"]: c for c in discover_arm_checkpoints(arm_dir)}
+                    if name in arm_map:
+                        selected.append(arm_map[name])
+                        continue
+        raise KeyError(f"Checkpoint {name!r} not found under {D / 'ppo-runs'}")
     return selected
 
 
@@ -1397,12 +1854,24 @@ def main() -> None:
     ap.add_argument(
         "--ckpts",
         default=",".join(DEFAULT_CKPTS),
-        help="Comma-separated checkpoint names to evaluate.",
+        help="Comma-separated checkpoint names to evaluate (ignored if --arm-run-root is set and --ckpts is empty).",
+    )
+    ap.add_argument(
+        "--arm-run-root",
+        type=Path,
+        default=None,
+        help="Optional τ² arm run root; discovers ALL saved Actor checkpoints (`step20..step120`) under it.",
     )
     ap.add_argument(
         "--gpus",
         default="0,1,2",
-        help="GPU indices inside pod (`0` for 1-GPU serial, `0,1,2` for 3-GPU parallel).",
+        help="GPU indices inside pod (`0` 1G serial, `0,1` 2G split, `0,1,2` 3G parallel, `0,1,2,3` 4G parallel).",
+    )
+    ap.add_argument(
+        "--port-offset",
+        type=int,
+        default=0,
+        help="Port offset for multi-shard co-existence on 8-GPU pods (e.g. 0 and 4000).",
     )
     ap.add_argument(
         "--policy-hicache-gb",
@@ -1413,17 +1882,30 @@ def main() -> None:
     ap.add_argument("--policy-hicache-policy", default="write_back")
     ap.add_argument(
         "--judge-mode",
-        choices=("external", "local-fp8"),
+        choices=SUPPORTED_JUDGE_MODES,
         default="local-fp8",
-        help="external: connect to remote 27B-BF16 gateway; local-fp8: host FP8 27B on GPU 0.",
+        help=(
+            "external: connect to remote 27B-BF16 gateway; "
+            "local-fp8: host local Qwen3.8-27B-FP8 judge; "
+            "local-8b: host lightweight local meta-llama/Llama-3.1-8B-Instruct judge."
+        ),
     )
-    ap.add_argument("--judge-url", default=None, help="External 27B gateway URL.")
+    ap.add_argument("--judge-url", default=None, help="External judge gateway URL.")
     ap.add_argument(
         "--judge-endpoint-json",
         default=None,
-        help="Optional JSON file containing base_url & model for external 27B judge.",
+        help="Optional JSON file containing base_url & model for external judge.",
     )
-    ap.add_argument("--judge-model", default=None, help="External judge model name.")
+    ap.add_argument(
+        "--judge-model",
+        default=None,
+        help="Optional served judge model name override (external or local-8b).",
+    )
+    ap.add_argument(
+        "--judge-path",
+        default=None,
+        help="Optional local model path override for `--judge-mode local-8b`.",
+    )
     ap.add_argument(
         "--judge-api-key-file",
         default=DEFAULT_JUDGE_API_KEY_FILE,
@@ -1463,15 +1945,21 @@ def main() -> None:
         raise ValueError(
             f"Unknown users: {unknown_u}; available: {sorted(all_specs.keys())}"
         )
+    port_offset = int(args.port_offset or 0)
     user_specs = {}
     for u in user_order:
         sp = dict(all_specs[u])
+        sp["port"] = int(sp["port"]) + port_offset
         if args.user_max_tokens is not None:
             sp["max_tokens"] = int(args.user_max_tokens)
         user_specs[u] = sp
-    layout = plan_eval_layout(args.judge_mode, gpus, user_order=user_order)
+    layout = plan_eval_layout(
+        args.judge_mode, gpus, user_order=user_order, port_offset=port_offset
+    )
     policy_hicache_gb = int(args.policy_hicache_gb or 0)
     ckpt_names = [x.strip() for x in args.ckpts.split(",") if x.strip()]
+    if args.arm_run_root is not None and args.ckpts == ",".join(DEFAULT_CKPTS):
+        ckpt_names = []
 
     if args.judge_mode == "external":
         ext_url, judge_model_name, ext_key = resolve_external_judge(
@@ -1481,10 +1969,18 @@ def main() -> None:
             args.judge_api_key_file,
         )
         judge_backend_spec = {
-            "name": "external-27b",
+            "name": "external-judge",
             "url": ext_url,
             "key": ext_key,
             "weight": 32,
+        }
+    elif args.judge_mode == "local-8b":
+        judge_model_name = args.judge_model or LOCAL_8B_JUDGE_MODEL
+        judge_backend_spec = {
+            "name": "local-8b-judge",
+            "url": f"http://127.0.0.1:{layout['judge_slot']['port']}",
+            "key": "EMPTY",
+            "weight": layout["judge_slot"]["max_bs"],
         }
     else:
         judge_model_name = ev.LOCAL_27B_MODEL
@@ -1494,9 +1990,13 @@ def main() -> None:
             "key": "EMPTY",
             "weight": layout["judge_slot"]["max_bs"],
         }
+    judge_disable_thinking = judge_requires_disable_thinking(
+        args.judge_mode, judge_model_name
+    )
 
     ev.log(
-        f"Plan judge_mode={args.judge_mode} model={judge_model_name} layout={layout}"
+        f"Plan judge_mode={args.judge_mode} model={judge_model_name} "
+        f"disable_thinking={judge_disable_thinking} port_offset={port_offset} layout={layout}"
     )
     for u in user_order:
         sp = user_specs[u]
@@ -1505,7 +2005,7 @@ def main() -> None:
             f"disable_thinking={sp['disable_thinking']} reasoning_effort={sp.get('reasoning_effort')}"
         )
 
-    ckpts = resolve_checkpoints(ckpt_names)
+    ckpts = resolve_checkpoints(ckpt_names, arm_run_root=args.arm_run_root)
     tau2_out = args.out_root / "tau2"
     nb_out = args.out_root / f"noisebench-ms{args.max_steps}"
     for c in ckpts:
@@ -1539,7 +2039,7 @@ def main() -> None:
             judge_backend_spec["url"],
             judge_model_name,
             judge_backend_spec["key"],
-            disable_thinking=True,
+            disable_thinking=judge_disable_thinking,
         )
 
     logs_dir = args.out_root / "_server_logs"
@@ -1548,7 +2048,7 @@ def main() -> None:
         judge_proxy = ev.Local27BLBProxy(
             backends=[judge_backend_spec],
             port=layout["judge_proxy_port"],
-            force_disable_thinking=True,
+            force_disable_thinking=judge_disable_thinking,
             default_max_tokens=4096,
             default_temperature=0.0,
         )
@@ -1599,14 +2099,18 @@ def main() -> None:
                         judge_gpu = (
                             pol_gpu if uplan.get("judge_on_policy_gpu") else user_gpu
                         )
-                        j_proc, _, _ = ev.start_extra_27b_server(
+                        j_proc = start_local_judge_server(
+                            judge_mode=args.judge_mode,
                             gpu_id=judge_gpu,
                             port=js["port"],
-                            log_path=logs_dir / f"judge_27b_fp8_{u}_gpu{judge_gpu}.log",
+                            log_path=logs_dir
+                            / f"judge_{args.judge_mode}_{u}_gpu{judge_gpu}.log",
                             max_bs=uplan["judge_bs"],
                             mem_fraction=uplan["judge_mem"],
                             context_length=uplan["judge_ctx"],
                             use_nextn=False,
+                            judge_model_override=args.judge_model,
+                            judge_path_override=args.judge_path,
                         )
                     u_spec_launch = dict(user_specs[u])
                     if layout["judge_slot"] is not None and not uplan.get(
@@ -1653,8 +2157,10 @@ def main() -> None:
                                     tau2_out=tau2_out,
                                     repeats=args.tau2_repeats,
                                     port_base=24000
+                                    + port_offset
                                     + (u_idx * max(len(ckpts), 4) + c_idx) * 200,
                                     tasks_filter=args.tau2_tasks,
+                                    judge_disable_thinking=judge_disable_thinking,
                                 )
                                 write_summary(
                                     args.out_root,
@@ -1728,6 +2234,7 @@ def main() -> None:
                                             nb_c,
                                             args.max_steps,
                                             args.nb_task_limit,
+                                            judge_disable_thinking,
                                         )
                                         for u_name, dom, cond in ordered
                                     ]
@@ -1772,18 +2279,23 @@ def main() -> None:
                         ev.stop_process(j_proc)
                     time.sleep(3)
         else:
-            # Boot user servers (+ local FP8 judge if selected) sequentially per GPU, parallel across GPUs
+            # Boot user servers (+ local judge if selected) sequentially per GPU, parallel across GPUs
             def _boot_gpu(g: int) -> None:
                 if layout["judge_slot"] and layout["judge_slot"]["gpu"] == g:
                     js = layout["judge_slot"]
-                    ev.start_extra_27b_server(
+                    start_local_judge_server(
+                        judge_mode=args.judge_mode,
                         gpu_id=g,
                         port=js["port"],
-                        log_path=logs_dir / f"judge_27b_fp8_gpu{g}.log",
+                        log_path=logs_dir / f"judge_{args.judge_mode}_gpu{g}.log",
                         max_bs=js["max_bs"],
                         mem_fraction=js["mem_fraction"],
-                        context_length=65536,
-                        use_nextn=True,
+                        context_length=65536
+                        if args.judge_mode == "local-fp8"
+                        else 32768,
+                        use_nextn=(args.judge_mode == "local-fp8"),
+                        judge_model_override=args.judge_model,
+                        judge_path_override=args.judge_path,
                     )
                 for uname, frac, bs in layout["user_slots"].get(g, []):
                     start_user_sglang_server(
@@ -1795,22 +2307,24 @@ def main() -> None:
                         logs_dir / f"user_{uname}_gpu{g}.log",
                     )
 
-            with ThreadPoolExecutor(max_workers=2) as boot_ex:
-                futs = [
-                    boot_ex.submit(_boot_gpu, g) for g in sorted(layout["user_slots"])
-                ]
+            boot_gpus = sorted(
+                set(layout["user_slots"])
+                | ({layout["judge_slot"]["gpu"]} if layout["judge_slot"] else set())
+            )
+            with ThreadPoolExecutor(max_workers=max(len(boot_gpus), 1)) as boot_ex:
+                futs = [boot_ex.submit(_boot_gpu, g) for g in boot_gpus]
                 for f in as_completed(futs):
                     f.result()
 
             for c in ckpts:
                 need_t2 = [
                     u
-                    for u in UNSEEN_USER_ORDER
+                    for u in user_order
                     if not args.skip_tau2 and not is_tau2_done(tau2_out, c["name"], u)
                 ]
                 need_nb = [
                     (u, dom, cond)
-                    for u in UNSEEN_USER_ORDER
+                    for u in user_order
                     for dom in ev.NB_DOMAINS
                     for cond in ev.NB_CONDITIONS
                     if not args.skip_nb
@@ -1826,15 +2340,15 @@ def main() -> None:
                     pol_gpu,
                     pol_port,
                     logs_dir / f"policy_{c['name']}_gpu{pol_gpu}.log",
-                    mem_fraction=0.80,
-                    max_running_requests=96,
+                    mem_fraction=float(layout.get("policy_mem", 0.80)),
+                    max_running_requests=int(layout.get("policy_bs", 96)),
                     hicache_size_gb=policy_hicache_gb,
                     hicache_write_policy=args.policy_hicache_policy,
                     sglang_stack="qwen38",
                 )
                 try:
                     if need_t2:
-                        # Run the 3 unseen users sequentially per checkpoint so policy & users keep high cache hit rates
+                        # Run users sequentially per checkpoint so policy & users keep high cache hit rates
                         for idx, u in enumerate(need_t2):
                             ok = run_tau2_attached(
                                 ckpt=c,
@@ -1847,8 +2361,9 @@ def main() -> None:
                                 base_config=base_config,
                                 tau2_out=tau2_out,
                                 repeats=args.tau2_repeats,
-                                port_base=21000 + idx * 200,
+                                port_base=21000 + port_offset + idx * 200,
                                 tasks_filter=args.tau2_tasks,
+                                judge_disable_thinking=judge_disable_thinking,
                             )
                             write_summary(
                                 args.out_root,
@@ -1863,9 +2378,9 @@ def main() -> None:
                                 raise RuntimeError(f"τ² failed for {c['name']} x {u}")
 
                     if need_nb:
-                        # LPT order: retail before airline, slowest conditions first, interleaved across 3 unseen users
+                        # LPT order: retail before airline, slowest conditions first, interleaved across users
                         by_user: dict[str, list[tuple[str, str, tuple]]] = {
-                            u: [] for u in UNSEEN_USER_ORDER
+                            u: [] for u in user_order
                         }
                         for u, dom, cond in need_nb:
                             by_user[u].append((u, dom, cond))
@@ -1879,7 +2394,7 @@ def main() -> None:
                         ordered: list[tuple[str, str, tuple]] = []
                         max_n = max((len(v) for v in by_user.values()), default=0)
                         for i in range(max_n):
-                            for u in UNSEEN_USER_ORDER:
+                            for u in user_order:
                                 if i < len(by_user[u]):
                                     ordered.append(by_user[u][i])
 
@@ -1906,6 +2421,7 @@ def main() -> None:
                                     args.nb_conc,
                                     args.max_steps,
                                     args.nb_task_limit,
+                                    judge_disable_thinking,
                                 )
                                 for u, dom, cond in ordered
                             ]

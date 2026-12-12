@@ -22,7 +22,7 @@ PRIORITY="${PRIORITY:-5}"
 NODE_TAG="${NODE_TAG:-}"
 NUM_GPUS="${NUM_GPUS:-4}"
 WAIT_FINAL_GLOBALSTEP="${WAIT_FINAL_GLOBALSTEP:-159}"
-PER_GPU_CONCURRENCY="${PER_GPU_CONCURRENCY:-64}"
+PER_GPU_CONCURRENCY="${PER_GPU_CONCURRENCY:-auto}"
 BEST_METRIC="${BEST_METRIC:-eval/reward_mean}"
 PRUNE_NON_BEST_LATEST="${PRUNE_NON_BEST_LATEST:-1}"
 RUN_UNSEEN_EVAL="${RUN_UNSEEN_EVAL:-1}"
@@ -83,7 +83,14 @@ if (( NUM_GPUS < 2 || NUM_GPUS > 4 )); then
   echo "ERROR: --gpus must be between 2 and 4 (got ${NUM_GPUS})" >&2
   exit 2
 fi
-NUM_POLICY_GPUS=$(( NUM_GPUS - 1 ))
+if [[ "${PER_GPU_CONCURRENCY}" == "auto" ]]; then
+  if (( NUM_GPUS >= 3 )); then
+    PER_GPU_CONCURRENCY=160
+  else
+    PER_GPU_CONCURRENCY=128
+  fi
+fi
+NUM_POLICY_GPUS=1
 NUM_CPUS="${NUM_CPUS:-$(( NUM_GPUS * 8 ))}"
 MEM_MIB="${MEM_MIB:-$(( NUM_GPUS * 98304 ))}"
 PRIVILEGED="${PRIVILEGED:-auto}"
@@ -187,13 +194,18 @@ if (( ${NUM_GPUS} >= 4 )); then
   POLICY_GPUS+=("\${FREE_ARR[3]}")
   POLICY_PORTS+=(30091)
   POLICY_URLS_LIST+=("http://127.0.0.1:30091")
+elif (( ${NUM_GPUS} == 3 )); then
+  # 2+1 Fast Eval Layout: 2 User GPUs (27B solo + 3.5-4B/3-4B) + 1 dedicated Policy GPU (bs=192)
+  USER_GPUS_CSV="\${FREE_ARR[0]},\${FREE_ARR[1]}"
+  POLICY_GPUS+=("\${FREE_ARR[2]}")
+  POLICY_PORTS+=(30091)
+  POLICY_URLS_LIST+=("http://127.0.0.1:30091")
 else
-  for _idx in \$(seq 1 ${NUM_POLICY_GPUS}); do
-    POLICY_GPUS+=("\${FREE_ARR[\$_idx]}")
-    _port=\$(( 30090 + _idx ))
-    POLICY_PORTS+=("\$_port")
-    POLICY_URLS_LIST+=("http://127.0.0.1:\${_port}")
-  done
+  # 1+1 Layout: 1 User GPU (rebalanced 0.48/0.26/0.14) + 1 dedicated Policy GPU (bs=192)
+  USER_GPUS_CSV="\${FREE_ARR[0]}"
+  POLICY_GPUS+=("\${FREE_ARR[1]}")
+  POLICY_PORTS+=(30091)
+  POLICY_URLS_LIST+=("http://127.0.0.1:30091")
 fi
 POLICY_URLS_CSV="\$(IFS=','; echo "\${POLICY_URLS_LIST[*]}")"
 echo "=== Selected ${NUM_GPUS} GPUs: user_gpus=\$USER_GPUS_CSV policy_gpus=\${POLICY_GPUS[*]} ==="
@@ -211,6 +223,20 @@ if [[ "${UNSEEN_ONLY}" -eq 0 ]]; then
       bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" start qwen3-4b &
     pid_u2=\$!
     wait "\$pid_u0" && wait "\$pid_u1" && wait "\$pid_u2"
+    COLBENCH_WITH_ASYNC_EVAL=0 bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" smoke all
+  elif (( ${NUM_GPUS} == 3 )); then
+    echo "=== [1/3] Booting 3 Seen Qwen users on 2 User GPUs (\$USER_GPUS_CSV: 27B=0.82 solo, 3.5-4B=0.54 + 3-4B=0.28) ==="
+    COLBENCH_WITH_ASYNC_EVAL=0 QWEN38_27B_GPU="\${FREE_ARR[0]}" QWEN38_27B_MEM_FRACTION=0.82 QWEN38_27B_MAX_RUNNING=128 \
+      bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" start qwen38-27b &
+    pid_u0=\$!
+    (
+      COLBENCH_WITH_ASYNC_EVAL=0 QWEN35_4B_GPU="\${FREE_ARR[1]}" QWEN35_4B_MEM_FRACTION=0.54 QWEN35_4B_MAX_RUNNING=128 \
+        bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" start qwen35-4b
+      COLBENCH_WITH_ASYNC_EVAL=0 QWEN3_4B_GPU="\${FREE_ARR[1]}" QWEN3_4B_MEM_FRACTION=0.28 QWEN3_4B_MAX_RUNNING=128 \
+        bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" start qwen3-4b
+    ) &
+    pid_u1=\$!
+    wait "\$pid_u0" && wait "\$pid_u1"
     COLBENCH_WITH_ASYNC_EVAL=0 bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" smoke all
   else
     echo "=== [1/3] Booting 3 Seen Qwen users on GPU \$COLBENCH_USER_GPU (rebalanced 0.48/0.26/0.14) ==="
@@ -301,7 +327,7 @@ if [[ "${RUN_UNSEEN_EVAL}" -eq 1 ]]; then
     sleep 5
   fi
   STAGE2_CONC="$PER_GPU_CONCURRENCY"
-  if (( ${NUM_GPUS} >= 4 && STAGE2_CONC < 192 )); then
+  if (( ${NUM_GPUS} >= 3 && STAGE2_CONC < 192 )); then
     STAGE2_CONC=192
   fi
   echo "=== [3/3 Stage-2] Evaluating best+latest on Unseen pool (${UNSEEN_POOL}) under $RUN_ROOT (user_gpus=\$USER_GPUS_CSV, conc=\$STAGE2_CONC) ==="

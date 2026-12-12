@@ -82,6 +82,67 @@ def plan_unseen_user_gpu_slots(
     return {g: items for g, items in slots.items() if items}
 
 
+def plan_unseen_user_gpu_waves(
+    user_order: tuple[str, ...],
+    user_gpus: list[int],
+) -> list[dict[int, list[tuple[str, float, int]]]]:
+    """Plan parallel Unseen-user boot waves across 2 or >=3 dedicated H200 GPUs.
+
+    - >=3 user GPUs (4-GPU eval: 3 User + 1 Policy): 1 wave, all 5 Unseen users
+      co-resident simultaneously (`glm-4.7` solo, `gemma-12b + glm-4.6v`, `gemma-e4b + ministral`).
+    - 2 user GPUs (3-GPU eval: 2 User + 1 Policy): 2 waves (`glm-4.7` + `gemma-12b + glm-4.6v`,
+      then `gemma-e4b` solo + `ministral` solo) — 2.5x faster than 5 serial waves with zero KV crunch.
+    - 1 user GPU (2-GPU eval: 1 User + 1 Policy): returns [] to use the 1-GPU serial path.
+    """
+    if not user_gpus:
+        raise ValueError("user_gpus must be non-empty")
+    if len(user_gpus) >= 3:
+        slot = plan_unseen_user_gpu_slots(user_order, user_gpus)
+        return [slot] if slot else []
+    if len(user_gpus) < 2:
+        return []
+
+    g0, g1 = user_gpus[0], user_gpus[1]
+    wave1_map: dict[str, tuple[int, float, int]] = {
+        "glm-4.7-flash": (g0, 0.82, 64),
+        "gemma-4-12b": (g1, 0.46, 96),
+        "glm-4.6v-flash": (g1, 0.36, 96),
+    }
+    wave2_map: dict[str, tuple[int, float, int]] = {
+        "gemma-4-e4b": (g0, 0.82, 128),
+        "ministral-3-3b": (g1, 0.82, 128),
+    }
+    w1: dict[int, list[tuple[str, float, int]]] = {g0: [], g1: []}
+    w2: dict[int, list[tuple[str, float, int]]] = {g0: [], g1: []}
+    extra_idx = 0
+    for uname in user_order:
+        if uname in wave1_map:
+            g, mem, bs = wave1_map[uname]
+            w1[g].append((uname, mem, bs))
+        elif uname in wave2_map:
+            g, mem, bs = wave2_map[uname]
+            w2[g].append((uname, mem, bs))
+        else:
+            g = user_gpus[extra_idx % 2]
+            extra_idx += 1
+            w2[g].append((uname, 0.40, 64))
+
+    waves: list[dict[int, list[tuple[str, float, int]]]] = []
+    for raw in (w1, w2):
+        cleaned: dict[int, list[tuple[str, float, int]]] = {}
+        for g, items in raw.items():
+            if not items:
+                continue
+            if len(items) == 1:
+                u, _, bs = items[0]
+                cleaned[g] = [(u, 0.82, max(bs, 64))]
+            else:
+                cleaned[g] = items
+        if cleaned:
+            waves.append(cleaned)
+    return waves
+
+
 def select_best_and_latest_targets(run_root: Path) -> list[dict[str, Any]]:
     """Resolve deduplicated `best` and `latest` Actor checkpoints from Stage-1 summary."""
     summary_path = run_root / "eval_curve_summary.json"
@@ -320,12 +381,18 @@ def evaluate_unseen_best_latest(
     test_file = test_file_override or str(settings["test_file"])
     num_eval_tasks = int(num_eval_tasks_override or settings["num_eval_tasks"])
     user_order, user_specs = cb.get_user_pool_specs(user_pool)
-    parallel_slots = plan_unseen_user_gpu_slots(user_order, resolved_user_gpus)
+    parallel_waves = plan_unseen_user_gpu_waves(user_order, resolved_user_gpus)
+    parallel_slots = parallel_waves[0] if len(parallel_waves) == 1 else {}
+    mode_label = (
+        f"{len(resolved_user_gpus)}gpu-parallel-{len(parallel_waves)}wave"
+        if parallel_waves
+        else "1gpu-serial"
+    )
 
     print(
         f"[Stage2-Unseen] arm={run_root.name} targets={[t['checkpoint_name'] + ':' + '+'.join(t['tags']) for t in targets]} "
         f"pool={user_pool} ({len(user_order)} users) user_gpus={resolved_user_gpus} "
-        f"mode={'3gpu-parallel' if parallel_slots else '1gpu-serial'} "
+        f"mode={mode_label} "
         f"policy_urls={policy_urls} n={num_eval_tasks} T={settings['temperature']} "
         f"max_tokens={settings['max_completion_tokens']} conc={per_gpu_concurrency}",
         flush=True,
@@ -336,6 +403,9 @@ def evaluate_unseen_best_latest(
             "targets": targets,
             "user_order": list(user_order),
             "parallel_slots": {str(k): v for k, v in parallel_slots.items()},
+            "parallel_waves": [
+                {str(k): v for k, v in w.items()} for w in parallel_waves
+            ],
             "settings": settings,
         }
 
@@ -350,161 +420,168 @@ def evaluate_unseen_best_latest(
     out_dir.mkdir(parents=True, exist_ok=True)
     logs_dir.mkdir(parents=True, exist_ok=True)
 
-    if parallel_slots:
-        pending_users: set[str] = set()
-        for tgt in targets:
-            for uname in user_order:
-                jp = out_dir / f"{tgt['checkpoint_name']}__{uname}.jsonl"
-                if len(_load_done_task_ids(jp)) < len(tasks):
-                    pending_users.add(uname)
-        if not pending_users:
-            return write_unseen_summary(
-                run_root,
-                targets=targets,
-                user_order=user_order,
-                num_tasks=len(tasks),
-                user_pool=user_pool,
-                settings=settings,
+    if parallel_waves:
+        purl = policy_urls[0].rstrip("/")
+        for wave_idx, wave_slots in enumerate(parallel_waves, 1):
+            wave_users = tuple(
+                u for g in sorted(wave_slots) for u, _, _ in wave_slots[g]
             )
-
-        active_slots = {
-            g: [(u, mem, bs) for u, mem, bs in items if u in pending_users]
-            for g, items in parallel_slots.items()
-        }
-        active_slots = {g: items for g, items in active_slots.items() if items}
-        spawned_procs: list[subprocess.Popen] = []
-        proc_lock = threading.Lock()
-
-        def _boot_gpu(g: int) -> None:
-            for uname, mem, bs in active_slots[g]:
-                sp = user_specs[uname]
-                print(
-                    f"[Stage2-Unseen] Booting user={uname} on GPU {g} "
-                    f"(port={sp['port']}, mem={mem}, bs={bs})...",
-                    flush=True,
-                )
-                p = cb._start_colbench_user(
-                    uname,
-                    sp,
-                    g,
-                    mem,
-                    bs,
-                    logs_dir / f"user_{uname}_gpu{g}.log",
-                )
-                with proc_lock:
-                    spawned_procs.append(p)
-
-        try:
-            with ThreadPoolExecutor(max_workers=len(active_slots)) as boot_ex:
-                bfuts = [boot_ex.submit(_boot_gpu, g) for g in sorted(active_slots)]
-                for bf in as_completed(bfuts):
-                    bf.result()
-
-            purl = policy_urls[0].rstrip("/")
+            pending_users: set[str] = set()
             for tgt in targets:
-                work_items: list[tuple[int, dict, str]] = []
-                done_counts: dict[str, int] = {}
-                files_by_user: dict[str, Any] = {}
-                locks_by_user: dict[str, threading.Lock] = {}
-                todo_by_user: dict[str, list[tuple[int, dict]]] = {}
-                for uname in user_order:
+                for uname in wave_users:
                     jp = out_dir / f"{tgt['checkpoint_name']}__{uname}.jsonl"
-                    done_ids = _load_done_task_ids(jp)
-                    done_counts[uname] = len(done_ids)
-                    todo = [
-                        (idx, t) for idx, t in enumerate(tasks) if idx not in done_ids
-                    ]
-                    if todo:
-                        todo_by_user[uname] = todo
-                        locks_by_user[uname] = threading.Lock()
-                if not todo_by_user:
-                    continue
-
-                max_len = max(len(v) for v in todo_by_user.values())
-                for pos in range(max_len):
-                    for uname in user_order:
-                        u_todo = todo_by_user.get(uname)
-                        if u_todo and pos < len(u_todo):
-                            idx, t = u_todo[pos]
-                            work_items.append((idx, t, uname))
-
-                t0 = time.time()
-                update_sglang_weights_from_disk(purl, tgt["checkpoint_path"])
+                    if len(_load_done_task_ids(jp)) < len(tasks):
+                        pending_users.add(uname)
+            if not pending_users:
                 print(
-                    f"[Stage2-Unseen] START {tgt['checkpoint_name']} ({'+'.join(tgt['tags'])}) "
-                    f"across {len(todo_by_user)} Unseen users in parallel ({len(work_items)} episodes, conc={per_gpu_concurrency})",
+                    f"[Stage2-Unseen] SKIP wave {wave_idx}/{len(parallel_waves)} ({wave_users}): all done",
                     flush=True,
                 )
-                try:
-                    for uname in todo_by_user:
+                continue
+
+            active_slots = {
+                g: [(u, mem, bs) for u, mem, bs in items if u in pending_users]
+                for g, items in wave_slots.items()
+            }
+            active_slots = {g: items for g, items in active_slots.items() if items}
+            spawned_procs: list[subprocess.Popen] = []
+            proc_lock = threading.Lock()
+
+            def _boot_gpu(g: int) -> None:
+                for uname, mem, bs in active_slots[g]:
+                    sp = user_specs[uname]
+                    print(
+                        f"[Stage2-Unseen] Wave {wave_idx}/{len(parallel_waves)} booting user={uname} on GPU {g} "
+                        f"(port={sp['port']}, mem={mem}, bs={bs})...",
+                        flush=True,
+                    )
+                    p = cb._start_colbench_user(
+                        uname,
+                        sp,
+                        g,
+                        mem,
+                        bs,
+                        logs_dir / f"user_{uname}_gpu{g}.log",
+                    )
+                    with proc_lock:
+                        spawned_procs.append(p)
+
+            try:
+                with ThreadPoolExecutor(max_workers=len(active_slots)) as boot_ex:
+                    bfuts = [boot_ex.submit(_boot_gpu, g) for g in sorted(active_slots)]
+                    for bf in as_completed(bfuts):
+                        bf.result()
+
+                for tgt in targets:
+                    work_items: list[tuple[int, dict, str]] = []
+                    done_counts: dict[str, int] = {}
+                    files_by_user: dict[str, Any] = {}
+                    locks_by_user: dict[str, threading.Lock] = {}
+                    todo_by_user: dict[str, list[tuple[int, dict]]] = {}
+                    for uname in wave_users:
+                        if uname not in pending_users:
+                            continue
                         jp = out_dir / f"{tgt['checkpoint_name']}__{uname}.jsonl"
-                        files_by_user[uname] = open(jp, "a", encoding="utf-8")
+                        done_ids = _load_done_task_ids(jp)
+                        done_counts[uname] = len(done_ids)
+                        todo = [
+                            (idx, t)
+                            for idx, t in enumerate(tasks)
+                            if idx not in done_ids
+                        ]
+                        if todo:
+                            todo_by_user[uname] = todo
+                            locks_by_user[uname] = threading.Lock()
+                    if not todo_by_user:
+                        continue
 
-                    completed_total = 0
-                    total_lock = threading.Lock()
+                    max_len = max(len(v) for v in todo_by_user.values())
+                    for pos in range(max_len):
+                        for uname in wave_users:
+                            u_todo = todo_by_user.get(uname)
+                            if u_todo and pos < len(u_todo):
+                                idx, t = u_todo[pos]
+                                work_items.append((idx, t, uname))
 
-                    def _run_item(item: tuple[int, dict, str]) -> str:
-                        idx, t, uname = item
-                        sp = user_specs[uname]
-                        rec = cb.run_single_episode(
-                            idx,
-                            t,
-                            agent_url=purl,
-                            agent_model=policy_model_name,
-                            user_url=f"http://127.0.0.1:{sp['port']}",
-                            user_model=sp["served_name"],
-                            user_api_key="EMPTY",
-                            user_disable_thinking=sp["disable_thinking"],
-                            user_reasoning_effort=sp.get("reasoning_effort"),
-                            max_steps=int(settings["max_steps"]),
-                            temperature=float(settings["temperature"]),
-                            prompt_format=str(settings["prompt_format"]),
-                            agent_max_tokens=int(settings["max_completion_tokens"]),
-                        )
-                        with locks_by_user[uname]:
-                            wf = files_by_user[uname]
-                            wf.write(json.dumps(rec, ensure_ascii=False) + "\n")
-                            wf.flush()
-                            done_counts[uname] += 1
-                        return uname
+                    t0 = time.time()
+                    update_sglang_weights_from_disk(purl, tgt["checkpoint_path"])
+                    print(
+                        f"[Stage2-Unseen] Wave {wave_idx}/{len(parallel_waves)} START {tgt['checkpoint_name']} "
+                        f"({'+'.join(tgt['tags'])}) across {len(todo_by_user)} Unseen users in parallel "
+                        f"({len(work_items)} episodes, conc={per_gpu_concurrency})",
+                        flush=True,
+                    )
+                    try:
+                        for uname in todo_by_user:
+                            jp = out_dir / f"{tgt['checkpoint_name']}__{uname}.jsonl"
+                            files_by_user[uname] = open(jp, "a", encoding="utf-8")
 
-                    with ThreadPoolExecutor(max_workers=per_gpu_concurrency) as ex:
-                        futs = [ex.submit(_run_item, it) for it in work_items]
-                        for fut in as_completed(futs):
-                            fut.result()
-                            with total_lock:
-                                completed_total += 1
-                                c_now = completed_total
-                            if c_now % 500 == 0 or c_now == len(work_items):
-                                print(
-                                    f"[Stage2-Unseen] {tgt['checkpoint_name']}: "
-                                    f"{c_now}/{len(work_items)} episodes ({(time.time() - t0) / 60:.1f}m)",
-                                    flush=True,
-                                )
-                finally:
-                    for wf in files_by_user.values():
-                        try:
-                            wf.close()
-                        except Exception:
-                            pass
+                        completed_total = 0
+                        total_lock = threading.Lock()
 
-                print(
-                    f"[Stage2-Unseen] DONE  {tgt['checkpoint_name']} across {len(todo_by_user)} Unseen users "
-                    f"in {(time.time() - t0) / 60:.1f}m",
-                    flush=True,
-                )
-                write_unseen_summary(
-                    run_root,
-                    targets=targets,
-                    user_order=user_order,
-                    num_tasks=len(tasks),
-                    user_pool=user_pool,
-                    settings=settings,
-                )
-        finally:
-            for p in spawned_procs:
-                _stop_proc(p)
-            time.sleep(5)
+                        def _run_item(item: tuple[int, dict, str]) -> str:
+                            idx, t, uname = item
+                            sp = user_specs[uname]
+                            rec = cb.run_single_episode(
+                                idx,
+                                t,
+                                agent_url=purl,
+                                agent_model=policy_model_name,
+                                user_url=f"http://127.0.0.1:{sp['port']}",
+                                user_model=sp["served_name"],
+                                user_api_key="EMPTY",
+                                user_disable_thinking=sp["disable_thinking"],
+                                user_reasoning_effort=sp.get("reasoning_effort"),
+                                max_steps=int(settings["max_steps"]),
+                                temperature=float(settings["temperature"]),
+                                prompt_format=str(settings["prompt_format"]),
+                                agent_max_tokens=int(settings["max_completion_tokens"]),
+                            )
+                            with locks_by_user[uname]:
+                                wf = files_by_user[uname]
+                                wf.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                                wf.flush()
+                                done_counts[uname] += 1
+                            return uname
+
+                        with ThreadPoolExecutor(max_workers=per_gpu_concurrency) as ex:
+                            futs = [ex.submit(_run_item, it) for it in work_items]
+                            for fut in as_completed(futs):
+                                fut.result()
+                                with total_lock:
+                                    completed_total += 1
+                                    c_now = completed_total
+                                if c_now % 500 == 0 or c_now == len(work_items):
+                                    print(
+                                        f"[Stage2-Unseen] Wave {wave_idx}/{len(parallel_waves)} "
+                                        f"{tgt['checkpoint_name']}: {c_now}/{len(work_items)} episodes "
+                                        f"({(time.time() - t0) / 60:.1f}m)",
+                                        flush=True,
+                                    )
+                    finally:
+                        for wf in files_by_user.values():
+                            try:
+                                wf.close()
+                            except Exception:
+                                pass
+
+                    print(
+                        f"[Stage2-Unseen] Wave {wave_idx}/{len(parallel_waves)} DONE  {tgt['checkpoint_name']} "
+                        f"across {len(todo_by_user)} Unseen users in {(time.time() - t0) / 60:.1f}m",
+                        flush=True,
+                    )
+                    write_unseen_summary(
+                        run_root,
+                        targets=targets,
+                        user_order=user_order,
+                        num_tasks=len(tasks),
+                        user_pool=user_pool,
+                        settings=settings,
+                    )
+            finally:
+                for p in spawned_procs:
+                    _stop_proc(p)
+                time.sleep(5)
 
         return write_unseen_summary(
             run_root,
