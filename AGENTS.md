@@ -42,8 +42,8 @@ availability, paths and launch tools belong in the current workspace instruction
 
 - **Write and commit locally, sync via git.** Edit code, run `pre-commit`, commit, and
   run small CPU checks in WSL; move changes to AiLab through git remote `ailab`
-  (`$D/AReaL.git` -> `git fetch ailab && git merge --ff-only ailab/<branch>`). No patch
-  files, no code edits or commits over SSH, and no remote Codex dispatch.
+  (`$D/AReaL.git` -> `git fetch ailab && git merge --ff-only ailab/<branch>`). No code
+  edits or commits over SSH.
 - **Never build or run test suites on the shared dev host.** `uv sync`, CUDA installs,
   and `pytest` suites must not run on the AiLab dev host (low CPU/RAM cgroup shared with
   phai-relay).

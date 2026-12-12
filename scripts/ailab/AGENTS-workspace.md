@@ -160,9 +160,9 @@ output must stop below 40 GB free.
   changes. When phai-relay's shared services are running on the dev machine, Nexus
   listens on `:$AREAL_NEXUS_PORT` (`18080`) and the egress relay listens on
   `:$AREAL_EGRESS_RELAY_PORT` (`23787`, exposed as `$AREAL_EGRESS_PROXY` by
-  `bin/lib.sh`). As of 2026-11-28, `zhangzhixia` runs phai-relay's Shape A thin dev-root
-  (Nexus, egress relay and CPA are not started yet; phai-relay owns starting them). The
-  dev machine itself exits through `httpproxy-headless.kubebrain.svc.pjlab.local:3128`.
+  `bin/lib.sh`). phai-relay owns and runs those shared services natively on
+  `zhangzhixia`; do not stop or reconfigure them from AReaL. The dev machine itself
+  exits through `httpproxy-headless.kubebrain.svc.pjlab.local:3128`.
 - Which models are approved for users and judges is the repository `AGENTS.md`'s
   decision, not this file's; never switch model or endpoint without the user's approval.
 - The self-hosted SGLang endpoint (Qwen3.8-27B-FP8, 262144 context) is
