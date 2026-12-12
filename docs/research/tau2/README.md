@@ -94,7 +94,7 @@
 
 ```bash
 git show aff8f5d:docs/research/tau2/research-direction/problem-and-plan.md
-git show aff8f5d --stat -- docs/research/tau2/research-direction   # 看当时有哪些文件
+git ls-tree -r --name-only aff8f5d docs/research/tau2/research-direction   # 看当时有哪些文件
 ```
 
 移出的 12 份：`problem-and-plan.md`（10-19/10-20 问题定义与 PPO 推导）、`analysis.md`、
