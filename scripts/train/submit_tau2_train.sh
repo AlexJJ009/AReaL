@@ -43,6 +43,7 @@ ONLINE_EVAL="${ONLINE_EVAL:-0}"
 POST_TRAIN_EVAL="${POST_TRAIN_EVAL:-1}"
 UNSEEN_EVAL="${UNSEEN_EVAL:-1}"
 USER_SEQ_MIN_TOKENS="${USER_SEQ_MIN_TOKENS:-128}"
+USER_TURN_MIN_TOKENS="${USER_TURN_MIN_TOKENS:-64}"
 USER_EMA_LEN_CLIP_MIN="${USER_EMA_LEN_CLIP_MIN:-0.5}"
 USER_EMA_LEN_CLIP_MAX="${USER_EMA_LEN_CLIP_MAX:-2.0}"
 GRAD_COS_FREQ="${GRAD_COS_FREQ:-10}"
@@ -66,6 +67,7 @@ Usage: submit_tau2_train.sh [options] [--dry-run|--submit]
 Options:
   --domain retail|mixed            Training task pack: retail (632) or mixed (Airline+Retail 1982) (default: mixed)
   --arm PRESET                     uacritic_emalen | uacritic_userseq128 | uacritic_bal |
+                                   uacritic_turn_mean | uacritic_turn_sqrt |
                                    base_1user_27b_whiten | base_3user_whiten | grpo_3user_groupmixed | warmup
                                    (default: uacritic_emalen)
   --arm-name NAME                  Optional run directory name override
@@ -169,6 +171,16 @@ case "${ARM_KIND}" in
     ARM_NAME="${ARM_NAME:-${DOMAIN_PREFIX}-m1-uacritic-bal-w${WARMUP_STEPS}mem}"
     DEFAULT_JOB_PREFIX="lgx-${DOMAIN_PREFIX}-ua-bal-6g"
     UA_AGG_MODE="user_bal"
+    ;;
+  uacritic_turn_mean|turn_mean)
+    ARM_NAME="${ARM_NAME:-${DOMAIN_PREFIX}-m1-uacritic-turnmean${USER_TURN_MIN_TOKENS}-w${WARMUP_STEPS}mem}"
+    DEFAULT_JOB_PREFIX="lgx-${DOMAIN_PREFIX}-ua-tmean-6g"
+    UA_AGG_MODE="turn_mean"
+    ;;
+  uacritic_turn_sqrt|turn_sqrt)
+    ARM_NAME="${ARM_NAME:-${DOMAIN_PREFIX}-m1-uacritic-turnsqrt${USER_TURN_MIN_TOKENS}-w${WARMUP_STEPS}mem}"
+    DEFAULT_JOB_PREFIX="lgx-${DOMAIN_PREFIX}-ua-tsqrt-6g"
+    UA_AGG_MODE="turn_sqrt"
     ;;
   base_1user_27b_whiten)
     ARM_NAME="${ARM_NAME:-${DOMAIN_PREFIX}-base-1user-27b-whiten}"
@@ -324,7 +336,7 @@ PPO_4GPU_OVRS=(
 )
 
 case "${ARM_KIND}" in
-  warmup|uacritic_emalen|uacritic_userseq128|uacritic_bal)
+  warmup|uacritic_emalen|uacritic_userseq128|uacritic_bal|uacritic_turn_mean|uacritic_turn_sqrt|turn_mean|turn_sqrt)
     WARMUP_ROOT="\$STUDY_ROOT/${WARMUP_ARM}"
     WARMUP_MEM="\$WARMUP_ROOT/user_memory_state.json"
     (
@@ -374,6 +386,7 @@ case "${ARM_KIND}" in
               num_critic_only_steps=0 \
               user_loss_agg_mode="${UA_AGG_MODE}" \
               user_seq_min_tokens="${UA_MIN_TOK}" \
+              user_turn_min_tokens="${USER_TURN_MIN_TOKENS}" \
               user_ema_len_clip_min="${USER_EMA_LEN_CLIP_MIN}" \
               user_ema_len_clip_max="${USER_EMA_LEN_CLIP_MAX}" \
               user_grad_cosine_freq="${GRAD_COS_FREQ}"

@@ -39,7 +39,8 @@ Usage: submit_colbench_train.sh [options] [--dry-run|--submit]
 
 Options:
   --arm NAME                   Arm preset: 1user_whiten | 3user_whiten | uacritic_emalen |
-                               uacritic_userseq128 | uacritic_bal | uacritic_3arms | warmup | all
+                               uacritic_userseq128 | uacritic_bal | uacritic_turn_mean |
+                               uacritic_turn_sqrt | uacritic_turn_2arms | uacritic_3arms | warmup | all
                                (default: 1user_whiten)
   --checkpoint-every N         Save cadence in steps (default: 20)
   --train-steps N              Total training steps (default: 160)
@@ -79,7 +80,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "${ARM}" in
-  all|uacritic_3arms|1user_whiten|3user_whiten|uacritic_emalen|uacritic_userseq128|uacritic_bal|warmup) ;;
+  all|uacritic_3arms|uacritic_turn_2arms|1user_whiten|3user_whiten|uacritic_emalen|uacritic_userseq128|uacritic_bal|uacritic_turn_mean|uacritic_turn_sqrt|turn_mean|turn_sqrt|warmup) ;;
   *) echo "ERROR: Unsupported --arm '${ARM}'" >&2; exit 2 ;;
 esac
 

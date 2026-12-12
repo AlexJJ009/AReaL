@@ -214,6 +214,7 @@ class ColBenchPPOTrainer(PPOTrainer):
                 eta_in_denom=config.user_memory_eta_in_denom,
                 default_prior_sr=float(config.critic_head_bias_init or 0.4753),
                 seq_min_tokens=getattr(config, "user_seq_min_tokens", 0),
+                turn_min_tokens=getattr(config, "user_turn_min_tokens", 64),
                 ema_len_clip_min=getattr(config, "user_ema_len_clip_min", 0.5),
                 ema_len_clip_max=getattr(config, "user_ema_len_clip_max", 2.0),
             )

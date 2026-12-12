@@ -932,3 +932,164 @@ def test_user_ema_len_causal_formula_clipping_and_legacy_compat():
         OnlineUserMemory(["u0"], loss_agg_mode="user_ema_len", ema_len_clip_min=1.5)
     with pytest.raises(ValueError, match="ema_len_clip_min/max"):
         OnlineUserMemory(["u0"], loss_agg_mode="user_ema_len", ema_len_clip_max=0.8)
+
+
+def test_turn_mean_and_turn_sqrt_exact_math_floor_and_conservation():
+    """Test turn_mean and turn_sqrt per-turn ratios, floor=64 clamping, and 1/K conservation."""
+    # u0 has two trajectories: ep0 with 2 turns [100, 400] (T=500) and ep1 with 1 short turn [32] (<64).
+    # u1 has one trajectory: ep2 with 3 turns [64, 64, 64] (T=192).
+    # Total active tokens N_total = 500 + 32 + 192 = 724.
+    user_ids = [0, 0, 1]
+    rewards = [1.0, 0.0, 1.0]
+    residuals = [0.0, 0.0, 0.0]
+    token_counts = [500, 32, 192]
+    turn_lengths = [[100, 400], [32], [64, 64, 64]]
+    is_valid = [True, True, True]
+    n_total = sum(token_counts)
+
+    # 1. turn_mean (floor=64)
+    mem_mean = OnlineUserMemory(
+        ["u0", "u1"], loss_agg_mode="turn_mean", turn_min_tokens=64
+    )
+    cw_m, tcw_m, w_u_m, _ = mem_mean.compute_turn_weights(
+        user_ids=user_ids,
+        rewards=rewards,
+        residuals=residuals,
+        token_counts=token_counts,
+        is_valid=is_valid,
+        turn_lengths=turn_lengths,
+    )
+    assert math.isclose(w_u_m[0], 0.5, rel_tol=1e-9)
+    assert math.isclose(w_u_m[1], 0.5, rel_tol=1e-9)
+    # Within ep0 ([100, 400]), both turns >=64 get identical total turn weight (1 : 1):
+    ep0_t0_sum = 100 * tcw_m[0][0]
+    ep0_t1_sum = 400 * tcw_m[0][1]
+    assert math.isclose(ep0_t0_sum, ep0_t1_sum, rel_tol=1e-9)
+    # Short turn [32] (<64) is clamped by 64, so its turn sum is 32/64 = 0.5 of a >=64 turn:
+    ep1_t0_sum = 32 * tcw_m[1][0]
+    assert math.isclose(ep1_t0_sum, 0.5 * ep0_t0_sum, rel_tol=1e-9)
+    # Exact per-user 1/K conservation under AReaL's 1/N_total division:
+    u0_share_m = (ep0_t0_sum + ep0_t1_sum + ep1_t0_sum) / n_total
+    u1_share_m = sum(64 * w for w in tcw_m[2]) / n_total
+    assert math.isclose(u0_share_m, 0.5, rel_tol=1e-9)
+    assert math.isclose(u1_share_m, 0.5, rel_tol=1e-9)
+    assert math.isclose(cw_m[0] * 500 + cw_m[1] * 32, 0.5 * n_total, rel_tol=1e-9)
+
+    # 2. turn_sqrt (floor=64)
+    mem_sqrt = OnlineUserMemory(
+        ["u0", "u1"], loss_agg_mode="turn_sqrt", turn_min_tokens=64
+    )
+    cw_s, tcw_s, _, _ = mem_sqrt.compute_turn_weights(
+        user_ids=user_ids,
+        rewards=rewards,
+        residuals=residuals,
+        token_counts=token_counts,
+        is_valid=is_valid,
+        turn_lengths=turn_lengths,
+    )
+    # Within ep0 ([100, 400]), turn weight sums scale as sqrt(100) : sqrt(400) = 10 : 20 = 1 : 2:
+    s_ep0_t0 = 100 * tcw_s[0][0]
+    s_ep0_t1 = 400 * tcw_s[0][1]
+    assert math.isclose(s_ep0_t1 / s_ep0_t0, 2.0, rel_tol=1e-9)
+    # Short turn [32] clamped at sqrt(64)=8 -> weight sum proportional to 32/8 = 4 (4 / 10 = 0.4 of 100-tok turn):
+    s_ep1_t0 = 32 * tcw_s[1][0]
+    assert math.isclose(s_ep1_t0 / s_ep0_t0, 0.4, rel_tol=1e-9)
+    u0_share_s = (s_ep0_t0 + s_ep0_t1 + s_ep1_t0) / n_total
+    u1_share_s = sum(64 * w for w in tcw_s[2]) / n_total
+    assert math.isclose(u0_share_s, 0.5, rel_tol=1e-9)
+    assert math.isclose(u1_share_s, 0.5, rel_tol=1e-9)
+    assert math.isclose(cw_s[0] * 500 + cw_s[1] * 32, 0.5 * n_total, rel_tol=1e-9)
+
+    # Validation guards
+    with pytest.raises(ValueError, match="turn_min_tokens"):
+        OnlineUserMemory(["u0"], loss_agg_mode="turn_mean", turn_min_tokens=-1)
+    with pytest.raises(ValueError, match="turn_min_tokens"):
+        OnlineUserMemory(["u0"], loss_agg_mode="turn_mean", turn_min_tokens=True)
+    with pytest.raises(ValueError, match="turn_lengths"):
+        mem_mean.compute_turn_weights(
+            user_ids=[0],
+            rewards=[1.0],
+            residuals=[0.0],
+            token_counts=[100],
+            is_valid=[True],
+            turn_lengths=[[40, 50]],
+        )
+
+
+def test_process_batch_turn_weights_shifted_alignment_turn_ids_and_state_compat():
+    """Verify shifts=-1 token alignment with PPOActor, turn_ids splitting, and state_dict compat."""
+    # Sequence of length 12:
+    # Raw loss_mask has Turn 0 at raw [2, 3] (L=2) and Turn 1 at raw [6, 7, 8, 9] (L=4).
+    # After shifts=-1 (matching PPOActor._compute_advantages), active prediction positions
+    # MUST be [1, 2] for Turn 0 and [5, 6, 7, 8] for Turn 1!
+    raw_mask = [0, 0, 1, 1, 0, 0, 1, 1, 1, 1, 0, 0]
+    raw_tids = [-1, -1, 0, 0, -1, -1, 1, 1, 1, 1, -1, -1]
+
+    for mode, expected_ratio in (("turn_mean", 2.0), ("turn_sqrt", math.sqrt(2.0))):
+        g_u0 = _make_group(0, reward=1.0, values=[0.5] * 12, loss_mask=raw_mask)
+        g_u0["turn_ids"] = torch.tensor([raw_tids], dtype=torch.int32)
+        # Back-to-back turns without a 0 gap in loss_mask (only turn_ids separates L=2 and L=4):
+        g_u1 = _make_group(
+            1,
+            reward=0.0,
+            values=[0.5] * 8,
+            loss_mask=[0, 1, 1, 1, 1, 1, 1, 0],
+        )
+        g_u1["turn_ids"] = torch.tensor([[-1, 0, 0, 1, 1, 1, 1, -1]], dtype=torch.int32)
+        g_pad = _make_group(
+            0, reward=0.0, values=[0.0] * 8, loss_mask=[0] * 8, is_padding=True
+        )
+
+        mem = OnlineUserMemory(["u0", "u1"], loss_agg_mode=mode, turn_min_tokens=2)
+        stats = mem.process_batch([g_u0, g_u1, g_pad])
+
+        w0 = g_u0["user_aware_weight"][0]
+        w1 = g_u1["user_aware_weight"][0]
+        torch.testing.assert_close(
+            g_pad["user_aware_weight"],
+            torch.zeros((1, 8), dtype=torch.float32),
+            rtol=0.0,
+            atol=0.0,
+        )
+
+        # Inactive positions in shifted coordinates must be strictly 0.0:
+        for inactive_idx in (0, 3, 4, 9, 10, 11):
+            assert float(w0[inactive_idx].item()) == 0.0
+        # Shifted Turn 0 ([1, 2], L=2) vs Turn 1 ([5, 6, 7, 8], L=4):
+        assert float(w0[1].item()) > 0.0
+        torch.testing.assert_close(w0[1], w0[2], rtol=1e-6, atol=1e-6)
+        torch.testing.assert_close(w0[5:9], w0[5].expand(4), rtol=1e-6, atol=1e-6)
+        assert math.isclose(
+            float(w0[1].item()) / float(w0[5].item()),
+            expected_ratio,
+            rel_tol=1e-6,
+        )
+
+        # Back-to-back turns in g_u1 ([0, 1] for Turn 0, [2, 3, 4, 5] for Turn 1 after shifts=-1):
+        torch.testing.assert_close(w1[0], w1[1], rtol=1e-6, atol=1e-6)
+        torch.testing.assert_close(w1[2:6], w1[2].expand(4), rtol=1e-6, atol=1e-6)
+        assert math.isclose(
+            float(w1[0].item()) / float(w1[2].item()),
+            expected_ratio,
+            rel_tol=1e-6,
+        )
+        assert float(w1[6].item()) == 0.0 and float(w1[7].item()) == 0.0
+
+        # Global conservation: active weights sum to N_total = 6 + 6 = 12, each user = 6.0.
+        assert math.isclose(float(w0.sum().item()), 6.0, rel_tol=1e-6)
+        assert math.isclose(float(w1.sum().item()), 6.0, rel_tol=1e-6)
+        assert math.isclose(stats["user_memory/u0/turns_mean"], 2.0, rel_tol=1e-6)
+        assert math.isclose(stats["user_memory/u0/turn_tokens_mean"], 3.0, rel_tol=1e-6)
+        assert math.isclose(stats["user_memory/u0/turn_tokens_max"], 4.0, rel_tol=1e-6)
+
+    # Also test fallback without turn_ids (contiguous loss_mask spans) and default state_dict compat:
+    g_no_tid = _make_group(0, reward=1.0, values=[0.5] * 12, loss_mask=raw_mask)
+    mem_default = OnlineUserMemory(["u0"], loss_agg_mode="turn_mean")
+    assert "turn_min_tokens" not in mem_default.state_dict()["config"]
+    mem_default.process_batch([g_no_tid])
+    w_nt = g_no_tid["user_aware_weight"][0]
+    # Both turns (L=2 and L=4) are clamped to default floor=64, so per-token weights are equal
+    # and sum over 6 active tokens equals N_total = 6.0:
+    torch.testing.assert_close(w_nt[1:3], torch.ones(2), rtol=1e-6, atol=1e-6)
+    torch.testing.assert_close(w_nt[5:9], torch.ones(4), rtol=1e-6, atol=1e-6)
+    assert math.isclose(float(w_nt.sum().item()), 6.0, rel_tol=1e-6)

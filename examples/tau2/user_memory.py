@@ -34,6 +34,8 @@ VALID_USER_LOSS_AGG_MODES = frozenset(
         "user_bal",
         "user_ema_len",
         "user_seq",
+        "turn_mean",
+        "turn_sqrt",
         "user_weight",
         "user_high_sr",
         "user_dro",
@@ -41,7 +43,57 @@ VALID_USER_LOSS_AGG_MODES = frozenset(
         "both",
     }
 )
+_TURN_LEVEL_LOSS_AGG_MODES = frozenset({"turn_mean", "turn_sqrt"})
 _SUCCESS_THRESHOLD = 1.0 - 1e-6
+
+
+def _extract_turn_token_spans(
+    rolled_mask_row: torch.Tensor,
+    rolled_turn_ids_row: torch.Tensor | None = None,
+) -> list[list[int]]:
+    """Partition active rolled-mask positions of one trajectory into Actor turns.
+
+    Aligns with ``PPOActor._compute_advantages`` where ``loss_mask`` and ``turn_ids``
+    are shifted left by 1 (``shifts=-1``). When ``rolled_turn_ids_row`` is present,
+    active tokens with non-negative ``turn_id`` are grouped by ``turn_id`` in
+    first-seen order (any synthetic active token with ``turn_id < 0`` forms
+    contiguous fallback spans so ``sum(len(s)) == active_count`` always holds).
+    When ``rolled_turn_ids_row`` is absent, maximal contiguous runs of
+    ``rolled_mask_row > 0`` define Actor turns.
+    """
+    active_idx = torch.nonzero(rolled_mask_row > 0, as_tuple=False).squeeze(-1).tolist()
+    if not active_idx:
+        return []
+    if rolled_turn_ids_row is None:
+        spans: list[list[int]] = [[active_idx[0]]]
+        for pos in active_idx[1:]:
+            if pos == spans[-1][-1] + 1:
+                spans[-1].append(pos)
+            else:
+                spans.append([pos])
+        return spans
+
+    tids = rolled_turn_ids_row.tolist()
+    spans = []
+    tid_to_span_idx: dict[int, int] = {}
+    prev_neg_pos: int | None = None
+    for pos in active_idx:
+        tid = int(tids[pos])
+        if tid >= 0:
+            prev_neg_pos = None
+            span_idx = tid_to_span_idx.get(tid)
+            if span_idx is None:
+                tid_to_span_idx[tid] = len(spans)
+                spans.append([pos])
+            else:
+                spans[span_idx].append(pos)
+        else:
+            if prev_neg_pos is not None and pos == prev_neg_pos + 1:
+                spans[-1].append(pos)
+            else:
+                spans.append([pos])
+            prev_neg_pos = pos
+    return spans
 
 
 @dataclass(frozen=True)
@@ -214,6 +266,7 @@ class OnlineUserMemory:
         eta_in_denom: bool = False,
         default_prior_sr: float = 0.5,
         seq_min_tokens: int = 0,
+        turn_min_tokens: int = 64,
         ema_len_clip_min: float = 0.5,
         ema_len_clip_max: float = 2.0,
     ) -> None:
@@ -238,6 +291,12 @@ class OnlineUserMemory:
             or seq_min_tokens < 0
         ):
             raise ValueError("seq_min_tokens must be a non-negative integer")
+        if (
+            isinstance(turn_min_tokens, bool)
+            or not isinstance(turn_min_tokens, int)
+            or turn_min_tokens < 0
+        ):
+            raise ValueError("turn_min_tokens must be a non-negative integer")
         if (
             isinstance(ema_len_clip_min, bool)
             or isinstance(ema_len_clip_max, bool)
@@ -269,6 +328,7 @@ class OnlineUserMemory:
         self.eta_in_denom = bool(eta_in_denom)
         self.default_prior_sr = float(default_prior_sr)
         self.seq_min_tokens = int(seq_min_tokens)
+        self.turn_min_tokens = int(turn_min_tokens)
         self.ema_len_clip_min = float(ema_len_clip_min)
         self.ema_len_clip_max = float(ema_len_clip_max)
 
@@ -460,7 +520,7 @@ class OnlineUserMemory:
             group["critic_prefix_lengths"] = lengths
         return superseded
 
-    def compute_weights(
+    def compute_turn_weights(
         self,
         *,
         user_ids: Sequence[int],
@@ -468,17 +528,26 @@ class OnlineUserMemory:
         residuals: Sequence[float],
         token_counts: Sequence[int],
         is_valid: Sequence[bool],
+        turn_lengths: Sequence[Sequence[int]] | None = None,
         ema_tokens_override: Mapping[int, float] | None = None,
-    ) -> tuple[list[float], dict[int, float], dict[int, list[float]]]:
-        """Compute exact post-adv_norm actor weights c_i for the global batch.
+    ) -> tuple[
+        list[float], list[list[float]], dict[int, float], dict[int, list[float]]
+    ]:
+        """Compute exact post-adv_norm actor weights (trajectory & per-turn) for the batch.
 
-        Returns ``(c_weights, w_by_user, etas_by_user)``.
+        Returns ``(c_weights, turn_c_weights, w_by_user, etas_by_user)``.
         With ``loss_reduction='token_mean'``, AReaL divides by ``N_total``.
-        Setting ``c_i = w_u * eta_i * (N_total / D_u)`` makes ``N_total`` cancel
+        For turn-level modes (``turn_mean`` and ``turn_sqrt``), each Actor turn ``m``
+        of length ``L_{i,m}`` receives per-token multiplier
+        ``c_{i,m} = w_u * (N_total / D_u) * u_{i,m}`` where
+        ``u_{i,m} = 1 / max(L_{i,m}, turn_min_tokens)`` (``turn_mean``) or
+        ``1 / sqrt(max(L_{i,m}, turn_min_tokens))`` (``turn_sqrt``), and
+        ``D_u = sum_{i in B_u} sum_m L_{i,m} * u_{i,m}``, cancelling ``N_total``
         exactly across all FSDP DP ranks and FFD-packed microbatches.
         """
         n_items = len(user_ids)
         c_weights = [0.0] * n_items
+        turn_c_weights: list[list[float]] = [[] for _ in range(n_items)]
 
         by_user: dict[int, list[int]] = defaultdict(list)
         n_total = 0
@@ -490,18 +559,19 @@ class OnlineUserMemory:
 
         present_users = sorted(by_user.keys())
         if not present_users or n_total <= 0:
-            return c_weights, {}, {}
+            return c_weights, turn_c_weights, {}, {}
 
         if self.loss_agg_mode == "none":
             for u in present_users:
                 for i in by_user[u]:
                     c_weights[i] = 1.0
+                    turn_c_weights[i] = [1.0]
             w_by_user = {
                 u: sum(token_counts[i] for i in by_user[u]) / n_total
                 for u in present_users
             }
             etas_by_user = {u: [1.0] * len(by_user[u]) for u in present_users}
-            return c_weights, w_by_user, etas_by_user
+            return c_weights, turn_c_weights, w_by_user, etas_by_user
 
         # 1. Outer user weights w_u (sum to 1 over users present in this batch).
         if self.loss_agg_mode in ("user_weight", "both"):
@@ -562,7 +632,8 @@ class OnlineUserMemory:
                 eta_by_idx[i] = eta
             etas_by_user[u] = u_etas
 
-        # 3. Combine into global-denominator actor multiplier c_i.
+        # 3. Combine into global-denominator actor multiplier c_i (or per-turn c_{i,m}).
+        t_floor = max(self.turn_min_tokens, 1)
         for u in present_users:
             idxs = by_user[u]
             w_u = w_by_user[u]
@@ -570,7 +641,46 @@ class OnlineUserMemory:
                 m_u = len(idxs)
                 for i in idxs:
                     eff_t = max(token_counts[i], self.seq_min_tokens)
-                    c_weights[i] = w_u * (1.0 / m_u) * (n_total / eff_t)
+                    cw = w_u * (1.0 / m_u) * (n_total / eff_t)
+                    c_weights[i] = cw
+                    turn_c_weights[i] = [cw]
+            elif self.loss_agg_mode in _TURN_LEVEL_LOSS_AGG_MODES:
+                tls_by_idx: dict[int, list[int]] = {}
+                u_factors_by_idx: dict[int, list[float]] = {}
+                d_u = 0.0
+                for i in idxs:
+                    tc_i = int(token_counts[i])
+                    if (
+                        turn_lengths is not None
+                        and i < len(turn_lengths)
+                        and turn_lengths[i]
+                    ):
+                        tls = [int(x) for x in turn_lengths[i] if int(x) > 0]
+                        if sum(tls) != tc_i:
+                            raise ValueError(
+                                f"sum(turn_lengths[{i}])={sum(tls)} != token_counts[{i}]={tc_i}"
+                            )
+                    else:
+                        tls = [tc_i]
+                    if self.loss_agg_mode == "turn_mean":
+                        ufs = [1.0 / float(max(lm, t_floor)) for lm in tls]
+                    else:
+                        ufs = [1.0 / math.sqrt(float(max(lm, t_floor))) for lm in tls]
+                    tls_by_idx[i] = tls
+                    u_factors_by_idx[i] = ufs
+                    d_u += sum(
+                        eta_by_idx[i] * lm * uf for lm, uf in zip(tls, ufs, strict=True)
+                    )
+                if d_u <= 0.0:
+                    continue
+                scale_u = w_u * (n_total / d_u)
+                for i in idxs:
+                    tls = tls_by_idx[i]
+                    tcws = [scale_u * eta_by_idx[i] * uf for uf in u_factors_by_idx[i]]
+                    turn_c_weights[i] = tcws
+                    c_weights[i] = sum(
+                        lm * cw for lm, cw in zip(tls, tcws, strict=True)
+                    ) / float(token_counts[i])
             elif self.loss_agg_mode == "user_ema_len":
                 m_u = len(idxs)
                 d_u = float(sum(token_counts[i] for i in idxs))
@@ -590,7 +700,9 @@ class OnlineUserMemory:
                 else:
                     scale = 1.0
                 for i in idxs:
-                    c_weights[i] = w_u * eta_by_idx[i] * scale * (n_total / d_u)
+                    cw = w_u * eta_by_idx[i] * scale * (n_total / d_u)
+                    c_weights[i] = cw
+                    turn_c_weights[i] = [cw]
             else:
                 if self.eta_in_denom:
                     d_u = sum(eta_by_idx[i] * token_counts[i] for i in idxs)
@@ -599,8 +711,33 @@ class OnlineUserMemory:
                 if d_u <= 0:
                     continue
                 for i in idxs:
-                    c_weights[i] = w_u * eta_by_idx[i] * (n_total / d_u)
+                    cw = w_u * eta_by_idx[i] * (n_total / d_u)
+                    c_weights[i] = cw
+                    turn_c_weights[i] = [cw]
 
+        return c_weights, turn_c_weights, w_by_user, etas_by_user
+
+    def compute_weights(
+        self,
+        *,
+        user_ids: Sequence[int],
+        rewards: Sequence[float],
+        residuals: Sequence[float],
+        token_counts: Sequence[int],
+        is_valid: Sequence[bool],
+        turn_lengths: Sequence[Sequence[int]] | None = None,
+        ema_tokens_override: Mapping[int, float] | None = None,
+    ) -> tuple[list[float], dict[int, float], dict[int, list[float]]]:
+        """Compute exact post-adv_norm trajectory summary weights c_i for the global batch."""
+        c_weights, _, w_by_user, etas_by_user = self.compute_turn_weights(
+            user_ids=user_ids,
+            rewards=rewards,
+            residuals=residuals,
+            token_counts=token_counts,
+            is_valid=is_valid,
+            turn_lengths=turn_lengths,
+            ema_tokens_override=ema_tokens_override,
+        )
         return c_weights, w_by_user, etas_by_user
 
     def process_batch(
@@ -614,6 +751,8 @@ class OnlineUserMemory:
         flat_tokens: list[int] = []
         flat_total_tokens: list[int] = []
         flat_valid: list[bool] = []
+        flat_turn_spans: list[list[list[int]]] = []
+        flat_turn_lengths: list[list[int]] = []
         flat_behavior: dict[str, list[float]] = {
             "zero_write": [],
             "empty_msg": [],
@@ -642,6 +781,8 @@ class OnlineUserMemory:
                         flat_tokens.append(0)
                         flat_total_tokens.append(0)
                         flat_valid.append(False)
+                        flat_turn_spans.append([])
+                        flat_turn_lengths.append([])
                         for bk in flat_behavior:
                             flat_behavior[bk].append(0.0)
                     continue
@@ -655,6 +796,8 @@ class OnlineUserMemory:
                 keys.append("values")
             if "user_id" in group:
                 keys.append("user_id")
+            if "turn_ids" in group:
+                keys.append("turn_ids")
             for bk, tkey in (
                 ("zero_write", "ep_zero_write"),
                 ("empty_msg", "ep_empty_msg"),
@@ -669,7 +812,12 @@ class OnlineUserMemory:
             # Align with PPOActor._compute_advantages: loss_mask is rolled left by 1
             # so position t marks the token whose value estimate is values[:, t].
             rolled_mask = torch.roll(local["loss_mask"].float(), shifts=-1, dims=-1)
-            tok_counts = rolled_mask.sum(-1)
+            if "turn_ids" in local:
+                rolled_tids = torch.roll(local["turn_ids"].long(), shifts=-1, dims=-1)
+                rolled_tids[:, -1] = -1
+            else:
+                rolled_tids = None
+            tok_counts = (rolled_mask > 0).float().sum(-1)
             if "attention_mask" in local:
                 tot_counts = local["attention_mask"].float().sum(-1)
             else:
@@ -713,6 +861,16 @@ class OnlineUserMemory:
                 flat_tokens.append(tc)
                 flat_total_tokens.append(tot_c)
                 flat_valid.append(valid)
+                if valid:
+                    spans = _extract_turn_token_spans(
+                        rolled_mask[r],
+                        rolled_tids[r] if rolled_tids is not None else None,
+                    )
+                    flat_turn_spans.append(spans)
+                    flat_turn_lengths.append([len(sp) for sp in spans])
+                else:
+                    flat_turn_spans.append([])
+                    flat_turn_lengths.append([])
                 for bk in flat_behavior:
                     flat_behavior[bk].append(
                         float(beh_tensors[bk][r].item()) if bk in beh_tensors else 0.0
@@ -735,25 +893,43 @@ class OnlineUserMemory:
                 token_counts=[tc for _, _, tc in obs],
             )
 
-        c_weights, w_by_user, etas_by_user = self.compute_weights(
+        c_weights, turn_c_weights, w_by_user, etas_by_user = self.compute_turn_weights(
             user_ids=flat_user_ids,
             rewards=flat_rewards,
             residuals=flat_residuals,
             token_counts=flat_tokens,
             is_valid=flat_valid,
+            turn_lengths=flat_turn_lengths,
             ema_tokens_override=prev_ema_tokens,
         )
 
         # Attach actor-only weights only when loss aggregation is active.
         if self.loss_agg_mode != "none":
+            is_turn_level = self.loss_agg_mode in _TURN_LEVEL_LOSS_AGG_MODES
             for group, start, bs in group_rows:
-                ws = c_weights[start : start + bs]
-                group["user_aware_weight"] = (
-                    torch.tensor(ws, dtype=torch.float32)
-                    .unsqueeze(1)
-                    .expand(group["input_ids"].shape)
-                    .clone()
-                )
+                if is_turn_level:
+                    w_tensor = torch.zeros(
+                        group["input_ids"].shape, dtype=torch.float32
+                    )
+                    for r in range(bs):
+                        flat_idx = start + r
+                        if not flat_valid[flat_idx]:
+                            continue
+                        for sp, cw in zip(
+                            flat_turn_spans[flat_idx],
+                            turn_c_weights[flat_idx],
+                            strict=True,
+                        ):
+                            w_tensor[r, sp] = float(cw)
+                    group["user_aware_weight"] = w_tensor
+                else:
+                    ws = c_weights[start : start + bs]
+                    group["user_aware_weight"] = (
+                        torch.tensor(ws, dtype=torch.float32)
+                        .unsqueeze(1)
+                        .expand(group["input_ids"].shape)
+                        .clone()
+                    )
 
         stats = self._build_stats(
             by_user_obs=by_user_obs,
@@ -763,6 +939,7 @@ class OnlineUserMemory:
             flat_tokens=flat_tokens,
             flat_total_tokens=flat_total_tokens,
             flat_valid=flat_valid,
+            flat_turn_lengths=flat_turn_lengths,
             flat_behavior=flat_behavior,
             has_behavior=has_behavior,
             w_by_user=w_by_user,
@@ -782,6 +959,7 @@ class OnlineUserMemory:
         flat_tokens: Sequence[int],
         flat_total_tokens: Sequence[int],
         flat_valid: Sequence[bool],
+        flat_turn_lengths: Sequence[Sequence[int]],
         flat_behavior: Mapping[str, Sequence[float]],
         has_behavior: Mapping[str, bool],
         w_by_user: Mapping[int, float],
@@ -792,6 +970,8 @@ class OnlineUserMemory:
         asst_all: dict[int, list[int]] = defaultdict(list)
         asst_win: dict[int, list[int]] = defaultdict(list)
         asst_loss: dict[int, list[int]] = defaultdict(list)
+        turns_all: dict[int, list[int]] = defaultdict(list)
+        turn_toks_all: dict[int, list[int]] = defaultdict(list)
         tot_all: dict[int, list[int]] = defaultdict(list)
         tot_win: dict[int, list[int]] = defaultdict(list)
         tot_loss: dict[int, list[int]] = defaultdict(list)
@@ -816,6 +996,10 @@ class OnlineUserMemory:
             toks_by_user[uid] += tc
             asst_all[uid].append(tc)
             tot_all[uid].append(tot_c)
+            if idx < len(flat_turn_lengths) and flat_turn_lengths[idx]:
+                tls_i = [int(x) for x in flat_turn_lengths[idx] if int(x) > 0]
+                turns_all[uid].append(len(tls_i))
+                turn_toks_all[uid].extend(tls_i)
             val_bias_by_user[uid].append(mv - rew)
             if rew >= _SUCCESS_THRESHOLD:
                 asst_win[uid].append(tc)
@@ -870,6 +1054,15 @@ class OnlineUserMemory:
                 stats[f"{prefix}/val_bias"] = sum(vb) / len(vb)
                 asst_mean = sum(asst_all[uid]) / len(asst_all[uid])
                 stats[f"{prefix}/asst_tokens_mean"] = asst_mean
+                if turns_all[uid]:
+                    stats[f"{prefix}/turns_mean"] = sum(turns_all[uid]) / len(
+                        turns_all[uid]
+                    )
+                if turn_toks_all[uid]:
+                    stats[f"{prefix}/turn_tokens_mean"] = sum(turn_toks_all[uid]) / len(
+                        turn_toks_all[uid]
+                    )
+                    stats[f"{prefix}/turn_tokens_max"] = float(max(turn_toks_all[uid]))
                 prev_ema = float(prev_ema_tokens.get(uid, 0.0))
                 raw_ratio = (asst_mean / prev_ema) if prev_ema > 0.0 else 1.0
                 stats[f"{prefix}/ema_len_ratio"] = raw_ratio
@@ -928,6 +1121,8 @@ class OnlineUserMemory:
         }
         if self.seq_min_tokens != 0:
             cfg["seq_min_tokens"] = self.seq_min_tokens
+        if self.turn_min_tokens != 64:
+            cfg["turn_min_tokens"] = self.turn_min_tokens
         if self.ema_len_clip_min != 0.5 or self.ema_len_clip_max != 2.0:
             cfg["ema_len_clip_min"] = self.ema_len_clip_min
             cfg["ema_len_clip_max"] = self.ema_len_clip_max

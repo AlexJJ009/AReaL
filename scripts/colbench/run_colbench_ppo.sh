@@ -9,6 +9,8 @@
 #   3user_whiten         Arm 3: Standard 3-user PPO with batch-whitened GAE
 #   uacritic_bal         Optional ablation: UA-Critic + user_bal (token-balanced)
 #   uacritic_emalen      Optional ablation: UA-Critic + user_ema_len (per-user EMA mean length)
+#   uacritic_turn_mean   UA-Critic + turn_mean (Actor turn-mean, floor 64, cross-turn sum)
+#   uacritic_turn_sqrt   UA-Critic + turn_sqrt (Actor turn-sqrt, floor 64, cross-turn sum)
 #
 # Usage:
 #   run_colbench_ppo.sh <PRESET> [formal|smoke] [--check-config] [extra_overrides...]
@@ -34,7 +36,7 @@ REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 usage() {
   cat <<'EOF'
 Usage:
-  run_colbench_ppo.sh <warmup|1user_whiten|uacritic_userseq128|3user_whiten|uacritic_bal|uacritic_emalen> [formal|smoke] [--check-config] [overrides...]
+  run_colbench_ppo.sh <warmup|1user_whiten|uacritic_userseq128|3user_whiten|uacritic_bal|uacritic_emalen|uacritic_turn_mean|uacritic_turn_sqrt> [formal|smoke] [--check-config] [overrides...]
 
 Examples:
   # CPU-only config verification (no GPUs or API keys needed):
@@ -90,6 +92,7 @@ TRAIN_STEPS="${TRAIN_STEPS:-160}"
 TRAIN_EPOCHS="${TRAIN_EPOCHS:-3}"
 REWARD_MODE="${REWARD_MODE:-pass_frac}"
 USER_SEQ_MIN_TOKENS="${USER_SEQ_MIN_TOKENS:-128}"
+USER_TURN_MIN_TOKENS="${USER_TURN_MIN_TOKENS:-64}"
 USER_EMA_LEN_CLIP_MIN="${USER_EMA_LEN_CLIP_MIN:-0.5}"
 USER_EMA_LEN_CLIP_MAX="${USER_EMA_LEN_CLIP_MAX:-2.0}"
 GRAD_COS_FREQ="${GRAD_COS_FREQ:-10}"
@@ -107,6 +110,8 @@ ARM_3USER="${ARM_3USER:-colbench-base-3user-whiten}"
 ARM_UASEQ="${ARM_UASEQ:-colbench-m1-uacritic-userseq${USER_SEQ_MIN_TOKENS}-w${WARMUP_STEPS}mem}"
 ARM_UABAL="${ARM_UABAL:-colbench-m1-uacritic-bal-w${WARMUP_STEPS}mem}"
 ARM_UAEMA="${ARM_UAEMA:-colbench-m1-uacritic-emalen-w${WARMUP_STEPS}mem}"
+ARM_UATURNMEAN="${ARM_UATURNMEAN:-colbench-m1-uacritic-turnmean${USER_TURN_MIN_TOKENS}-w${WARMUP_STEPS}mem}"
+ARM_UATURNSQRT="${ARM_UATURNSQRT:-colbench-m1-uacritic-turnsqrt${USER_TURN_MIN_TOKENS}-w${WARMUP_STEPS}mem}"
 
 resolve_latest_critic_ckpt() {
   local warmup_root="$1"
@@ -257,6 +262,70 @@ case "${PRESET}" in
       "user_seq_min_tokens=0"
       "user_ema_len_clip_min=${USER_EMA_LEN_CLIP_MIN}"
       "user_ema_len_clip_max=${USER_EMA_LEN_CLIP_MAX}"
+      "critic_user_memory=true"
+      "critic_user_scenario=false"
+      "user_grad_cosine_freq=${GRAD_COS_FREQ}"
+    )
+    if [[ -n "${WARMUP_CRITIC}" && -d "${WARMUP_CRITIC}" ]]; then
+      PRESET_OVRS+=("critic.path=${WARMUP_CRITIC}")
+    fi
+    if [[ -f "${WARMUP_MEM}" ]]; then
+      PRESET_OVRS+=("user_memory_init_path=${WARMUP_MEM}")
+    fi
+    ;;
+  uacritic_turn_mean|turn_mean)
+    ARM="${COLBENCH_ARM_NAME:-${ARM_UATURNMEAN}}"
+    CONFIG_NAME="config_colbench_multi_user_ppo.yaml"
+    WARMUP_DIR="${STUDY_ROOT}/${WARMUP_ARM}"
+    WARMUP_CRITIC="$(resolve_latest_critic_ckpt "${WARMUP_DIR}")"
+    WARMUP_MEM="${WARMUP_DIR}/user_memory_state.json"
+    if [[ "${IS_CHECK_CONFIG}" -eq 0 && "${MODE}" == "formal" && "${ALLOW_COLD_START:-0}" != "1" ]]; then
+      if [[ -z "${WARMUP_CRITIC}" || ! -d "${WARMUP_CRITIC}" || ! -f "${WARMUP_MEM}" ]]; then
+        echo "ERROR: Missing warmup artifacts under ${WARMUP_DIR} (run 'warmup' first or set ALLOW_COLD_START=1)." >&2
+        exit 1
+      fi
+    fi
+    PRESET_OVRS=(
+      "total_train_epochs=${TRAIN_EPOCHS}"
+      "total_train_steps=${TRAIN_STEPS}"
+      "num_critic_only_steps=0"
+      "actor.adv_norm.mean_level=null"
+      "actor.adv_norm.std_level=batch"
+      "user_loss_agg_mode=turn_mean"
+      "user_seq_min_tokens=0"
+      "user_turn_min_tokens=${USER_TURN_MIN_TOKENS}"
+      "critic_user_memory=true"
+      "critic_user_scenario=false"
+      "user_grad_cosine_freq=${GRAD_COS_FREQ}"
+    )
+    if [[ -n "${WARMUP_CRITIC}" && -d "${WARMUP_CRITIC}" ]]; then
+      PRESET_OVRS+=("critic.path=${WARMUP_CRITIC}")
+    fi
+    if [[ -f "${WARMUP_MEM}" ]]; then
+      PRESET_OVRS+=("user_memory_init_path=${WARMUP_MEM}")
+    fi
+    ;;
+  uacritic_turn_sqrt|turn_sqrt)
+    ARM="${COLBENCH_ARM_NAME:-${ARM_UATURNSQRT}}"
+    CONFIG_NAME="config_colbench_multi_user_ppo.yaml"
+    WARMUP_DIR="${STUDY_ROOT}/${WARMUP_ARM}"
+    WARMUP_CRITIC="$(resolve_latest_critic_ckpt "${WARMUP_DIR}")"
+    WARMUP_MEM="${WARMUP_DIR}/user_memory_state.json"
+    if [[ "${IS_CHECK_CONFIG}" -eq 0 && "${MODE}" == "formal" && "${ALLOW_COLD_START:-0}" != "1" ]]; then
+      if [[ -z "${WARMUP_CRITIC}" || ! -d "${WARMUP_CRITIC}" || ! -f "${WARMUP_MEM}" ]]; then
+        echo "ERROR: Missing warmup artifacts under ${WARMUP_DIR} (run 'warmup' first or set ALLOW_COLD_START=1)." >&2
+        exit 1
+      fi
+    fi
+    PRESET_OVRS=(
+      "total_train_epochs=${TRAIN_EPOCHS}"
+      "total_train_steps=${TRAIN_STEPS}"
+      "num_critic_only_steps=0"
+      "actor.adv_norm.mean_level=null"
+      "actor.adv_norm.std_level=batch"
+      "user_loss_agg_mode=turn_sqrt"
+      "user_seq_min_tokens=0"
+      "user_turn_min_tokens=${USER_TURN_MIN_TOKENS}"
       "critic_user_memory=true"
       "critic_user_scenario=false"
       "user_grad_cosine_freq=${GRAD_COS_FREQ}"

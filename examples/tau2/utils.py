@@ -346,6 +346,7 @@ class Tau2PPOConfig(AsyncEvalPPOConfig):
     user_memory_eta_warmup_steps: int = 10
     user_memory_eta_in_denom: bool = False
     user_seq_min_tokens: int = 0
+    user_turn_min_tokens: int = 64
     user_ema_len_clip_min: float = 0.5
     user_ema_len_clip_max: float = 2.0
     user_memory_init_path: str | None = None
@@ -492,6 +493,12 @@ class Tau2PPOConfig(AsyncEvalPPOConfig):
             or self.user_seq_min_tokens < 0
         ):
             raise ValueError("user_seq_min_tokens must be a non-negative integer")
+        if (
+            isinstance(self.user_turn_min_tokens, bool)
+            or not isinstance(self.user_turn_min_tokens, int)
+            or self.user_turn_min_tokens < 0
+        ):
+            raise ValueError("user_turn_min_tokens must be a non-negative integer")
         if (
             isinstance(self.user_ema_len_clip_min, bool)
             or isinstance(self.user_ema_len_clip_max, bool)

@@ -395,6 +395,26 @@ def test_configs_schedule_and_overlap_guards_for_all_three_arms(tmp_path: Path):
     assert cfg_arm3.critic_user_memory is False
     assert cfg_arm3.user_loss_agg_mode == "none"
 
+    # 3b. Turn-level UA-PPO arms: turn_mean and turn_sqrt (floor=64)
+    for tmode in ("turn_mean", "turn_sqrt"):
+        cfg_turn, _ = load_expr_config(
+            [
+                "--config",
+                str(multi_yaml),
+                f"cluster.fileroot={tmp_path / tmode}",
+                f"trial_name=colbench-m1-uacritic-{tmode}64-w20mem",
+                "critic_user_memory=true",
+                f"user_loss_agg_mode={tmode}",
+                "user_turn_min_tokens=64",
+            ],
+            ColBenchPPOConfig,
+        )
+        validate_colbench_recipe(cfg_turn)
+        assert cfg_turn.user_loss_agg_mode == tmode
+        assert cfg_turn.user_turn_min_tokens == 64
+        assert cfg_turn.actor.adv_norm.mean_level is None
+        assert cfg_turn.critic_user_memory is True
+
     # 4. Guard checks: reject offline_15k leakage file & reject train/test overlap!
     with pytest.raises(ValueError, match="offline_15k"):
         dataclasses.replace(

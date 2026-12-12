@@ -35,6 +35,8 @@ user_memory_eta_warmup_steps: 10
 user_memory_eta_in_denom: false
 # Trajectory-level length floor T_min for user_loss_agg_mode=user_seq (0 disables floor).
 user_seq_min_tokens: 0
+# Actor-turn token length floor l_min for user_loss_agg_mode=turn_mean|turn_sqrt.
+user_turn_min_tokens: 64
 # Per-user EMA mean length ratio clip [min, max] for user_loss_agg_mode=user_ema_len.
 user_ema_len_clip_min: 0.5
 user_ema_len_clip_max: 2.0

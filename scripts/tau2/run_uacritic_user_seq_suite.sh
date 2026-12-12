@@ -23,9 +23,9 @@ D="${D:-/root/phai-data/lgx}"
 
 STAGE="${1:-}"
 case "${STAGE}" in
-  warmup|bal|user_seq|user_ema_len|all) shift ;;
+  warmup|bal|user_seq|user_ema_len|turn_mean|turn_sqrt|all) shift ;;
   *)
-    echo "Usage: $0 <warmup|bal|user_seq|user_ema_len|all> [formal|smoke] [--check-config] [overrides...]" >&2
+    echo "Usage: $0 <warmup|bal|user_seq|user_ema_len|turn_mean|turn_sqrt|all> [formal|smoke] [--check-config] [overrides...]" >&2
     exit 2
     ;;
 esac
@@ -54,7 +54,10 @@ WARMUP_ARM="${WARMUP_ARM:-warmup-uacritic-3user-retail-s${WARMUP_STEPS}}"
 BAL_ARM="${BAL_ARM:-retail-m1-uacritic-bal-w${WARMUP_STEPS}mem}"
 USER_SEQ_ARM="${USER_SEQ_ARM:-retail-m1-uacritic-userseq128-w${WARMUP_STEPS}mem}"
 USER_EMA_LEN_ARM="${USER_EMA_LEN_ARM:-retail-m1-uacritic-emalen-w${WARMUP_STEPS}mem}"
+TURN_MEAN_ARM="${TURN_MEAN_ARM:-retail-m1-uacritic-turnmean64-w${WARMUP_STEPS}mem}"
+TURN_SQRT_ARM="${TURN_SQRT_ARM:-retail-m1-uacritic-turnsqrt64-w${WARMUP_STEPS}mem}"
 USER_SEQ_MIN_TOKENS="${USER_SEQ_MIN_TOKENS:-128}"
+USER_TURN_MIN_TOKENS="${USER_TURN_MIN_TOKENS:-64}"
 USER_EMA_LEN_CLIP_MIN="${USER_EMA_LEN_CLIP_MIN:-0.5}"
 USER_EMA_LEN_CLIP_MAX="${USER_EMA_LEN_CLIP_MAX:-2.0}"
 GRAD_COS_FREQ="${GRAD_COS_FREQ:-10}"
@@ -128,6 +131,7 @@ run_rl_arm() {
       "num_critic_only_steps=0" \
       "user_loss_agg_mode=${agg_mode}" \
       "user_seq_min_tokens=${min_tok}" \
+      "user_turn_min_tokens=${USER_TURN_MIN_TOKENS}" \
       "user_ema_len_clip_min=${USER_EMA_LEN_CLIP_MIN}" \
       "user_ema_len_clip_max=${USER_EMA_LEN_CLIP_MAX}" \
       "user_grad_cosine_freq=${GRAD_COS_FREQ}" \
@@ -147,6 +151,12 @@ case "${STAGE}" in
     ;;
   user_ema_len)
     run_rl_arm "${USER_EMA_LEN_ARM}" "user_ema_len" 0
+    ;;
+  turn_mean)
+    run_rl_arm "${TURN_MEAN_ARM}" "turn_mean" 0
+    ;;
+  turn_sqrt)
+    run_rl_arm "${TURN_SQRT_ARM}" "turn_sqrt" 0
     ;;
   all)
     run_warmup

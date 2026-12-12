@@ -372,6 +372,7 @@ class Tau2PPOTrainer(Tau2AsyncEvalTrainer):
                 loss_agg_mode=config.user_loss_agg_mode,
                 eta_in_denom=config.user_memory_eta_in_denom,
                 seq_min_tokens=getattr(config, "user_seq_min_tokens", 0),
+                turn_min_tokens=getattr(config, "user_turn_min_tokens", 64),
                 ema_len_clip_min=getattr(config, "user_ema_len_clip_min", 0.5),
                 ema_len_clip_max=getattr(config, "user_ema_len_clip_max", 2.0),
             )

@@ -49,7 +49,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     *)
-      echo "Usage: $0 [--arm all|uacritic_3arms|1user_whiten|uacritic_userseq128|uacritic_emalen|uacritic_bal|3user_whiten|warmup] [--submit-3jobs] [--dry-run|--submit]" >&2
+      echo "Usage: $0 [--arm all|uacritic_3arms|uacritic_turn_2arms|1user_whiten|uacritic_userseq128|uacritic_emalen|uacritic_bal|uacritic_turn_mean|uacritic_turn_sqrt|3user_whiten|warmup] [--submit-3jobs] [--dry-run|--submit]" >&2
       exit 2
       ;;
   esac
@@ -85,6 +85,7 @@ TRAIN_STEPS="${TRAIN_STEPS:-160}"
 TRAIN_EPOCHS="${TRAIN_EPOCHS:-3}"
 REWARD_MODE="${REWARD_MODE:-pass_frac}"
 USER_SEQ_MIN_TOKENS="${USER_SEQ_MIN_TOKENS:-128}"
+USER_TURN_MIN_TOKENS="${USER_TURN_MIN_TOKENS:-64}"
 USER_EMA_LEN_CLIP_MIN="${USER_EMA_LEN_CLIP_MIN:-0.5}"
 USER_EMA_LEN_CLIP_MAX="${USER_EMA_LEN_CLIP_MAX:-2.0}"
 GRAD_COS_FREQ="${GRAD_COS_FREQ:-10}"
@@ -107,11 +108,15 @@ ARM_1USER="${ARM_1USER:-colbench-base-1user-27b-whiten}"
 ARM_UASEQ="${ARM_UASEQ:-colbench-m1-uacritic-userseq${USER_SEQ_MIN_TOKENS}-w${WARMUP_STEPS}mem}"
 ARM_UABAL="${ARM_UABAL:-colbench-m1-uacritic-bal-w${WARMUP_STEPS}mem}"
 ARM_UAEMA="${ARM_UAEMA:-colbench-m1-uacritic-emalen-w${WARMUP_STEPS}mem}"
+ARM_UATURNMEAN="${ARM_UATURNMEAN:-colbench-m1-uacritic-turnmean${USER_TURN_MIN_TOKENS}-w${WARMUP_STEPS}mem}"
+ARM_UATURNSQRT="${ARM_UATURNSQRT:-colbench-m1-uacritic-turnsqrt${USER_TURN_MIN_TOKENS}-w${WARMUP_STEPS}mem}"
 ARM_3USER="${ARM_3USER:-colbench-base-3user-whiten}"
 
 RUN_WARMUP_ONLY=0
 RUN_UACRITIC_BAL=0
 RUN_UACRITIC_EMALEN=0
+RUN_UACRITIC_TURNMEAN=0
+RUN_UACRITIC_TURNSQRT=0
 case "${TARGET_ARM}" in
   all)
     RUN_1USER_WHITEN="${RUN_1USER_WHITEN:-1}"
@@ -147,6 +152,28 @@ case "${TARGET_ARM}" in
     RUN_3USER_WHITEN=0
     DEFAULT_JOB_NAME="lgx-colbench-uacritic-bal-4gpu"
     ;;
+  uacritic_turn_mean|turn_mean)
+    RUN_1USER_WHITEN=0
+    RUN_UACRITIC_USERSEQ=0
+    RUN_UACRITIC_TURNMEAN=1
+    RUN_3USER_WHITEN=0
+    DEFAULT_JOB_NAME="lgx-colbench-uacritic-turnmean-4gpu"
+    ;;
+  uacritic_turn_sqrt|turn_sqrt)
+    RUN_1USER_WHITEN=0
+    RUN_UACRITIC_USERSEQ=0
+    RUN_UACRITIC_TURNSQRT=1
+    RUN_3USER_WHITEN=0
+    DEFAULT_JOB_NAME="lgx-colbench-uacritic-turnsqrt-4gpu"
+    ;;
+  uacritic_turn_2arms)
+    RUN_1USER_WHITEN=0
+    RUN_UACRITIC_USERSEQ=0
+    RUN_UACRITIC_TURNMEAN=1
+    RUN_UACRITIC_TURNSQRT=1
+    RUN_3USER_WHITEN=0
+    DEFAULT_JOB_NAME="lgx-colbench-uacritic-turn2arms-4gpu"
+    ;;
   3user_whiten)
     RUN_1USER_WHITEN=0
     RUN_UACRITIC_USERSEQ=0
@@ -167,7 +194,7 @@ case "${TARGET_ARM}" in
     DEFAULT_JOB_NAME="lgx-colbench-warmup-4gpu"
     ;;
   *)
-    echo "Unknown --arm '${TARGET_ARM}' (expected all|uacritic_3arms|1user_whiten|uacritic_userseq128|uacritic_emalen|uacritic_bal|3user_whiten|warmup)" >&2
+    echo "Unknown --arm '${TARGET_ARM}' (expected all|uacritic_3arms|uacritic_turn_2arms|1user_whiten|uacritic_userseq128|uacritic_emalen|uacritic_bal|uacritic_turn_mean|uacritic_turn_sqrt|3user_whiten|warmup)" >&2
     exit 2
     ;;
 esac
@@ -454,6 +481,7 @@ COMMON_ENV=(
   TRAIN_EPOCHS="$TRAIN_EPOCHS"
   REWARD_MODE="$REWARD_MODE"
   USER_SEQ_MIN_TOKENS="$USER_SEQ_MIN_TOKENS"
+  USER_TURN_MIN_TOKENS="$USER_TURN_MIN_TOKENS"
   USER_EMA_LEN_CLIP_MIN="$USER_EMA_LEN_CLIP_MIN"
   USER_EMA_LEN_CLIP_MAX="$USER_EMA_LEN_CLIP_MAX"
   GRAD_COS_FREQ="$GRAD_COS_FREQ"
@@ -465,6 +493,8 @@ COMMON_ENV=(
   ARM_UASEQ="$ARM_UASEQ"
   ARM_UABAL="$ARM_UABAL"
   ARM_UAEMA="$ARM_UAEMA"
+  ARM_UATURNMEAN="$ARM_UATURNMEAN"
+  ARM_UATURNSQRT="$ARM_UATURNSQRT"
   ARM_3USER="$ARM_3USER"
   STAGE_TO_GDRIVE="\$TRAIN_STAGE_TO_GDRIVE"
 )
@@ -472,7 +502,7 @@ if [[ "$ONLINE_EVAL_ENABLED" -eq 1 ]]; then
   COMMON_ENV+=(COLBENCH_ASYNC_EVAL_URL=http://127.0.0.1:30090)
 fi
 
-if [[ "$RUN_WARMUP_ONLY" -eq 1 || "$RUN_UACRITIC_USERSEQ" -eq 1 || "$RUN_UACRITIC_EMALEN" -eq 1 || "$RUN_UACRITIC_BAL" -eq 1 ]]; then
+if [[ "$RUN_WARMUP_ONLY" -eq 1 || "$RUN_UACRITIC_USERSEQ" -eq 1 || "$RUN_UACRITIC_EMALEN" -eq 1 || "$RUN_UACRITIC_BAL" -eq 1 || "$RUN_UACRITIC_TURNMEAN" -eq 1 || "$RUN_UACRITIC_TURNSQRT" -eq 1 ]]; then
   WARMUP_MEM="\$STUDY_ROOT/$WARMUP_ARM/user_memory_state.json"
   (
     flock -x 9
@@ -543,6 +573,36 @@ if [[ "$RUN_UACRITIC_BAL" -eq 1 ]]; then
     fi
     eval_and_prune_arm "\$STUDY_ROOT/$ARM_UABAL"
   ) 9>"\$STUDY_ROOT/.lock-${ARM_UABAL}"
+fi
+
+if [[ "$RUN_UACRITIC_TURNMEAN" -eq 1 ]]; then
+  (
+    flock -n 9 || { echo "ERROR: Lock held for $ARM_UATURNMEAN" >&2; exit 1; }
+    if find "\$STUDY_ROOT/$ARM_UATURNMEAN/checkpoints" -type d -name "*globalstep${FINAL_GLOBALSTEP}" 2>/dev/null | grep -q .; then
+      echo "=== SKIP training $ARM_UATURNMEAN (globalstep${FINAL_GLOBALSTEP} already complete) ==="
+    else
+      wait_for_gpfs_headroom "$BETWEEN_ARM_MIN_FREE_GIB"
+      ensure_seen_users_running
+      echo "=== Arm (UA-PPO turn_mean): $ARM_UATURNMEAN (${TRAIN_STEPS} steps, online_eval=$ONLINE_EVAL_ENABLED) ==="
+      env "\${COMMON_ENV[@]}" bash "\$REPO/scripts/colbench/run_colbench_ppo.sh" uacritic_turn_mean formal
+    fi
+    eval_and_prune_arm "\$STUDY_ROOT/$ARM_UATURNMEAN"
+  ) 9>"\$STUDY_ROOT/.lock-${ARM_UATURNMEAN}"
+fi
+
+if [[ "$RUN_UACRITIC_TURNSQRT" -eq 1 ]]; then
+  (
+    flock -n 9 || { echo "ERROR: Lock held for $ARM_UATURNSQRT" >&2; exit 1; }
+    if find "\$STUDY_ROOT/$ARM_UATURNSQRT/checkpoints" -type d -name "*globalstep${FINAL_GLOBALSTEP}" 2>/dev/null | grep -q .; then
+      echo "=== SKIP training $ARM_UATURNSQRT (globalstep${FINAL_GLOBALSTEP} already complete) ==="
+    else
+      wait_for_gpfs_headroom "$BETWEEN_ARM_MIN_FREE_GIB"
+      ensure_seen_users_running
+      echo "=== Arm (UA-PPO turn_sqrt): $ARM_UATURNSQRT (${TRAIN_STEPS} steps, online_eval=$ONLINE_EVAL_ENABLED) ==="
+      env "\${COMMON_ENV[@]}" bash "\$REPO/scripts/colbench/run_colbench_ppo.sh" uacritic_turn_sqrt formal
+    fi
+    eval_and_prune_arm "\$STUDY_ROOT/$ARM_UATURNSQRT"
+  ) 9>"\$STUDY_ROOT/.lock-${ARM_UATURNSQRT}"
 fi
 
 if [[ "$RUN_3USER_WHITEN" -eq 1 ]]; then
