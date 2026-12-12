@@ -495,3 +495,60 @@ def test_evaluate_all_checkpoints_survives_poll_timeout_and_prunes(
     assert not (critic_dir / c20).exists()
     assert (default_dir / c40).is_dir() and (default_dir / c60).is_dir()
     assert (critic_dir / c40).is_dir() and (critic_dir / c60).is_dir()
+
+
+def test_sweeper_ignores_online_eval_ran_false_stub(tmp_path: Path):
+    """Save-stub JSON with status=completed & online_eval_ran=False must NOT satisfy eval gate."""
+    repo_root = Path(__file__).resolve().parents[1]
+    sweeper = repo_root / "scripts/ailab/checkpoint_stage_sweeper.sh"
+
+    ppo_runs = tmp_path / "ppo-runs"
+    staging = ppo_runs / "_gdrive_staging"
+    study = "colbench-user-aware-ppo"
+    arm = "colbench-m1-uacritic-emalen-w20mem"
+    run_root = ppo_runs / study / arm
+    default_dir = run_root / "checkpoints" / "root" / study / arm / "default"
+    critic_dir = run_root / "checkpoints" / "root" / study / arm / "critic"
+    ev_dir = run_root / "evidence" / "online-eval"
+    ev_dir.mkdir(parents=True, exist_ok=True)
+
+    ckpts = [
+        (19, "epoch0epochstep19globalstep19"),
+        (39, "epoch0epochstep39globalstep39"),
+        (59, "epoch0epochstep59globalstep59"),
+    ]
+    for gs, cname in ckpts:
+        _make_ckpt(default_dir, cname, f"actor-{gs}")
+        _make_ckpt(critic_dir, cname, f"critic-{gs}")
+        (ev_dir / f"globalstep{gs:05d}.json").write_text(
+            json.dumps(
+                {
+                    "status": "completed",
+                    "online_eval_enabled": False,
+                    "online_eval_ran": False,
+                    "global_step": gs,
+                    "step_num": gs + 1,
+                    "checkpoint_name": cname,
+                    "metrics": {"train/reward_mean": 0.5},
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    subprocess.run(
+        ["bash", str(sweeper), "sweep-once", str(run_root)],
+        env={
+            **os.environ,
+            "PPO_RUNS_ROOT": str(ppo_runs),
+            "STAGING_ROOT": str(staging),
+            "CHECKPOINT_KEEP": "2",
+            "REQUIRE_EVAL_EVIDENCE": "1",
+        },
+        check=True,
+    )
+    for _, cname in ckpts:
+        assert (default_dir / cname).is_dir(), (
+            f"Sweeper staged {cname} despite online_eval_ran=False!"
+        )
+        assert (critic_dir / cname).is_dir()
+    assert not list(staging.rglob("*.READY.json"))

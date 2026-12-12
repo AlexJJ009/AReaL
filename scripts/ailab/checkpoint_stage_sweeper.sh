@@ -119,6 +119,8 @@ for sub in ("evidence/online-eval", "evidence/async-eval"):
             continue
         if rec.get("status") != "completed":
             continue
+        if rec.get("online_eval_ran") is False:
+            continue
         cname = str(rec.get("checkpoint_name") or "").strip()
         if not cname:
             cpath = str(rec.get("checkpoint_path") or "").rstrip("/")
