@@ -48,6 +48,40 @@ from scripts.colbench.eval_colbench_arm_ckpts_4gpu import (  # noqa: E402
 DEFAULT_UNSEEN_POOL = "unseen5"
 
 
+def plan_unseen_user_gpu_slots(
+    user_order: tuple[str, ...],
+    user_gpus: list[int],
+) -> dict[int, list[tuple[str, float, int]]]:
+    """Assign Unseen users onto >=3 dedicated H200 GPUs for parallel saturation."""
+    if not user_gpus:
+        raise ValueError("user_gpus must be non-empty")
+    if len(user_gpus) < 3:
+        return {}
+    g0, g1, g2 = user_gpus[0], user_gpus[1], user_gpus[2]
+    slots: dict[int, list[tuple[str, float, int]]] = {g0: [], g1: [], g2: []}
+    explicit: dict[str, tuple[int, float, int]] = {
+        "glm-4.7-flash": (g0, 0.82, 64),
+        "gemma-4-12b": (g1, 0.46, 96),
+        "glm-4.6v-flash": (g1, 0.36, 96),
+        "gemma-4-e4b": (g2, 0.45, 96),
+        "ministral-3-3b": (g2, 0.35, 96),
+    }
+    fallback_idx = 0
+    for uname in user_order:
+        if uname in explicit:
+            g, mem, bs = explicit[uname]
+            slots[g].append((uname, mem, bs))
+        else:
+            g = user_gpus[fallback_idx % len(user_gpus)]
+            fallback_idx += 1
+            slots[g].append((uname, 0.40, 64))
+    for g, items in list(slots.items()):
+        if len(items) == 1:
+            uname, _, bs = items[0]
+            slots[g] = [(uname, 0.82, max(bs, 64))]
+    return {g: items for g, items in slots.items() if items}
+
+
 def select_best_and_latest_targets(run_root: Path) -> list[dict[str, Any]]:
     """Resolve deduplicated `best` and `latest` Actor checkpoints from Stage-1 summary."""
     summary_path = run_root / "eval_curve_summary.json"
@@ -256,11 +290,12 @@ def _stop_proc(proc: subprocess.Popen | None) -> None:
 def evaluate_unseen_best_latest(
     *,
     run_root: Path,
-    user_gpu: int,
+    user_gpu: int | None = None,
+    user_gpus: list[int] | None = None,
     policy_urls: list[str],
     policy_model_name: str = "colbench-eval-policy",
     user_pool: str = DEFAULT_UNSEEN_POOL,
-    per_gpu_concurrency: int = 64,
+    per_gpu_concurrency: int = 192,
     test_file_override: str | None = None,
     num_eval_tasks_override: int | None = None,
     dry_run: bool = False,
@@ -270,18 +305,29 @@ def evaluate_unseen_best_latest(
 
     if not policy_urls:
         raise ValueError("policy_urls must contain at least one Policy SGLang URL")
+    resolved_user_gpus = (
+        list(user_gpus)
+        if user_gpus
+        else ([int(user_gpu)] if user_gpu is not None else [])
+    )
+    if not resolved_user_gpus:
+        raise ValueError(
+            "At least one user GPU (--user-gpu or --user-gpus) is required"
+        )
 
     targets = select_best_and_latest_targets(run_root)
     settings = resolve_run_eval_settings(run_root)
     test_file = test_file_override or str(settings["test_file"])
     num_eval_tasks = int(num_eval_tasks_override or settings["num_eval_tasks"])
     user_order, user_specs = cb.get_user_pool_specs(user_pool)
+    parallel_slots = plan_unseen_user_gpu_slots(user_order, resolved_user_gpus)
 
     print(
         f"[Stage2-Unseen] arm={run_root.name} targets={[t['checkpoint_name'] + ':' + '+'.join(t['tags']) for t in targets]} "
-        f"pool={user_pool} ({len(user_order)} users) user_gpu={user_gpu} policy_urls={policy_urls} "
-        f"n={num_eval_tasks} T={settings['temperature']} max_tokens={settings['max_completion_tokens']} "
-        f"conc={per_gpu_concurrency}",
+        f"pool={user_pool} ({len(user_order)} users) user_gpus={resolved_user_gpus} "
+        f"mode={'3gpu-parallel' if parallel_slots else '1gpu-serial'} "
+        f"policy_urls={policy_urls} n={num_eval_tasks} T={settings['temperature']} "
+        f"max_tokens={settings['max_completion_tokens']} conc={per_gpu_concurrency}",
         flush=True,
     )
     if dry_run:
@@ -289,6 +335,7 @@ def evaluate_unseen_best_latest(
             "dry_run": True,
             "targets": targets,
             "user_order": list(user_order),
+            "parallel_slots": {str(k): v for k, v in parallel_slots.items()},
             "settings": settings,
         }
 
@@ -303,6 +350,172 @@ def evaluate_unseen_best_latest(
     out_dir.mkdir(parents=True, exist_ok=True)
     logs_dir.mkdir(parents=True, exist_ok=True)
 
+    if parallel_slots:
+        pending_users: set[str] = set()
+        for tgt in targets:
+            for uname in user_order:
+                jp = out_dir / f"{tgt['checkpoint_name']}__{uname}.jsonl"
+                if len(_load_done_task_ids(jp)) < len(tasks):
+                    pending_users.add(uname)
+        if not pending_users:
+            return write_unseen_summary(
+                run_root,
+                targets=targets,
+                user_order=user_order,
+                num_tasks=len(tasks),
+                user_pool=user_pool,
+                settings=settings,
+            )
+
+        active_slots = {
+            g: [(u, mem, bs) for u, mem, bs in items if u in pending_users]
+            for g, items in parallel_slots.items()
+        }
+        active_slots = {g: items for g, items in active_slots.items() if items}
+        spawned_procs: list[subprocess.Popen] = []
+        proc_lock = threading.Lock()
+
+        def _boot_gpu(g: int) -> None:
+            for uname, mem, bs in active_slots[g]:
+                sp = user_specs[uname]
+                print(
+                    f"[Stage2-Unseen] Booting user={uname} on GPU {g} "
+                    f"(port={sp['port']}, mem={mem}, bs={bs})...",
+                    flush=True,
+                )
+                p = cb._start_colbench_user(
+                    uname,
+                    sp,
+                    g,
+                    mem,
+                    bs,
+                    logs_dir / f"user_{uname}_gpu{g}.log",
+                )
+                with proc_lock:
+                    spawned_procs.append(p)
+
+        try:
+            with ThreadPoolExecutor(max_workers=len(active_slots)) as boot_ex:
+                bfuts = [boot_ex.submit(_boot_gpu, g) for g in sorted(active_slots)]
+                for bf in as_completed(bfuts):
+                    bf.result()
+
+            purl = policy_urls[0].rstrip("/")
+            for tgt in targets:
+                work_items: list[tuple[int, dict, str]] = []
+                done_counts: dict[str, int] = {}
+                files_by_user: dict[str, Any] = {}
+                locks_by_user: dict[str, threading.Lock] = {}
+                todo_by_user: dict[str, list[tuple[int, dict]]] = {}
+                for uname in user_order:
+                    jp = out_dir / f"{tgt['checkpoint_name']}__{uname}.jsonl"
+                    done_ids = _load_done_task_ids(jp)
+                    done_counts[uname] = len(done_ids)
+                    todo = [
+                        (idx, t) for idx, t in enumerate(tasks) if idx not in done_ids
+                    ]
+                    if todo:
+                        todo_by_user[uname] = todo
+                        locks_by_user[uname] = threading.Lock()
+                if not todo_by_user:
+                    continue
+
+                max_len = max(len(v) for v in todo_by_user.values())
+                for pos in range(max_len):
+                    for uname in user_order:
+                        u_todo = todo_by_user.get(uname)
+                        if u_todo and pos < len(u_todo):
+                            idx, t = u_todo[pos]
+                            work_items.append((idx, t, uname))
+
+                t0 = time.time()
+                update_sglang_weights_from_disk(purl, tgt["checkpoint_path"])
+                print(
+                    f"[Stage2-Unseen] START {tgt['checkpoint_name']} ({'+'.join(tgt['tags'])}) "
+                    f"across {len(todo_by_user)} Unseen users in parallel ({len(work_items)} episodes, conc={per_gpu_concurrency})",
+                    flush=True,
+                )
+                try:
+                    for uname in todo_by_user:
+                        jp = out_dir / f"{tgt['checkpoint_name']}__{uname}.jsonl"
+                        files_by_user[uname] = open(jp, "a", encoding="utf-8")
+
+                    completed_total = 0
+                    total_lock = threading.Lock()
+
+                    def _run_item(item: tuple[int, dict, str]) -> str:
+                        idx, t, uname = item
+                        sp = user_specs[uname]
+                        rec = cb.run_single_episode(
+                            idx,
+                            t,
+                            agent_url=purl,
+                            agent_model=policy_model_name,
+                            user_url=f"http://127.0.0.1:{sp['port']}",
+                            user_model=sp["served_name"],
+                            user_api_key="EMPTY",
+                            user_disable_thinking=sp["disable_thinking"],
+                            user_reasoning_effort=sp.get("reasoning_effort"),
+                            max_steps=int(settings["max_steps"]),
+                            temperature=float(settings["temperature"]),
+                            prompt_format=str(settings["prompt_format"]),
+                            agent_max_tokens=int(settings["max_completion_tokens"]),
+                        )
+                        with locks_by_user[uname]:
+                            wf = files_by_user[uname]
+                            wf.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                            wf.flush()
+                            done_counts[uname] += 1
+                        return uname
+
+                    with ThreadPoolExecutor(max_workers=per_gpu_concurrency) as ex:
+                        futs = [ex.submit(_run_item, it) for it in work_items]
+                        for fut in as_completed(futs):
+                            fut.result()
+                            with total_lock:
+                                completed_total += 1
+                                c_now = completed_total
+                            if c_now % 500 == 0 or c_now == len(work_items):
+                                print(
+                                    f"[Stage2-Unseen] {tgt['checkpoint_name']}: "
+                                    f"{c_now}/{len(work_items)} episodes ({(time.time() - t0) / 60:.1f}m)",
+                                    flush=True,
+                                )
+                finally:
+                    for wf in files_by_user.values():
+                        try:
+                            wf.close()
+                        except Exception:
+                            pass
+
+                print(
+                    f"[Stage2-Unseen] DONE  {tgt['checkpoint_name']} across {len(todo_by_user)} Unseen users "
+                    f"in {(time.time() - t0) / 60:.1f}m",
+                    flush=True,
+                )
+                write_unseen_summary(
+                    run_root,
+                    targets=targets,
+                    user_order=user_order,
+                    num_tasks=len(tasks),
+                    user_pool=user_pool,
+                    settings=settings,
+                )
+        finally:
+            for p in spawned_procs:
+                _stop_proc(p)
+            time.sleep(5)
+
+        return write_unseen_summary(
+            run_root,
+            targets=targets,
+            user_order=user_order,
+            num_tasks=len(tasks),
+            user_pool=user_pool,
+            settings=settings,
+        )
+
+    single_user_gpu = resolved_user_gpus[0]
     url_pool: queue.Queue[str] = queue.Queue()
     for u_url in policy_urls:
         url_pool.put(u_url.rstrip("/"))
@@ -329,17 +542,17 @@ def evaluate_unseen_best_latest(
         u_mem = 0.78
         u_bs = 48 if uname in ("glm-4.7-flash", "qwen38-27b") else 96
         print(
-            f"[Stage2-Unseen] Booting user={uname} on GPU {user_gpu} "
+            f"[Stage2-Unseen] Booting user={uname} on GPU {single_user_gpu} "
             f"(port={sp['port']}, mem={u_mem}, bs={u_bs}) for {len(pending_ckpts)} checkpoint(s)...",
             flush=True,
         )
         u_proc = cb._start_colbench_user(
             uname,
             sp,
-            user_gpu,
+            single_user_gpu,
             u_mem,
             u_bs,
-            logs_dir / f"user_{uname}_gpu{user_gpu}.log",
+            logs_dir / f"user_{uname}_gpu{single_user_gpu}.log",
         )
         u_url = f"http://127.0.0.1:{sp['port']}"
 
@@ -439,26 +652,36 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--user-gpu",
         type=int,
-        required=True,
-        help="Dedicated GPU index for hosting each Unseen user simulator sequentially.",
+        default=None,
+        help="Single dedicated GPU index for serial Unseen user hosting.",
+    )
+    parser.add_argument(
+        "--user-gpus",
+        default=None,
+        help="Comma-separated GPU indices (e.g. `0,1,2`) for 3-GPU parallel Unseen user hosting.",
     )
     parser.add_argument(
         "--policy-urls",
         required=True,
-        help="Comma-separated Policy SGLang URLs (1 or 2 servers for best/latest).",
+        help="Comma-separated Policy SGLang URLs (1 server for 3+1 layout, or 1-2 for serial).",
     )
     parser.add_argument("--policy-model-name", default="colbench-eval-policy")
     parser.add_argument("--user-pool", default=DEFAULT_UNSEEN_POOL)
-    parser.add_argument("--per-gpu-concurrency", type=int, default=64)
+    parser.add_argument("--per-gpu-concurrency", type=int, default=192)
     parser.add_argument("--test-file", default=None)
     parser.add_argument("--num-eval-tasks", type=int, default=None)
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
 
     urls = [u.strip() for u in args.policy_urls.split(",") if u.strip()]
+    ugpus = (
+        [int(x) for x in args.user_gpus.split(",") if x.strip()]
+        if args.user_gpus
+        else ([args.user_gpu] if args.user_gpu is not None else None)
+    )
     summary = evaluate_unseen_best_latest(
         run_root=Path(args.run_root).resolve(),
-        user_gpu=args.user_gpu,
+        user_gpus=ugpus,
         policy_urls=urls,
         policy_model_name=args.policy_model_name,
         user_pool=args.user_pool,

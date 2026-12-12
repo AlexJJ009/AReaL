@@ -96,7 +96,8 @@ POST_TRAIN_EVAL_PRUNE="${POST_TRAIN_EVAL_PRUNE:-1}"
 POST_TRAIN_UNSEEN_EVAL="${POST_TRAIN_UNSEEN_EVAL:-1}"
 POST_TRAIN_UNSEEN_POOL="${POST_TRAIN_UNSEEN_POOL:-unseen5}"
 EVAL_BEST_METRIC="${EVAL_BEST_METRIC:-eval/reward_mean}"
-PER_GPU_EVAL_CONCURRENCY="${PER_GPU_EVAL_CONCURRENCY:-64}"
+PER_GPU_EVAL_CONCURRENCY="${PER_GPU_EVAL_CONCURRENCY:-160}"
+STAGE2_EVAL_CONCURRENCY="${STAGE2_EVAL_CONCURRENCY:-192}"
 MIN_FREE_GIB="${MIN_FREE_GIB:-45}"
 BETWEEN_ARM_MIN_FREE_GIB="${BETWEEN_ARM_MIN_FREE_GIB:-140}"
 FINAL_GLOBALSTEP="$(( TRAIN_STEPS - 1 ))"
@@ -278,25 +279,22 @@ ensure_seen_users_running() {
     COLBENCH_WITH_ASYNC_EVAL=1 bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" start all
     COLBENCH_WITH_ASYNC_EVAL=1 bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" smoke all
   else
-    echo "=== [Seen Users] Booting 3 Qwen users ONLY (online eval disabled -> full GPU0 KV pool) on GPU \$COLBENCH_USER_GPU ==="
+    echo "=== [Seen Users] Booting 3 Qwen users ONLY (rebalanced 0.48/0.26/0.14 for Mamba pool) on GPU \$COLBENCH_USER_GPU ==="
     COLBENCH_WITH_ASYNC_EVAL=0 \
     COLBENCH_USER_MAX_RUNNING=128 \
-    QWEN38_27B_MEM_FRACTION=0.46 \
-    QWEN3_4B_MEM_FRACTION=0.18 \
-    QWEN35_4B_MEM_FRACTION=0.18 \
+    QWEN38_27B_MEM_FRACTION=0.48 \
+    QWEN35_4B_MEM_FRACTION=0.26 \
+    QWEN3_4B_MEM_FRACTION=0.14 \
       bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" start all
     COLBENCH_WITH_ASYNC_EVAL=0 bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" smoke all
   fi
   SEEN_USERS_RUNNING=1
 }
 stop_seen_users() {
-  if [[ "\$SEEN_USERS_RUNNING" -eq 1 ]]; then
-    COLBENCH_WITH_ASYNC_EVAL="${ONLINE_EVAL_ENABLED}" bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" stop all || true
-    SEEN_USERS_RUNNING=0
-    sleep 5
-  fi
+  COLBENCH_WITH_ASYNC_EVAL="${ONLINE_EVAL_ENABLED}" bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" stop all || true
+  SEEN_USERS_RUNNING=0
+  sleep 5
 }
-ensure_seen_users_running
 
 STUDY_ROOT="\$D/ppo-runs/colbench-user-aware-ppo"
 mkdir -p "\$STUDY_ROOT"
@@ -325,65 +323,88 @@ eval_and_prune_arm() {
   if [[ "$POST_TRAIN_EVAL_PRUNE" -ne 1 ]]; then
     return 0
   fi
-  echo "=== [Post-Train 3-GPU Seen-3 Eval + Prune to Best/Latest] \${arm_root} ==="
+  echo "=== [Post-Train 3+1 Fast Eval: 3 Dedicated User GPUs + 1 Policy GPU] \${arm_root} ==="
+  stop_seen_users
   mkdir -p "\$EVAL_STATE_DIR/cuda-lib" "\$D/sglang-qwen38-serve/workspace" "\${arm_root}/launch"
   ln -sfn "\$STACK/venv/lib/python3.12/site-packages/nvidia/cu13/lib/libcudart.so.13" "\$EVAL_STATE_DIR/cuda-lib/libcudart.so"
   local base_model="/root/phai-data/lgx/models/Qwen3-4B-Instruct-2507"
   local cu13_inc="\$STACK/venv/lib/python3.12/site-packages/nvidia/cu13/include"
-  local _g_idx _port
-  for _g_idx in 1 2 3; do
-    _port=\$(( 30090 + _g_idx ))
-    (
-      unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy || true
-      export LD_LIBRARY_PATH="/usr/lib/x86_64-linux-gnu\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
-      export LIBRARY_PATH="\$EVAL_STATE_DIR/cuda-lib:/usr/lib/x86_64-linux-gnu:\$STACK/venv/lib/python3.12/site-packages/nvidia/cu13/lib\${LIBRARY_PATH:+:\$LIBRARY_PATH}"
-      export CUDA_HOME="\$STACK/toolchain-nvcc130/nvidia/cu13"
-      export PATH="\$STACK/venv/bin:\$CUDA_HOME/bin:\$PATH"
-      export NVCC_PREPEND_FLAGS="-Xcompiler -idirafter,\$cu13_inc/cccl -Xcompiler -idirafter,\$cu13_inc"
-      export FLASHINFER_CUBIN_DIR="\$STACK/flashinfer-cubins"
-      export FLASHINFER_WORKSPACE_BASE="\$D/sglang-qwen38-serve/workspace"
-      export CUDA_DEVICE_ORDER=PCI_BUS_ID
-      export CUDA_VISIBLE_DEVICES="\${FREE_ARR[\$_g_idx]}"
-      export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OMP_NUM_THREADS=8
-      exec setsid nohup bash -c 'echo \$\$ > "\$1"; shift; exec "\$@"' _ "\$EVAL_STATE_DIR/policy-\${_port}.pid" \
-        "\$STACK/venv/bin/python" -m sglang.launch_server \
-        --model-path "\$base_model" \
-        --served-model-name colbench-eval-policy \
-        --host 127.0.0.1 \
-        --port "\$_port" \
-        --tp-size 1 \
-        --context-length 16384 \
-        --dtype bfloat16 \
-        --kv-cache-dtype auto \
-        --mem-fraction-static 0.80 \
-        --max-running-requests 128 \
-        --cuda-graph-max-bs-decode 128 \
-        > "\$EVAL_STATE_DIR/policy-\${_port}.log" 2>&1 < /dev/null
-    ) &
-  done
-  for _port in 30091 30092 30093; do
-    local deadline=\$(( SECONDS + 360 ))
-    local ready=0
-    while (( SECONDS < deadline )); do
-      if python3 -I -c "import sys,urllib.request; r=urllib.request.build_opener(urllib.request.ProxyHandler({})).open('http://127.0.0.1:\${_port}/health',timeout=5); sys.exit(0 if r.status==200 else 1)" 2>/dev/null; then
-        echo "[post-eval policy-:\${_port}] healthy"
-        ready=1
-        break
-      fi
-      sleep 3
-    done
-    if (( ready == 0 )); then
-      echo "ERROR: post-eval policy server :\${_port} failed to become healthy within 360s" >&2
-      tail -n 40 "\$EVAL_STATE_DIR/policy-\${_port}.log" >&2 || true
-      stop_post_eval_servers
-      return 1
+  local _port=30091
+
+  # Boot 1 dedicated full-GPU Policy server on FREE_ARR[3] (:30091, mem=0.82, bs=192)
+  # AND 3 dedicated full-GPU Seen user servers on FREE_ARR[0..2] (mem=0.82 each) in parallel.
+  (
+    unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy || true
+    export LD_LIBRARY_PATH="/usr/lib/x86_64-linux-gnu\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
+    export LIBRARY_PATH="\$EVAL_STATE_DIR/cuda-lib:/usr/lib/x86_64-linux-gnu:\$STACK/venv/lib/python3.12/site-packages/nvidia/cu13/lib\${LIBRARY_PATH:+:\$LIBRARY_PATH}"
+    export CUDA_HOME="\$STACK/toolchain-nvcc130/nvidia/cu13"
+    export PATH="\$STACK/venv/bin:\$CUDA_HOME/bin:\$PATH"
+    export NVCC_PREPEND_FLAGS="-Xcompiler -idirafter,\$cu13_inc/cccl -Xcompiler -idirafter,\$cu13_inc"
+    export FLASHINFER_CUBIN_DIR="\$STACK/flashinfer-cubins"
+    export FLASHINFER_WORKSPACE_BASE="\$D/sglang-qwen38-serve/workspace"
+    export CUDA_DEVICE_ORDER=PCI_BUS_ID
+    export CUDA_VISIBLE_DEVICES="\${FREE_ARR[3]}"
+    export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OMP_NUM_THREADS=8
+    exec setsid nohup bash -c 'echo \$\$ > "\$1"; shift; exec "\$@"' _ "\$EVAL_STATE_DIR/policy-\${_port}.pid" \
+      "\$STACK/venv/bin/python" -m sglang.launch_server \
+      --model-path "\$base_model" \
+      --served-model-name colbench-eval-policy \
+      --host 127.0.0.1 \
+      --port "\$_port" \
+      --tp-size 1 \
+      --context-length 16384 \
+      --dtype bfloat16 \
+      --kv-cache-dtype auto \
+      --mem-fraction-static 0.82 \
+      --max-running-requests 192 \
+      --cuda-graph-max-bs-decode 192 \
+      > "\$EVAL_STATE_DIR/policy-\${_port}.log" 2>&1 < /dev/null
+  ) &
+  COLBENCH_WITH_ASYNC_EVAL=0 QWEN38_27B_GPU="\${FREE_ARR[0]}" QWEN38_27B_MEM_FRACTION=0.82 QWEN38_27B_MAX_RUNNING=128 \
+    bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" start qwen38-27b &
+  local pid_u0=\$!
+  COLBENCH_WITH_ASYNC_EVAL=0 QWEN35_4B_GPU="\${FREE_ARR[1]}" QWEN35_4B_MEM_FRACTION=0.82 QWEN35_4B_MAX_RUNNING=128 \
+    bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" start qwen35-4b &
+  local pid_u1=\$!
+  COLBENCH_WITH_ASYNC_EVAL=0 QWEN3_4B_GPU="\${FREE_ARR[2]}" QWEN3_4B_MEM_FRACTION=0.82 QWEN3_4B_MAX_RUNNING=128 \
+    bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" start qwen3-4b &
+  local pid_u2=\$!
+
+  local boot_ok=1
+  wait "\$pid_u0" || boot_ok=0
+  wait "\$pid_u1" || boot_ok=0
+  wait "\$pid_u2" || boot_ok=0
+  if (( boot_ok == 0 )); then
+    echo "ERROR: One or more dedicated Seen user servers failed to boot on FREE_ARR[0..2]" >&2
+    stop_seen_users
+    stop_post_eval_servers
+    return 1
+  fi
+  SEEN_USERS_RUNNING=1
+  COLBENCH_WITH_ASYNC_EVAL=0 bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" smoke all
+
+  local deadline=\$(( SECONDS + 360 ))
+  local ready=0
+  while (( SECONDS < deadline )); do
+    if python3 -I -c "import sys,urllib.request; r=urllib.request.build_opener(urllib.request.ProxyHandler({})).open('http://127.0.0.1:\${_port}/health',timeout=5); sys.exit(0 if r.status==200 else 1)" 2>/dev/null; then
+      echo "[post-eval policy-:\${_port} on GPU \${FREE_ARR[3]}] healthy"
+      ready=1
+      break
     fi
+    sleep 3
   done
-  ensure_seen_users_running
+  if (( ready == 0 )); then
+    echo "ERROR: post-eval policy server :\${_port} failed to become healthy within 360s" >&2
+    tail -n 40 "\$EVAL_STATE_DIR/policy-\${_port}.log" >&2 || true
+    stop_seen_users
+    stop_post_eval_servers
+    return 1
+  fi
+
   local eval_rc=0
   \$REPO/.venv/bin/python -u \$REPO/scripts/colbench/eval_colbench_arm_ckpts_4gpu.py \
     --run-root "\${arm_root}" \
-    --policy-urls "http://127.0.0.1:30091,http://127.0.0.1:30092,http://127.0.0.1:30093" \
+    --policy-urls "http://127.0.0.1:30091" \
     --per-gpu-concurrency "$PER_GPU_EVAL_CONCURRENCY" \
     --wait-final-globalstep "$FINAL_GLOBALSTEP" \
     --best-metric "$EVAL_BEST_METRIC" \
@@ -391,15 +412,15 @@ eval_and_prune_arm() {
     --finalize-staging \
     --prune-recover \
     2>&1 | tee -a "\${arm_root}/launch/post_train_eval_3gpu.log" || eval_rc=\$?
+  stop_seen_users
   if [[ "\$eval_rc" -eq 0 && "$POST_TRAIN_UNSEEN_EVAL" -eq 1 ]]; then
-    echo "=== [Post-Train Stage-2 Unseen Eval (${POST_TRAIN_UNSEEN_POOL}) on best+latest] \${arm_root} ==="
-    stop_seen_users
+    echo "=== [Post-Train Stage-2 Unseen Eval (3-User-GPU Parallel, ${POST_TRAIN_UNSEEN_POOL}) on best+latest] \${arm_root} ==="
     \$REPO/.venv/bin/python -u \$REPO/scripts/colbench/eval_colbench_arm_unseen.py \
       --run-root "\${arm_root}" \
-      --user-gpu "\$COLBENCH_USER_GPU" \
-      --policy-urls "http://127.0.0.1:30091,http://127.0.0.1:30092" \
+      --user-gpus "\${FREE_ARR[0]},\${FREE_ARR[1]},\${FREE_ARR[2]}" \
+      --policy-urls "http://127.0.0.1:30091" \
       --user-pool "$POST_TRAIN_UNSEEN_POOL" \
-      --per-gpu-concurrency "$PER_GPU_EVAL_CONCURRENCY" \
+      --per-gpu-concurrency "$STAGE2_EVAL_CONCURRENCY" \
       2>&1 | tee -a "\${arm_root}/launch/post_train_unseen_eval.log" || eval_rc=\$?
   fi
   stop_post_eval_servers

@@ -9,6 +9,7 @@ import subprocess
 from pathlib import Path
 
 from scripts.colbench.eval_colbench_arm_unseen import (
+    plan_unseen_user_gpu_slots,
     select_best_and_latest_targets,
     write_unseen_summary,
 )
@@ -212,3 +213,23 @@ PY
     subprocess.run(cmd, env=env, check=True)
     st3 = json.loads(rjob_state.read_text())
     assert len(st3["jobs"]) == 2
+
+
+def test_plan_unseen_user_gpu_slots_3gpu_vs_1gpu():
+    unseen5 = (
+        "ministral-3-3b",
+        "gemma-4-e4b",
+        "glm-4.7-flash",
+        "glm-4.6v-flash",
+        "gemma-4-12b",
+    )
+    assert plan_unseen_user_gpu_slots(unseen5, [0]) == {}
+    slots = plan_unseen_user_gpu_slots(unseen5, [0, 1, 2])
+    assert slots[0] == [("glm-4.7-flash", 0.82, 64)]
+    assert [u for u, _, _ in slots[1]] == ["glm-4.6v-flash", "gemma-4-12b"] or [
+        u for u, _, _ in slots[1]
+    ] == ["gemma-4-12b", "glm-4.6v-flash"]
+    assert sorted(u for u, _, _ in slots[2]) == ["gemma-4-e4b", "ministral-3-3b"]
+    # Every GPU's summed mem fraction must stay <= 0.85
+    for items in slots.values():
+        assert sum(m for _, m, _ in items) <= 0.85

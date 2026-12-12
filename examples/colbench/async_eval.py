@@ -298,8 +298,8 @@ def evaluate_seen_users_on_dedicated_server(
                 unit_test_timeout=unit_test_timeout,
                 request_timeout=request_timeout,
             )
-            for u_entry in eval_users
             for idx, task in enumerate(tasks)
+            for u_entry in eval_users
         ]
         for fut in as_completed(futures):
             rec = fut.result()

@@ -180,29 +180,53 @@ export COLBENCH_USER_GPU="\${FREE_ARR[0]}"
 POLICY_GPUS=()
 POLICY_PORTS=()
 POLICY_URLS_LIST=()
-for _idx in \$(seq 1 ${NUM_POLICY_GPUS}); do
-  POLICY_GPUS+=("\${FREE_ARR[\$_idx]}")
-  _port=\$(( 30090 + _idx ))
-  POLICY_PORTS+=("\$_port")
-  POLICY_URLS_LIST+=("http://127.0.0.1:\${_port}")
-done
+USER_GPUS_CSV="\${FREE_ARR[0]}"
+if (( ${NUM_GPUS} >= 4 )); then
+  # 3+1 Fast Eval Layout: 3 dedicated User GPUs + 1 dedicated full-GPU Policy server (bs=192)
+  USER_GPUS_CSV="\${FREE_ARR[0]},\${FREE_ARR[1]},\${FREE_ARR[2]}"
+  POLICY_GPUS+=("\${FREE_ARR[3]}")
+  POLICY_PORTS+=(30091)
+  POLICY_URLS_LIST+=("http://127.0.0.1:30091")
+else
+  for _idx in \$(seq 1 ${NUM_POLICY_GPUS}); do
+    POLICY_GPUS+=("\${FREE_ARR[\$_idx]}")
+    _port=\$(( 30090 + _idx ))
+    POLICY_PORTS+=("\$_port")
+    POLICY_URLS_LIST+=("http://127.0.0.1:\${_port}")
+  done
+fi
 POLICY_URLS_CSV="\$(IFS=','; echo "\${POLICY_URLS_LIST[*]}")"
-echo "=== Selected ${NUM_GPUS} GPUs: user_gpu=\$COLBENCH_USER_GPU policy_gpus=\${POLICY_GPUS[*]} ==="
+echo "=== Selected ${NUM_GPUS} GPUs: user_gpus=\$USER_GPUS_CSV policy_gpus=\${POLICY_GPUS[*]} ==="
 
 if [[ "${UNSEEN_ONLY}" -eq 0 ]]; then
-  echo "=== [1/3] Booting 3 Seen Qwen user simulators on dedicated GPU \$COLBENCH_USER_GPU ==="
-  COLBENCH_WITH_ASYNC_EVAL=0 \
-  COLBENCH_USER_MAX_RUNNING=128 \
-  QWEN38_27B_MEM_FRACTION=0.46 \
-  QWEN3_4B_MEM_FRACTION=0.18 \
-  QWEN35_4B_MEM_FRACTION=0.18 \
-    bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" start all
-  COLBENCH_WITH_ASYNC_EVAL=0 bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" smoke all
+  if (( ${NUM_GPUS} >= 4 )); then
+    echo "=== [1/3] Booting 3 Seen Qwen users on 3 dedicated GPUs (\$USER_GPUS_CSV, mem=0.82 each) in parallel ==="
+    COLBENCH_WITH_ASYNC_EVAL=0 QWEN38_27B_GPU="\${FREE_ARR[0]}" QWEN38_27B_MEM_FRACTION=0.82 QWEN38_27B_MAX_RUNNING=128 \
+      bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" start qwen38-27b &
+    pid_u0=\$!
+    COLBENCH_WITH_ASYNC_EVAL=0 QWEN35_4B_GPU="\${FREE_ARR[1]}" QWEN35_4B_MEM_FRACTION=0.82 QWEN35_4B_MAX_RUNNING=128 \
+      bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" start qwen35-4b &
+    pid_u1=\$!
+    COLBENCH_WITH_ASYNC_EVAL=0 QWEN3_4B_GPU="\${FREE_ARR[2]}" QWEN3_4B_MEM_FRACTION=0.82 QWEN3_4B_MAX_RUNNING=128 \
+      bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" start qwen3-4b &
+    pid_u2=\$!
+    wait "\$pid_u0" && wait "\$pid_u1" && wait "\$pid_u2"
+    COLBENCH_WITH_ASYNC_EVAL=0 bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" smoke all
+  else
+    echo "=== [1/3] Booting 3 Seen Qwen users on GPU \$COLBENCH_USER_GPU (rebalanced 0.48/0.26/0.14) ==="
+    COLBENCH_WITH_ASYNC_EVAL=0 \
+    COLBENCH_USER_MAX_RUNNING=128 \
+    QWEN38_27B_MEM_FRACTION=0.48 \
+    QWEN35_4B_MEM_FRACTION=0.26 \
+    QWEN3_4B_MEM_FRACTION=0.14 \
+      bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" start all
+    COLBENCH_WITH_ASYNC_EVAL=0 bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" smoke all
+  fi
 else
-  echo "=== [1/3] UNSEEN_ONLY=1: skipping Seen-3 user boot; GPU \$COLBENCH_USER_GPU reserved for Unseen users ==="
+  echo "=== [1/3] UNSEEN_ONLY=1: skipping Seen-3 user boot; GPU(s) \$USER_GPUS_CSV reserved for Unseen users ==="
 fi
 
-echo "=== [2/3] Booting ${NUM_POLICY_GPUS} full-GPU Policy SGLang server(s) (\${POLICY_URLS_CSV}) in parallel ==="
+echo "=== [2/3] Booting \${#POLICY_GPUS[@]} full-GPU Policy SGLang server(s) (\${POLICY_URLS_CSV}) ==="
 BASE_MODEL="/root/phai-data/lgx/models/Qwen3-4B-Instruct-2507"
 CU13_INC="\$STACK/venv/lib/python3.12/site-packages/nvidia/cu13/include"
 start_policy_srv() {
@@ -229,9 +253,9 @@ start_policy_srv() {
       --context-length 16384 \
       --dtype bfloat16 \
       --kv-cache-dtype auto \
-      --mem-fraction-static 0.80 \
-      --max-running-requests 128 \
-      --cuda-graph-max-bs-decode 128 \
+      --mem-fraction-static 0.82 \
+      --max-running-requests 192 \
+      --cuda-graph-max-bs-decode 192 \
       > "\$EVAL_STATE_DIR/policy-\${port}.log" 2>&1 < /dev/null
   ) &
 }
@@ -272,17 +296,21 @@ fi
 
 if [[ "${RUN_UNSEEN_EVAL}" -eq 1 ]]; then
   if [[ "${UNSEEN_ONLY}" -eq 0 ]]; then
-    echo "=== [3/3 Stage-2] Stopping Seen-3 users on GPU \$COLBENCH_USER_GPU before Unseen eval ==="
+    echo "=== [3/3 Stage-2] Stopping Seen-3 users on GPU(s) \$USER_GPUS_CSV before Unseen eval ==="
     COLBENCH_WITH_ASYNC_EVAL=0 bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" stop all || true
     sleep 5
   fi
-  echo "=== [3/3 Stage-2] Evaluating best+latest on Unseen pool (${UNSEEN_POOL}) under $RUN_ROOT ==="
+  STAGE2_CONC="$PER_GPU_CONCURRENCY"
+  if (( ${NUM_GPUS} >= 4 && STAGE2_CONC < 192 )); then
+    STAGE2_CONC=192
+  fi
+  echo "=== [3/3 Stage-2] Evaluating best+latest on Unseen pool (${UNSEEN_POOL}) under $RUN_ROOT (user_gpus=\$USER_GPUS_CSV, conc=\$STAGE2_CONC) ==="
   \$REPO/.venv/bin/python -u \$REPO/scripts/colbench/eval_colbench_arm_unseen.py \
     --run-root "$RUN_ROOT" \
-    --user-gpu "\$COLBENCH_USER_GPU" \
+    --user-gpus "\$USER_GPUS_CSV" \
     --policy-urls "\$POLICY_URLS_CSV" \
     --user-pool "$UNSEEN_POOL" \
-    --per-gpu-concurrency "$PER_GPU_CONCURRENCY" \
+    --per-gpu-concurrency "\$STAGE2_CONC" \
     2>&1 | tee -a "$RUN_ROOT/launch/unseen_eval_${NUM_GPUS}gpu.log"
 fi
 EOF
