@@ -94,7 +94,7 @@ CHECKPOINT_KEEP="${CHECKPOINT_KEEP:-2}"
 ONLINE_EVAL_ENABLED="${ONLINE_EVAL_ENABLED:-0}"
 POST_TRAIN_EVAL_PRUNE="${POST_TRAIN_EVAL_PRUNE:-1}"
 EVAL_BEST_METRIC="${EVAL_BEST_METRIC:-eval/reward_mean}"
-PER_GPU_EVAL_CONCURRENCY="${PER_GPU_EVAL_CONCURRENCY:-48}"
+PER_GPU_EVAL_CONCURRENCY="${PER_GPU_EVAL_CONCURRENCY:-64}"
 MIN_FREE_GIB="${MIN_FREE_GIB:-45}"
 BETWEEN_ARM_MIN_FREE_GIB="${BETWEEN_ARM_MIN_FREE_GIB:-140}"
 FINAL_GLOBALSTEP="$(( TRAIN_STEPS - 1 ))"
@@ -339,8 +339,8 @@ eval_and_prune_arm() {
         --dtype bfloat16 \
         --kv-cache-dtype auto \
         --mem-fraction-static 0.80 \
-        --max-running-requests 96 \
-        --cuda-graph-max-bs-decode 96 \
+        --max-running-requests 128 \
+        --cuda-graph-max-bs-decode 128 \
         > "\$EVAL_STATE_DIR/policy-\${_port}.log" 2>&1 < /dev/null
     ) &
   done

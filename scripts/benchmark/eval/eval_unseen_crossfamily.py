@@ -547,18 +547,31 @@ def _build_2gpu_user_plans(
                 "policy_mem": 0.80,
                 "policy_bs": 96,
             }
+        elif u == "glm-4.7-flash":
+            # GLM-4.7-Flash weights (~57 GiB BF16) + 27B-FP8 judge (~57 GiB) cannot
+            # share one GPU with adequate KV cache; put the judge on policy_gpu
+            # alongside the small 4B policy (8 GiB weights) so both GPUs have large
+            # KV headroom.
+            plans[u] = {
+                "user_mem": 0.78,
+                "user_bs": 48,
+                "user_ctx": 65536,
+                "judge_mem": 0.40,
+                "judge_bs": 24,
+                "judge_ctx": 32768,
+                "judge_on_policy_gpu": True,
+                "policy_mem": 0.50,
+                "policy_bs": 64,
+            }
         else:
             plans[u] = {
-                "user_mem": 0.48
-                if u == "glm-4.7-flash"
-                else (0.44 if u == "qwen38-27b" else 0.42),
+                "user_mem": 0.44 if u == "qwen38-27b" else 0.42,
                 "user_bs": 32 if heavy else 64,
                 "user_ctx": 65536 if not heavy else 32768,
-                "judge_mem": 0.38
-                if u == "glm-4.7-flash"
-                else (0.42 if u == "qwen38-27b" else 0.44),
-                "judge_bs": 16 if u == "glm-4.7-flash" else 24,
-                "judge_ctx": 32768 if u == "glm-4.7-flash" else 65536,
+                "judge_mem": 0.42 if u == "qwen38-27b" else 0.44,
+                "judge_bs": 24,
+                "judge_ctx": 65536,
+                "judge_on_policy_gpu": False,
                 "policy_mem": 0.80,
                 "policy_bs": 96,
             }
@@ -1583,17 +1596,22 @@ def main() -> None:
                 try:
                     if layout["judge_slot"]:
                         js = layout["judge_slot"]
+                        judge_gpu = (
+                            pol_gpu if uplan.get("judge_on_policy_gpu") else user_gpu
+                        )
                         j_proc, _, _ = ev.start_extra_27b_server(
-                            gpu_id=user_gpu,
+                            gpu_id=judge_gpu,
                             port=js["port"],
-                            log_path=logs_dir / f"judge_27b_fp8_{u}_gpu{user_gpu}.log",
+                            log_path=logs_dir / f"judge_27b_fp8_{u}_gpu{judge_gpu}.log",
                             max_bs=uplan["judge_bs"],
                             mem_fraction=uplan["judge_mem"],
                             context_length=uplan["judge_ctx"],
                             use_nextn=False,
                         )
                     u_spec_launch = dict(user_specs[u])
-                    if layout["judge_slot"] is not None:
+                    if layout["judge_slot"] is not None and not uplan.get(
+                        "judge_on_policy_gpu"
+                    ):
                         # Avoid NEXTN draft graph overhead when sharing GPU 0 with local FP8 judge
                         u_spec_launch["use_nextn"] = False
                     u_proc = start_user_sglang_server(

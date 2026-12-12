@@ -22,7 +22,7 @@ PRIORITY="${PRIORITY:-5}"
 NODE_TAG="${NODE_TAG:-}"
 NUM_GPUS="${NUM_GPUS:-4}"
 WAIT_FINAL_GLOBALSTEP="${WAIT_FINAL_GLOBALSTEP:-159}"
-PER_GPU_CONCURRENCY="${PER_GPU_CONCURRENCY:-48}"
+PER_GPU_CONCURRENCY="${PER_GPU_CONCURRENCY:-64}"
 BEST_METRIC="${BEST_METRIC:-eval/reward_mean}"
 PRUNE_NON_BEST_LATEST="${PRUNE_NON_BEST_LATEST:-1}"
 
@@ -210,8 +210,8 @@ start_policy_srv() {
       --dtype bfloat16 \
       --kv-cache-dtype auto \
       --mem-fraction-static 0.80 \
-      --max-running-requests 96 \
-      --cuda-graph-max-bs-decode 96 \
+      --max-running-requests 128 \
+      --cuda-graph-max-bs-decode 128 \
       > "\$EVAL_STATE_DIR/policy-\${port}.log" 2>&1 < /dev/null
   ) &
 }
