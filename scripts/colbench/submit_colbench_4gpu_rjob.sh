@@ -92,6 +92,9 @@ CHECKPOINT_EVERY="${CHECKPOINT_EVERY:-10}"
 EVAL_EVERY="${EVAL_EVERY:-20}"
 CHECKPOINT_KEEP="${CHECKPOINT_KEEP:-2}"
 ONLINE_EVAL_ENABLED="${ONLINE_EVAL_ENABLED:-0}"
+POST_TRAIN_EVAL_PRUNE="${POST_TRAIN_EVAL_PRUNE:-1}"
+EVAL_BEST_METRIC="${EVAL_BEST_METRIC:-eval/reward_mean}"
+PER_GPU_EVAL_CONCURRENCY="${PER_GPU_EVAL_CONCURRENCY:-48}"
 MIN_FREE_GIB="${MIN_FREE_GIB:-45}"
 BETWEEN_ARM_MIN_FREE_GIB="${BETWEEN_ARM_MIN_FREE_GIB:-140}"
 FINAL_GLOBALSTEP="$(( TRAIN_STEPS - 1 ))"
@@ -184,11 +187,37 @@ export AREAL_PORT_RANGE=10000:29999
 export PYTHONPATH=\$REPO
 export SGLANG_GATEWAY_PY=/root/phai-dev/bin/sglang-serve/gateway.py
 export SGLANG_API_KEY_FILE=/root/phai-dev/home/.config/phai-keys/sglang-gateway.key
+if [[ -f "\$SGLANG_API_KEY_FILE" ]]; then
+  export TAU2_LOCAL_USER_API_KEY="\$(tr -d '[:space:]' < "\$SGLANG_API_KEY_FILE")"
+fi
 cd \$REPO
 
+STACK="/root/phai-data/zjy/sglang-qwen38"
+EVAL_STATE_DIR="\$D/sglang-local-users/run/\$(hostname -s)/post-train-eval-\$\$"
 CLAIM_FILE="/dev/shm/colbench-gpu-claim-\$(hostname -s)-\$\$"
+stop_post_eval_servers() {
+  local _pids=()
+  for port in 30091 30092 30093; do
+    pf="\$EVAL_STATE_DIR/policy-\${port}.pid"
+    if [[ -f "\$pf" ]]; then
+      pid="\$(cat "\$pf" 2>/dev/null || true)"
+      if [[ -n "\$pid" ]]; then
+        kill -TERM -- "-\${pid}" 2>/dev/null || kill -TERM "\$pid" 2>/dev/null || true
+        _pids+=("\$pid")
+      fi
+      rm -f "\$pf"
+    fi
+  done
+  if (( \${#_pids[@]} > 0 )); then
+    sleep 5
+    for pid in "\${_pids[@]}"; do
+      kill -KILL -- "-\${pid}" 2>/dev/null || kill -KILL "\$pid" 2>/dev/null || true
+    done
+  fi
+}
 cleanup_users() {
   rm -f "\$CLAIM_FILE" || true
+  stop_post_eval_servers
   COLBENCH_WITH_ASYNC_EVAL="${ONLINE_EVAL_ENABLED}" bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" stop all || true
 }
 trap cleanup_users EXIT INT TERM
@@ -274,6 +303,86 @@ wait_for_gpfs_headroom() {
   done
 }
 
+eval_and_prune_arm() {
+  local arm_root="\$1"
+  if [[ "$POST_TRAIN_EVAL_PRUNE" -ne 1 ]]; then
+    return 0
+  fi
+  echo "=== [Post-Train 3-GPU Seen-3 Eval + Prune to Best/Latest] \${arm_root} ==="
+  mkdir -p "\$EVAL_STATE_DIR/cuda-lib" "\$D/sglang-qwen38-serve/workspace" "\${arm_root}/launch"
+  ln -sfn "\$STACK/venv/lib/python3.12/site-packages/nvidia/cu13/lib/libcudart.so.13" "\$EVAL_STATE_DIR/cuda-lib/libcudart.so"
+  local base_model="/root/phai-data/lgx/models/Qwen3-4B-Instruct-2507"
+  local cu13_inc="\$STACK/venv/lib/python3.12/site-packages/nvidia/cu13/include"
+  local _g_idx _port
+  for _g_idx in 1 2 3; do
+    _port=\$(( 30090 + _g_idx ))
+    (
+      unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy || true
+      export LD_LIBRARY_PATH="/usr/lib/x86_64-linux-gnu\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
+      export LIBRARY_PATH="\$EVAL_STATE_DIR/cuda-lib:/usr/lib/x86_64-linux-gnu:\$STACK/venv/lib/python3.12/site-packages/nvidia/cu13/lib\${LIBRARY_PATH:+:\$LIBRARY_PATH}"
+      export CUDA_HOME="\$STACK/toolchain-nvcc130/nvidia/cu13"
+      export PATH="\$STACK/venv/bin:\$CUDA_HOME/bin:\$PATH"
+      export NVCC_PREPEND_FLAGS="-Xcompiler -idirafter,\$cu13_inc/cccl -Xcompiler -idirafter,\$cu13_inc"
+      export FLASHINFER_CUBIN_DIR="\$STACK/flashinfer-cubins"
+      export FLASHINFER_WORKSPACE_BASE="\$D/sglang-qwen38-serve/workspace"
+      export CUDA_DEVICE_ORDER=PCI_BUS_ID
+      export CUDA_VISIBLE_DEVICES="\${FREE_ARR[\$_g_idx]}"
+      export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OMP_NUM_THREADS=8
+      exec setsid nohup bash -c 'echo \$\$ > "\$1"; shift; exec "\$@"' _ "\$EVAL_STATE_DIR/policy-\${_port}.pid" \
+        "\$STACK/venv/bin/python" -m sglang.launch_server \
+        --model-path "\$base_model" \
+        --served-model-name colbench-eval-policy \
+        --host 127.0.0.1 \
+        --port "\$_port" \
+        --tp-size 1 \
+        --context-length 16384 \
+        --dtype bfloat16 \
+        --kv-cache-dtype auto \
+        --mem-fraction-static 0.80 \
+        --max-running-requests 96 \
+        --cuda-graph-max-bs-decode 96 \
+        > "\$EVAL_STATE_DIR/policy-\${_port}.log" 2>&1 < /dev/null
+    ) &
+  done
+  for _port in 30091 30092 30093; do
+    local deadline=\$(( SECONDS + 360 ))
+    local ready=0
+    while (( SECONDS < deadline )); do
+      if python3 -I -c "import sys,urllib.request; r=urllib.request.build_opener(urllib.request.ProxyHandler({})).open('http://127.0.0.1:\${_port}/health',timeout=5); sys.exit(0 if r.status==200 else 1)" 2>/dev/null; then
+        echo "[post-eval policy-:\${_port}] healthy"
+        ready=1
+        break
+      fi
+      sleep 3
+    done
+    if (( ready == 0 )); then
+      echo "ERROR: post-eval policy server :\${_port} failed to become healthy within 360s" >&2
+      tail -n 40 "\$EVAL_STATE_DIR/policy-\${_port}.log" >&2 || true
+      stop_post_eval_servers
+      return 1
+    fi
+  done
+  local eval_rc=0
+  \$REPO/.venv/bin/python -u \$REPO/scripts/colbench/eval_colbench_arm_ckpts_4gpu.py \
+    --run-root "\${arm_root}" \
+    --policy-urls "http://127.0.0.1:30091,http://127.0.0.1:30092,http://127.0.0.1:30093" \
+    --per-gpu-concurrency "$PER_GPU_EVAL_CONCURRENCY" \
+    --wait-final-globalstep "$FINAL_GLOBALSTEP" \
+    --best-metric "$EVAL_BEST_METRIC" \
+    --prune-non-best-latest \
+    --finalize-staging \
+    --prune-recover \
+    2>&1 | tee -a "\${arm_root}/launch/post_train_eval_3gpu.log" || eval_rc=\$?
+  stop_post_eval_servers
+  sleep 5
+  return "\$eval_rc"
+}
+
+TRAIN_STAGE_TO_GDRIVE=1
+if [[ "$POST_TRAIN_EVAL_PRUNE" -eq 1 && "$ONLINE_EVAL_ENABLED" -eq 0 ]]; then
+  TRAIN_STAGE_TO_GDRIVE=0
+fi
+
 COMMON_ENV=(
   CUDA_DEVICE_ORDER=PCI_BUS_ID
   COLBENCH_PPO_ARTIFACT_ROOT="\$D/ppo-runs"
@@ -297,7 +406,7 @@ COMMON_ENV=(
   ARM_UABAL="$ARM_UABAL"
   ARM_UAEMA="$ARM_UAEMA"
   ARM_3USER="$ARM_3USER"
-  STAGE_TO_GDRIVE=1
+  STAGE_TO_GDRIVE="\$TRAIN_STAGE_TO_GDRIVE"
 )
 if [[ "$ONLINE_EVAL_ENABLED" -eq 1 ]]; then
   COMMON_ENV+=(COLBENCH_ASYNC_EVAL_URL=http://127.0.0.1:30090)
@@ -320,11 +429,13 @@ if [[ "$RUN_1USER_WHITEN" -eq 1 ]]; then
   (
     flock -n 9 || { echo "ERROR: Lock held for $ARM_1USER" >&2; exit 1; }
     if find "\$STUDY_ROOT/$ARM_1USER/checkpoints" -type d -name "*globalstep${FINAL_GLOBALSTEP}" 2>/dev/null | grep -q .; then
-      echo "=== SKIP $ARM_1USER (globalstep${FINAL_GLOBALSTEP} already complete) ==="
+      echo "=== SKIP training $ARM_1USER (globalstep${FINAL_GLOBALSTEP} already complete) ==="
     else
-      echo "=== Arm 1 (1user_whiten): $ARM_1USER (${TRAIN_STEPS} steps + GPU0 async 3-user eval) ==="
+      wait_for_gpfs_headroom "$BETWEEN_ARM_MIN_FREE_GIB"
+      echo "=== Arm 1 (1user_whiten): $ARM_1USER (${TRAIN_STEPS} steps, online_eval=$ONLINE_EVAL_ENABLED) ==="
       env "\${COMMON_ENV[@]}" bash "\$REPO/scripts/colbench/run_colbench_ppo.sh" 1user_whiten formal
     fi
+    eval_and_prune_arm "\$STUDY_ROOT/$ARM_1USER"
   ) 9>"\$STUDY_ROOT/.lock-${ARM_1USER}"
 fi
 
@@ -332,12 +443,13 @@ if [[ "$RUN_UACRITIC_EMALEN" -eq 1 ]]; then
   (
     flock -n 9 || { echo "ERROR: Lock held for $ARM_UAEMA" >&2; exit 1; }
     if find "\$STUDY_ROOT/$ARM_UAEMA/checkpoints" -type d -name "*globalstep${FINAL_GLOBALSTEP}" 2>/dev/null | grep -q .; then
-      echo "=== SKIP $ARM_UAEMA (globalstep${FINAL_GLOBALSTEP} already complete) ==="
+      echo "=== SKIP training $ARM_UAEMA (globalstep${FINAL_GLOBALSTEP} already complete) ==="
     else
       wait_for_gpfs_headroom "$BETWEEN_ARM_MIN_FREE_GIB"
       echo "=== Arm 2 (UA-PPO user_ema_len): $ARM_UAEMA (${TRAIN_STEPS} steps, online_eval=$ONLINE_EVAL_ENABLED) ==="
       env "\${COMMON_ENV[@]}" bash "\$REPO/scripts/colbench/run_colbench_ppo.sh" uacritic_emalen formal
     fi
+    eval_and_prune_arm "\$STUDY_ROOT/$ARM_UAEMA"
   ) 9>"\$STUDY_ROOT/.lock-${ARM_UAEMA}"
 fi
 
@@ -345,12 +457,13 @@ if [[ "$RUN_UACRITIC_USERSEQ" -eq 1 ]]; then
   (
     flock -n 9 || { echo "ERROR: Lock held for $ARM_UASEQ" >&2; exit 1; }
     if find "\$STUDY_ROOT/$ARM_UASEQ/checkpoints" -type d -name "*globalstep${FINAL_GLOBALSTEP}" 2>/dev/null | grep -q .; then
-      echo "=== SKIP $ARM_UASEQ (globalstep${FINAL_GLOBALSTEP} already complete) ==="
+      echo "=== SKIP training $ARM_UASEQ (globalstep${FINAL_GLOBALSTEP} already complete) ==="
     else
       wait_for_gpfs_headroom "$BETWEEN_ARM_MIN_FREE_GIB"
       echo "=== Arm 3 (UA-PPO user_seq128): $ARM_UASEQ (${TRAIN_STEPS} steps, online_eval=$ONLINE_EVAL_ENABLED) ==="
       env "\${COMMON_ENV[@]}" bash "\$REPO/scripts/colbench/run_colbench_ppo.sh" uacritic_userseq128 formal
     fi
+    eval_and_prune_arm "\$STUDY_ROOT/$ARM_UASEQ"
   ) 9>"\$STUDY_ROOT/.lock-${ARM_UASEQ}"
 fi
 
@@ -358,12 +471,13 @@ if [[ "$RUN_UACRITIC_BAL" -eq 1 ]]; then
   (
     flock -n 9 || { echo "ERROR: Lock held for $ARM_UABAL" >&2; exit 1; }
     if find "\$STUDY_ROOT/$ARM_UABAL/checkpoints" -type d -name "*globalstep${FINAL_GLOBALSTEP}" 2>/dev/null | grep -q .; then
-      echo "=== SKIP $ARM_UABAL (globalstep${FINAL_GLOBALSTEP} already complete) ==="
+      echo "=== SKIP training $ARM_UABAL (globalstep${FINAL_GLOBALSTEP} already complete) ==="
     else
       wait_for_gpfs_headroom "$BETWEEN_ARM_MIN_FREE_GIB"
       echo "=== Arm 4 (UA-PPO user_bal): $ARM_UABAL (${TRAIN_STEPS} steps, online_eval=$ONLINE_EVAL_ENABLED) ==="
       env "\${COMMON_ENV[@]}" bash "\$REPO/scripts/colbench/run_colbench_ppo.sh" uacritic_bal formal
     fi
+    eval_and_prune_arm "\$STUDY_ROOT/$ARM_UABAL"
   ) 9>"\$STUDY_ROOT/.lock-${ARM_UABAL}"
 fi
 
@@ -371,11 +485,13 @@ if [[ "$RUN_3USER_WHITEN" -eq 1 ]]; then
   (
     flock -n 9 || { echo "ERROR: Lock held for $ARM_3USER" >&2; exit 1; }
     if find "\$STUDY_ROOT/$ARM_3USER/checkpoints" -type d -name "*globalstep${FINAL_GLOBALSTEP}" 2>/dev/null | grep -q .; then
-      echo "=== SKIP $ARM_3USER (globalstep${FINAL_GLOBALSTEP} already complete) ==="
+      echo "=== SKIP training $ARM_3USER (globalstep${FINAL_GLOBALSTEP} already complete) ==="
     else
-      echo "=== Arm 3 (3user_whiten): $ARM_3USER (${TRAIN_STEPS} steps + GPU0 async 3-user eval) ==="
+      wait_for_gpfs_headroom "$BETWEEN_ARM_MIN_FREE_GIB"
+      echo "=== Arm 3 (3user_whiten): $ARM_3USER (${TRAIN_STEPS} steps, online_eval=$ONLINE_EVAL_ENABLED) ==="
       env "\${COMMON_ENV[@]}" bash "\$REPO/scripts/colbench/run_colbench_ppo.sh" 3user_whiten formal
     fi
+    eval_and_prune_arm "\$STUDY_ROOT/$ARM_3USER"
   ) 9>"\$STUDY_ROOT/.lock-${ARM_3USER}"
 fi
 

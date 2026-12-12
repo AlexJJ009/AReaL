@@ -213,7 +213,9 @@ def resolve_run_eval_settings(run_root: Path) -> dict[str, Any]:
     return defaults
 
 
-def write_curve_summary(run_root: Path) -> dict[str, Any]:
+def write_curve_summary(
+    run_root: Path, *, best_metric: str = "eval/reward_mean"
+) -> dict[str, Any]:
     ev_dir = run_root / "evidence" / "online-eval"
     records: list[dict[str, Any]] = []
     if ev_dir.is_dir():
@@ -229,7 +231,7 @@ def write_curve_summary(run_root: Path) -> dict[str, Any]:
     best_rec: dict[str, Any] | None = None
     best_score = -1.0
     for rec in records:
-        score = float((rec.get("metrics") or {}).get("eval/reward_mean", -1.0))
+        score = float((rec.get("metrics") or {}).get(best_metric, -1.0))
         if best_rec is None or score >= best_score:
             best_score = score
             best_rec = rec
@@ -334,6 +336,38 @@ def write_curve_summary(run_root: Path) -> dict[str, Any]:
     return summary
 
 
+def prune_non_best_latest_checkpoints(
+    run_root: Path, summary: dict[str, Any]
+) -> list[str]:
+    """Delete all step checkpoints except 3-Seen-user macro best and latest (both Actor & Critic)."""
+    keep_names: set[str] = set()
+    for key in ("best_checkpoint", "latest_checkpoint"):
+        item = summary.get(key)
+        if isinstance(item, dict) and item.get("checkpoint_name"):
+            keep_names.add(str(item["checkpoint_name"]))
+    if not keep_names:
+        return []
+    ckpt_root = run_root / "checkpoints"
+    if not ckpt_root.is_dir():
+        return []
+    removed: list[str] = []
+    for engine_dir in sorted(ckpt_root.rglob("*")):
+        if not engine_dir.is_dir() or engine_dir.name not in ("default", "critic"):
+            continue
+        for child in sorted(engine_dir.iterdir()):
+            if not child.is_dir() or parse_ckpt_dirname(child.name) is None:
+                continue
+            if child.name in keep_names:
+                continue
+            shutil.rmtree(child, ignore_errors=True)
+            removed.append(f"{engine_dir.name}/{child.name}")
+            print(
+                f"[4GPU-CkptEval] Pruned non-best/latest checkpoint: {child}",
+                flush=True,
+            )
+    return removed
+
+
 def evaluate_all_checkpoints(
     *,
     run_root: Path,
@@ -344,8 +378,10 @@ def evaluate_all_checkpoints(
     poll_interval_sec: float = 15.0,
     test_file_override: str | None = None,
     num_eval_tasks_override: int | None = None,
+    best_metric: str = "eval/reward_mean",
     sweeper_script: Path | None = None,
     finalize_staging: bool = False,
+    prune_non_best_latest: bool = False,
     prune_recover: bool = False,
 ) -> dict[str, Any]:
     if not policy_urls:
@@ -458,9 +494,12 @@ def evaluate_all_checkpoints(
                 break
 
             if active_futures:
-                for fut in as_completed(active_futures, timeout=poll_interval_sec):
-                    fut.result()
-                    break
+                try:
+                    for fut in as_completed(active_futures, timeout=poll_interval_sec):
+                        fut.result()
+                        break
+                except TimeoutError:
+                    pass
             else:
                 print(
                     f"[4GPU-CkptEval] Waiting for globalstep{wait_final_globalstep} under {run_root}...",
@@ -468,7 +507,10 @@ def evaluate_all_checkpoints(
                 )
                 time.sleep(poll_interval_sec)
 
-    summary = write_curve_summary(run_root)
+    summary = write_curve_summary(run_root, best_metric=best_metric)
+
+    if prune_non_best_latest:
+        prune_non_best_latest_checkpoints(run_root, summary)
 
     if finalize_staging and sweeper_script and sweeper_script.is_file():
         ppo_runs_root = run_root.parent.parent
@@ -478,7 +520,7 @@ def evaluate_all_checkpoints(
             "STAGING_ROOT": str(ppo_runs_root / "_gdrive_staging"),
             "CHECKPOINT_KEEP": os.environ.get("CHECKPOINT_KEEP", "2"),
             "CHECKPOINT_KEEP_MODE": "best_latest",
-            "BEST_METRIC": "eval/reward_mean",
+            "BEST_METRIC": best_metric,
             "REQUIRE_EVAL_EVIDENCE": "1",
         }
         subprocess.run(
@@ -517,7 +559,17 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--poll-interval-sec", type=float, default=15.0)
     parser.add_argument("--test-file", default=None)
     parser.add_argument("--num-eval-tasks", type=int, default=None)
+    parser.add_argument(
+        "--best-metric",
+        default="eval/reward_mean",
+        help="3-Seen-user macro metric used to pick best checkpoint (default: eval/reward_mean).",
+    )
     parser.add_argument("--finalize-staging", action="store_true")
+    parser.add_argument(
+        "--prune-non-best-latest",
+        action="store_true",
+        help="Delete all step checkpoints except 3-Seen-user best and latest before finalizing Drive backup.",
+    )
     parser.add_argument("--prune-recover", action="store_true")
     args = parser.parse_args(argv)
 
@@ -534,8 +586,10 @@ def main(argv: list[str] | None = None) -> None:
         poll_interval_sec=args.poll_interval_sec,
         test_file_override=args.test_file,
         num_eval_tasks_override=args.num_eval_tasks,
+        best_metric=args.best_metric,
         sweeper_script=sweeper,
         finalize_staging=args.finalize_staging,
+        prune_non_best_latest=args.prune_non_best_latest,
         prune_recover=args.prune_recover,
     )
     print(

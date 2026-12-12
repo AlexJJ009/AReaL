@@ -117,6 +117,7 @@ def _write_eval_json(ev_dir: Path, gs: int, cname: str, score: float) -> None:
         json.dumps(
             {
                 "status": "completed",
+                "online_eval_ran": True,
                 "global_step": gs,
                 "step_num": gs + 1,
                 "checkpoint_name": cname,
@@ -396,3 +397,101 @@ def test_asymmetric_critic_first_offload_and_actor_eval_hold(tmp_path: Path):
     assert (critic_dir / f".ARCHIVED_{c20}.txt").is_file()
     assert (critic_dir / f".ARCHIVED_{c40}.txt").is_file()
     assert (default_dir / c20).is_dir() and (default_dir / c40).is_dir()
+
+
+def test_prune_non_best_latest_keeps_only_seen3_best_and_latest(tmp_path: Path):
+    """Post-eval pruning deletes non-best/latest steps and only queues best+latest to Drive."""
+    from scripts.colbench.eval_colbench_arm_ckpts_4gpu import (
+        prune_non_best_latest_checkpoints,
+        write_curve_summary,
+    )
+
+    study = "colbench-user-aware-ppo"
+    arm = "colbench-m1-uacritic-emalen-w20mem"
+    run_root = tmp_path / study / arm
+    default_dir = run_root / "checkpoints" / "root" / study / arm / "default"
+    critic_dir = run_root / "checkpoints" / "root" / study / arm / "critic"
+    ev_dir = run_root / "evidence" / "online-eval"
+
+    c20 = "epoch0epochstep19globalstep19"
+    c40 = "epoch0epochstep39globalstep39"  # BEST by 3-Seen macro (0.68)
+    c60 = "epoch0epochstep59globalstep59"
+    c80 = "epoch0epochstep79globalstep79"  # LATEST (0.62)
+    for role_dir, tag in ((default_dir, "actor"), (critic_dir, "critic")):
+        for cname in (c20, c40, c60, c80):
+            _make_ckpt(role_dir, cname, f"{tag}-{cname}")
+
+    _write_eval_json(ev_dir, 19, c20, 0.55)
+    _write_eval_json(ev_dir, 39, c40, 0.68)
+    _write_eval_json(ev_dir, 59, c60, 0.61)
+    _write_eval_json(ev_dir, 79, c80, 0.62)
+
+    summary = write_curve_summary(run_root, best_metric="eval/reward_mean")
+    assert summary["best_checkpoint"]["checkpoint_name"] == c40
+    assert summary["latest_checkpoint"]["checkpoint_name"] == c80
+
+    removed = prune_non_best_latest_checkpoints(run_root, summary)
+    assert sorted(removed) == sorted(
+        [f"default/{c20}", f"default/{c60}", f"critic/{c20}", f"critic/{c60}"]
+    )
+    for role_dir in (default_dir, critic_dir):
+        assert not (role_dir / c20).exists()
+        assert not (role_dir / c60).exists()
+        assert (role_dir / c40).is_dir()
+        assert (role_dir / c80).is_dir()
+
+
+def test_evaluate_all_checkpoints_survives_poll_timeout_and_prunes(
+    tmp_path: Path, monkeypatch
+):
+    """evaluate_all_checkpoints must not crash when a worker runs longer than poll_interval_sec."""
+    import time
+
+    from scripts.colbench import eval_colbench_arm_ckpts_4gpu as mod
+
+    study = "colbench-user-aware-ppo"
+    arm = "colbench-m1-uacritic-bal-w20mem"
+    run_root = tmp_path / study / arm
+    default_dir = run_root / "checkpoints" / "root" / study / arm / "default"
+    critic_dir = run_root / "checkpoints" / "root" / study / arm / "critic"
+
+    c20 = "epoch0epochstep19globalstep19"
+    c40 = "epoch0epochstep39globalstep39"
+    c60 = "epoch0epochstep59globalstep59"
+    for role_dir, tag in ((default_dir, "actor"), (critic_dir, "critic")):
+        for cname in (c20, c40, c60):
+            _make_ckpt(role_dir, cname, f"{tag}-{cname}")
+
+    scores = {c20: 0.50, c40: 0.72, c60: 0.65}
+
+    monkeypatch.setattr(mod, "load_colbench_jsonl", lambda *a, **k: ([{"id": 0}], {}))
+
+    def _fake_eval(**kwargs):
+        time.sleep(0.08)  # > poll_interval_sec=0.02 -> exercises TimeoutError catch
+        cname = Path(kwargs["checkpoint_path"]).name
+        s = scores[cname]
+        return {
+            "wall_sec": 0.08,
+            "metrics": {
+                "eval/reward_mean": s,
+                "eval/pass_frac": s,
+                "eval/strict_pass": s - 0.1,
+            },
+        }
+
+    monkeypatch.setattr(mod, "evaluate_seen_users_on_dedicated_server", _fake_eval)
+
+    summary = mod.evaluate_all_checkpoints(
+        run_root=run_root,
+        policy_urls=["http://127.0.0.1:30091"],
+        wait_final_globalstep=59,
+        poll_interval_sec=0.02,
+        best_metric="eval/reward_mean",
+        prune_non_best_latest=True,
+    )
+    assert summary["best_checkpoint"]["checkpoint_name"] == c40
+    assert summary["latest_checkpoint"]["checkpoint_name"] == c60
+    assert not (default_dir / c20).exists()
+    assert not (critic_dir / c20).exists()
+    assert (default_dir / c40).is_dir() and (default_dir / c60).is_dir()
+    assert (critic_dir / c40).is_dir() and (critic_dir / c60).is_dir()

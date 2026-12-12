@@ -23,6 +23,8 @@ NODE_TAG="${NODE_TAG:-}"
 NUM_GPUS="${NUM_GPUS:-4}"
 WAIT_FINAL_GLOBALSTEP="${WAIT_FINAL_GLOBALSTEP:-159}"
 PER_GPU_CONCURRENCY="${PER_GPU_CONCURRENCY:-48}"
+BEST_METRIC="${BEST_METRIC:-eval/reward_mean}"
+PRUNE_NON_BEST_LATEST="${PRUNE_NON_BEST_LATEST:-1}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -231,11 +233,17 @@ rm -f "\$CLAIM_FILE" || true
 
 echo "=== [3/3] Evaluating all checkpoints under $RUN_ROOT across ${NUM_POLICY_GPUS} full-GPU policy server(s) ==="
 mkdir -p "$RUN_ROOT/launch"
+PRUNE_FLAG=()
+if [[ "${PRUNE_NON_BEST_LATEST}" -eq 1 ]]; then
+  PRUNE_FLAG+=(--prune-non-best-latest)
+fi
 \$REPO/.venv/bin/python -u \$REPO/scripts/colbench/eval_colbench_arm_ckpts_4gpu.py \
   --run-root "$RUN_ROOT" \
   --policy-urls "\$POLICY_URLS_CSV" \
   --per-gpu-concurrency "$PER_GPU_CONCURRENCY" \
   --wait-final-globalstep "$WAIT_FINAL_GLOBALSTEP" \
+  --best-metric "$BEST_METRIC" \
+  \${PRUNE_FLAG[@]+"\${PRUNE_FLAG[@]}"} \
   --finalize-staging \
   --prune-recover \
   2>&1 | tee -a "$RUN_ROOT/launch/ckpt_eval_${NUM_GPUS}gpu.log"
