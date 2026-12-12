@@ -381,14 +381,14 @@ SWEEPER_CRITIC_FINALIZE_KEEP="${CRITIC_FINALIZE_KEEP:-${SWEEPER_CRITIC_KEEP}}"
 if [[ "${PRESET}" == "warmup" ]]; then
   SWEEPER_REQUIRE_EVAL="0"
 elif [[ "${ONLINE_EVAL_ENABLED}" == "0" ]]; then
-  # Offline-eval-only mode: keep Actors on GPFS until offline eval writes evidence,
-  # while offloading Critic checkpoints immediately as newer steps arrive (and all
-  # Critics on finalize) since offline eval only loads Actor weights.
+  # Offline-eval + prune-to-best+latest mode: hold both Actor and Critic checkpoints
+  # on GPFS during training so Drive upload is deferred until offline Seen-3 eval
+  # deletes non-best/latest steps and only backs up best + latest (~31 GiB/arm).
   SWEEPER_REQUIRE_EVAL="1"
-  SWEEPER_ACTOR_REQUIRE_EVAL="1"
-  SWEEPER_CRITIC_REQUIRE_EVAL="0"
-  SWEEPER_CRITIC_KEEP="${CRITIC_CHECKPOINT_KEEP:-1}"
-  SWEEPER_CRITIC_FINALIZE_KEEP="${CRITIC_FINALIZE_KEEP:-0}"
+  SWEEPER_ACTOR_REQUIRE_EVAL="${ACTOR_REQUIRE_EVAL_EVIDENCE:-1}"
+  SWEEPER_CRITIC_REQUIRE_EVAL="${CRITIC_REQUIRE_EVAL_EVIDENCE:-1}"
+  SWEEPER_CRITIC_KEEP="${CRITIC_CHECKPOINT_KEEP:-${CHECKPOINT_KEEP}}"
+  SWEEPER_CRITIC_FINALIZE_KEEP="${CRITIC_FINALIZE_KEEP:-${CHECKPOINT_KEEP}}"
 fi
 
 stop_sweeper() {
