@@ -99,6 +99,7 @@ CHECKPOINT_KEEP="${CHECKPOINT_KEEP:-2}"
 CHECKPOINT_KEEP_MODE="${CHECKPOINT_KEEP_MODE:-best_latest}"
 BEST_METRIC="${BEST_METRIC:-eval/reward_mean}"
 STAGE_TO_GDRIVE="${STAGE_TO_GDRIVE:-1}"
+ONLINE_EVAL_ENABLED="${ONLINE_EVAL_ENABLED:-1}"
 
 WARMUP_ARM="${WARMUP_ARM:-warmup-uacritic-3user-colbench-s${WARMUP_STEPS}}"
 ARM_1USER="${ARM_1USER:-colbench-base-1user-27b-whiten}"
@@ -298,6 +299,13 @@ case "${MODE}" in
       "recover.freq_steps=${CHECKPOINT_EVERY}"
       "evaluator.freq_steps=${EVAL_EVERY}"
     )
+    if [[ "${ONLINE_EVAL_ENABLED}" == "0" ]]; then
+      MODE_OVRS+=(
+        "online_eval_enabled=false"
+        "async_eval_policy_url=null"
+      )
+      CHECKPOINT_KEEP_MODE="latest"
+    fi
     ;;
 esac
 
@@ -366,7 +374,7 @@ SWEEPER_SCRIPT="${REPO_ROOT}/scripts/ailab/checkpoint_stage_sweeper.sh"
 SWEEPER_PID=""
 STAGING_ROOT="${COLBENCH_GDRIVE_STAGING_ROOT:-${ARTIFACT_ROOT%/}/_gdrive_staging}"
 SWEEPER_REQUIRE_EVAL="1"
-if [[ "${PRESET}" == "warmup" ]]; then
+if [[ "${PRESET}" == "warmup" || "${ONLINE_EVAL_ENABLED}" == "0" ]]; then
   SWEEPER_REQUIRE_EVAL="0"
 fi
 

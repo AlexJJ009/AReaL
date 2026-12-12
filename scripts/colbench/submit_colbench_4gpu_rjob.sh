@@ -49,7 +49,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     *)
-      echo "Usage: $0 [--arm all|1user_whiten|uacritic_userseq128|uacritic_emalen|uacritic_bal|3user_whiten|warmup] [--submit-3jobs] [--dry-run|--submit]" >&2
+      echo "Usage: $0 [--arm all|uacritic_3arms|1user_whiten|uacritic_userseq128|uacritic_emalen|uacritic_bal|3user_whiten|warmup] [--submit-3jobs] [--dry-run|--submit]" >&2
       exit 2
       ;;
   esac
@@ -91,7 +91,9 @@ GRAD_COS_FREQ="${GRAD_COS_FREQ:-10}"
 CHECKPOINT_EVERY="${CHECKPOINT_EVERY:-10}"
 EVAL_EVERY="${EVAL_EVERY:-20}"
 CHECKPOINT_KEEP="${CHECKPOINT_KEEP:-2}"
+ONLINE_EVAL_ENABLED="${ONLINE_EVAL_ENABLED:-0}"
 MIN_FREE_GIB="${MIN_FREE_GIB:-45}"
+BETWEEN_ARM_MIN_FREE_GIB="${BETWEEN_ARM_MIN_FREE_GIB:-140}"
 FINAL_GLOBALSTEP="$(( TRAIN_STEPS - 1 ))"
 
 WARMUP_ARM="${WARMUP_ARM:-warmup-uacritic-3user-colbench-s${WARMUP_STEPS}}"
@@ -110,6 +112,14 @@ case "${TARGET_ARM}" in
     RUN_UACRITIC_USERSEQ="${RUN_UACRITIC_USERSEQ:-1}"
     RUN_3USER_WHITEN="${RUN_3USER_WHITEN:-1}"
     DEFAULT_JOB_NAME="lgx-colbench-ppo-suite-4gpu"
+    ;;
+  uacritic_3arms)
+    RUN_1USER_WHITEN=0
+    RUN_UACRITIC_EMALEN=1
+    RUN_UACRITIC_USERSEQ=1
+    RUN_UACRITIC_BAL=1
+    RUN_3USER_WHITEN=0
+    DEFAULT_JOB_NAME="lgx-colbench-uacritic-3arms-4gpu"
     ;;
   uacritic_userseq128|user_seq)
     RUN_1USER_WHITEN=0
@@ -151,7 +161,7 @@ case "${TARGET_ARM}" in
     DEFAULT_JOB_NAME="lgx-colbench-warmup-4gpu"
     ;;
   *)
-    echo "Unknown --arm '${TARGET_ARM}' (expected all|1user_whiten|uacritic_userseq128|uacritic_emalen|uacritic_bal|3user_whiten|warmup)" >&2
+    echo "Unknown --arm '${TARGET_ARM}' (expected all|uacritic_3arms|1user_whiten|uacritic_userseq128|uacritic_emalen|uacritic_bal|3user_whiten|warmup)" >&2
     exit 2
     ;;
 esac
@@ -179,7 +189,7 @@ cd \$REPO
 CLAIM_FILE="/dev/shm/colbench-gpu-claim-\$(hostname -s)-\$\$"
 cleanup_users() {
   rm -f "\$CLAIM_FILE" || true
-  bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" stop all || true
+  COLBENCH_WITH_ASYNC_EVAL="${ONLINE_EVAL_ENABLED}" bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" stop all || true
 }
 trap cleanup_users EXIT INT TERM
 
@@ -227,19 +237,49 @@ if [[ "\$_avail_gib" =~ ^[0-9]+$ ]] && (( _avail_gib < $MIN_FREE_GIB )); then
   exit 1
 fi
 
-echo "=== [0] Booting 3 Qwen users + Dedicated Async Eval Policy Server on GPU \$COLBENCH_USER_GPU ==="
-bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" start all
-bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" smoke all
+if [[ "$ONLINE_EVAL_ENABLED" -eq 1 ]]; then
+  echo "=== [0] Booting 3 Qwen users + Dedicated Async Eval Policy Server on GPU \$COLBENCH_USER_GPU ==="
+  COLBENCH_WITH_ASYNC_EVAL=1 bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" start all
+  COLBENCH_WITH_ASYNC_EVAL=1 bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" smoke all
+else
+  echo "=== [0] Booting 3 Qwen users ONLY (online eval disabled -> full GPU0 KV pool) on GPU \$COLBENCH_USER_GPU ==="
+  COLBENCH_WITH_ASYNC_EVAL=0 \
+  COLBENCH_USER_MAX_RUNNING=128 \
+  QWEN38_27B_MEM_FRACTION=0.46 \
+  QWEN3_4B_MEM_FRACTION=0.18 \
+  QWEN35_4B_MEM_FRACTION=0.18 \
+    bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" start all
+  COLBENCH_WITH_ASYNC_EVAL=0 bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" smoke all
+fi
 
 STUDY_ROOT="\$D/ppo-runs/colbench-user-aware-ppo"
 mkdir -p "\$STUDY_ROOT"
+
+wait_for_gpfs_headroom() {
+  local need_gib="\$1"
+  local waited=0 max_wait=7200
+  while true; do
+    local avail="\$(df -BG --output=avail /root/phai-data | tail -n 1 | tr -dc '0-9')"
+    if [[ "\$avail" =~ ^[0-9]+$ ]] && (( avail >= need_gib )); then
+      echo "=== [GPFS headroom OK] \${avail} GiB free (>= \${need_gib} GiB) ==="
+      return 0
+    fi
+    if (( waited >= max_wait )); then
+      echo "ERROR: GPFS stayed below \${need_gib} GiB (\${avail} GiB) after \${max_wait}s; aborting before next arm to prevent disk full." >&2
+      return 1
+    fi
+    echo "[\$(date +%T)] Waiting for GDrive offload: GPFS \${avail} GiB < \${need_gib} GiB (waited \${waited}s/\${max_wait}s)..."
+    sleep 60
+    waited=\$(( waited + 60 ))
+  done
+}
 
 COMMON_ENV=(
   CUDA_DEVICE_ORDER=PCI_BUS_ID
   COLBENCH_PPO_ARTIFACT_ROOT="\$D/ppo-runs"
   COLBENCH_STUDY_NAME=colbench-user-aware-ppo
   COLBENCH_TRAIN_GPUS="\$TRAIN_3_GPUS"
-  COLBENCH_ASYNC_EVAL_URL=http://127.0.0.1:30090
+  ONLINE_EVAL_ENABLED="$ONLINE_EVAL_ENABLED"
   WARMUP_STEPS="$WARMUP_STEPS"
   TRAIN_STEPS="$TRAIN_STEPS"
   TRAIN_EPOCHS="$TRAIN_EPOCHS"
@@ -259,6 +299,9 @@ COMMON_ENV=(
   ARM_3USER="$ARM_3USER"
   STAGE_TO_GDRIVE=1
 )
+if [[ "$ONLINE_EVAL_ENABLED" -eq 1 ]]; then
+  COMMON_ENV+=(COLBENCH_ASYNC_EVAL_URL=http://127.0.0.1:30090)
+fi
 
 if [[ "$RUN_WARMUP_ONLY" -eq 1 || "$RUN_UACRITIC_USERSEQ" -eq 1 || "$RUN_UACRITIC_EMALEN" -eq 1 || "$RUN_UACRITIC_BAL" -eq 1 ]]; then
   WARMUP_MEM="\$STUDY_ROOT/$WARMUP_ARM/user_memory_state.json"
@@ -285,28 +328,30 @@ if [[ "$RUN_1USER_WHITEN" -eq 1 ]]; then
   ) 9>"\$STUDY_ROOT/.lock-${ARM_1USER}"
 fi
 
-if [[ "$RUN_UACRITIC_USERSEQ" -eq 1 ]]; then
-  (
-    flock -n 9 || { echo "ERROR: Lock held for $ARM_UASEQ" >&2; exit 1; }
-    if find "\$STUDY_ROOT/$ARM_UASEQ/checkpoints" -type d -name "*globalstep${FINAL_GLOBALSTEP}" 2>/dev/null | grep -q .; then
-      echo "=== SKIP $ARM_UASEQ (globalstep${FINAL_GLOBALSTEP} already complete) ==="
-    else
-      echo "=== Arm 2 (UA-PPO full): $ARM_UASEQ (${TRAIN_STEPS} steps + GPU0 async 3-user eval) ==="
-      env "\${COMMON_ENV[@]}" bash "\$REPO/scripts/colbench/run_colbench_ppo.sh" uacritic_userseq128 formal
-    fi
-  ) 9>"\$STUDY_ROOT/.lock-${ARM_UASEQ}"
-fi
-
 if [[ "$RUN_UACRITIC_EMALEN" -eq 1 ]]; then
   (
     flock -n 9 || { echo "ERROR: Lock held for $ARM_UAEMA" >&2; exit 1; }
     if find "\$STUDY_ROOT/$ARM_UAEMA/checkpoints" -type d -name "*globalstep${FINAL_GLOBALSTEP}" 2>/dev/null | grep -q .; then
       echo "=== SKIP $ARM_UAEMA (globalstep${FINAL_GLOBALSTEP} already complete) ==="
     else
-      echo "=== Arm 2-EMA (UA-PPO user_ema_len): $ARM_UAEMA (${TRAIN_STEPS} steps + GPU0 async 3-user eval) ==="
+      wait_for_gpfs_headroom "$BETWEEN_ARM_MIN_FREE_GIB"
+      echo "=== Arm 2 (UA-PPO user_ema_len): $ARM_UAEMA (${TRAIN_STEPS} steps, online_eval=$ONLINE_EVAL_ENABLED) ==="
       env "\${COMMON_ENV[@]}" bash "\$REPO/scripts/colbench/run_colbench_ppo.sh" uacritic_emalen formal
     fi
   ) 9>"\$STUDY_ROOT/.lock-${ARM_UAEMA}"
+fi
+
+if [[ "$RUN_UACRITIC_USERSEQ" -eq 1 ]]; then
+  (
+    flock -n 9 || { echo "ERROR: Lock held for $ARM_UASEQ" >&2; exit 1; }
+    if find "\$STUDY_ROOT/$ARM_UASEQ/checkpoints" -type d -name "*globalstep${FINAL_GLOBALSTEP}" 2>/dev/null | grep -q .; then
+      echo "=== SKIP $ARM_UASEQ (globalstep${FINAL_GLOBALSTEP} already complete) ==="
+    else
+      wait_for_gpfs_headroom "$BETWEEN_ARM_MIN_FREE_GIB"
+      echo "=== Arm 3 (UA-PPO user_seq128): $ARM_UASEQ (${TRAIN_STEPS} steps, online_eval=$ONLINE_EVAL_ENABLED) ==="
+      env "\${COMMON_ENV[@]}" bash "\$REPO/scripts/colbench/run_colbench_ppo.sh" uacritic_userseq128 formal
+    fi
+  ) 9>"\$STUDY_ROOT/.lock-${ARM_UASEQ}"
 fi
 
 if [[ "$RUN_UACRITIC_BAL" -eq 1 ]]; then
@@ -315,7 +360,8 @@ if [[ "$RUN_UACRITIC_BAL" -eq 1 ]]; then
     if find "\$STUDY_ROOT/$ARM_UABAL/checkpoints" -type d -name "*globalstep${FINAL_GLOBALSTEP}" 2>/dev/null | grep -q .; then
       echo "=== SKIP $ARM_UABAL (globalstep${FINAL_GLOBALSTEP} already complete) ==="
     else
-      echo "=== Arm 2-BAL (UA-PPO user_bal): $ARM_UABAL (${TRAIN_STEPS} steps + GPU0 async 3-user eval) ==="
+      wait_for_gpfs_headroom "$BETWEEN_ARM_MIN_FREE_GIB"
+      echo "=== Arm 4 (UA-PPO user_bal): $ARM_UABAL (${TRAIN_STEPS} steps, online_eval=$ONLINE_EVAL_ENABLED) ==="
       env "\${COMMON_ENV[@]}" bash "\$REPO/scripts/colbench/run_colbench_ppo.sh" uacritic_bal formal
     fi
   ) 9>"\$STUDY_ROOT/.lock-${ARM_UABAL}"
