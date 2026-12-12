@@ -93,7 +93,17 @@ else
   WARM_TAG="nowarm"
 fi
 TRAIN_STEPS="${TRAIN_STEPS:-160}"
-TRAIN_EPOCHS="${TRAIN_EPOCHS:-3}"
+if [[ -z "${TRAIN_EPOCHS:-}" ]]; then
+  if (( TRAIN_STEPS <= 234 )); then
+    TRAIN_EPOCHS=3
+  else
+    TRAIN_EPOCHS=$(( (TRAIN_STEPS + 77) / 78 ))
+  fi
+fi
+STEP_TAG=""
+if [[ "${TRAIN_STEPS}" -ne 160 ]]; then
+  STEP_TAG="-s${TRAIN_STEPS}"
+fi
 REWARD_MODE="${REWARD_MODE:-pass_frac}"
 USER_SEQ_MIN_TOKENS="${USER_SEQ_MIN_TOKENS:-128}"
 USER_TURN_MIN_TOKENS="${USER_TURN_MIN_TOKENS:-64}"
@@ -111,22 +121,28 @@ EVAL_BEST_METRIC="${EVAL_BEST_METRIC:-eval/reward_mean}"
 PER_GPU_EVAL_CONCURRENCY="${PER_GPU_EVAL_CONCURRENCY:-160}"
 STAGE2_EVAL_CONCURRENCY="${STAGE2_EVAL_CONCURRENCY:-192}"
 MIN_FREE_GIB="${MIN_FREE_GIB:-45}"
-BETWEEN_ARM_MIN_FREE_GIB="${BETWEEN_ARM_MIN_FREE_GIB:-140}"
+EXPECTED_CKPTS=$(( (TRAIN_STEPS + CHECKPOINT_EVERY - 1) / CHECKPOINT_EVERY ))
+AUTO_BETWEEN_GIB=$(( EXPECTED_CKPTS * 8 + 26 ))
+if (( AUTO_BETWEEN_GIB < 140 )); then
+  AUTO_BETWEEN_GIB=140
+fi
+BETWEEN_ARM_MIN_FREE_GIB="${BETWEEN_ARM_MIN_FREE_GIB:-${AUTO_BETWEEN_GIB}}"
+GPFS_WAIT_MAX_SEC="${GPFS_WAIT_MAX_SEC:-14400}"
 FINAL_GLOBALSTEP="$(( TRAIN_STEPS - 1 ))"
 
 WARMUP_ARM="${WARMUP_ARM:-warmup-uacritic-3user-colbench-s${WARMUP_STEPS}}"
 BLIND_WARMUP_ARM="${BLIND_WARMUP_ARM:-warmup-blind-3user-colbench-s${WARMUP_STEPS}}"
-ARM_1USER="${ARM_1USER:-colbench-base-1user-27b-whiten}"
-ARM_UASEQ="${ARM_UASEQ:-colbench-m1-uacritic-userseq${USER_SEQ_MIN_TOKENS}-${WARM_TAG}}"
-ARM_UABAL="${ARM_UABAL:-colbench-m1-uacritic-bal-${WARM_TAG}}"
-ARM_UAEMA="${ARM_UAEMA:-colbench-m1-uacritic-emalen-${WARM_TAG}}"
-ARM_UATURNMEAN="${ARM_UATURNMEAN:-colbench-m1-uacritic-turnmean${USER_TURN_MIN_TOKENS}-${WARM_TAG}}"
-ARM_UATURNSQRT="${ARM_UATURNSQRT:-colbench-m1-uacritic-turnsqrt${USER_TURN_MIN_TOKENS}-${WARM_TAG}}"
-ARM_UAUSERWHITENBAL="${ARM_UAUSERWHITENBAL:-colbench-m1-uacritic-userwhiten-bal-${WARM_TAG}}"
-ARM_UAUSERWHITENTURNMEAN="${ARM_UAUSERWHITENTURNMEAN:-colbench-m1-uacritic-userwhiten-turnmean${USER_TURN_MIN_TOKENS}-${WARM_TAG}}"
-ARM_UAUSERWHITENTURNSQRT="${ARM_UAUSERWHITENTURNSQRT:-colbench-m1-uacritic-userwhiten-turnsqrt${USER_TURN_MIN_TOKENS}-${WARM_TAG}}"
-ARM_3USER="${ARM_3USER:-colbench-base-3user-whiten}"
-ARM_3USER_W20="${ARM_3USER_W20:-colbench-base-3user-whiten-w${WARMUP_STEPS}}"
+ARM_1USER="${ARM_1USER:-colbench-base-1user-27b-whiten${STEP_TAG}}"
+ARM_UASEQ="${ARM_UASEQ:-colbench-m1-uacritic-userseq${USER_SEQ_MIN_TOKENS}-${WARM_TAG}${STEP_TAG}}"
+ARM_UABAL="${ARM_UABAL:-colbench-m1-uacritic-bal-${WARM_TAG}${STEP_TAG}}"
+ARM_UAEMA="${ARM_UAEMA:-colbench-m1-uacritic-emalen-${WARM_TAG}${STEP_TAG}}"
+ARM_UATURNMEAN="${ARM_UATURNMEAN:-colbench-m1-uacritic-turnmean${USER_TURN_MIN_TOKENS}-${WARM_TAG}${STEP_TAG}}"
+ARM_UATURNSQRT="${ARM_UATURNSQRT:-colbench-m1-uacritic-turnsqrt${USER_TURN_MIN_TOKENS}-${WARM_TAG}${STEP_TAG}}"
+ARM_UAUSERWHITENBAL="${ARM_UAUSERWHITENBAL:-colbench-m1-uacritic-userwhiten-bal-${WARM_TAG}${STEP_TAG}}"
+ARM_UAUSERWHITENTURNMEAN="${ARM_UAUSERWHITENTURNMEAN:-colbench-m1-uacritic-userwhiten-turnmean${USER_TURN_MIN_TOKENS}-${WARM_TAG}${STEP_TAG}}"
+ARM_UAUSERWHITENTURNSQRT="${ARM_UAUSERWHITENTURNSQRT:-colbench-m1-uacritic-userwhiten-turnsqrt${USER_TURN_MIN_TOKENS}-${WARM_TAG}${STEP_TAG}}"
+ARM_3USER="${ARM_3USER:-colbench-base-3user-whiten${STEP_TAG}}"
+ARM_3USER_W20="${ARM_3USER_W20:-colbench-base-3user-whiten-w${WARMUP_STEPS}${STEP_TAG}}"
 ARM_CUSTOM="${ARM_CUSTOM:-}"
 
 COLBENCH_USERS="${COLBENCH_USERS:-3user}"
@@ -295,10 +311,11 @@ case "${BASE_TARGET_ARM}" in
       *) echo "ERROR: WARMUP_KIND must be none|uacritic|blind|auto" >&2; exit 2 ;;
     esac
     WARMUP_KIND="${_EFF_WKIND}"
-    ARM_CUSTOM="${COLBENCH_ARM_NAME:-colbench-${COLBENCH_USERS}-${_C_CTAG}-${_C_ATAG}-${COLBENCH_LOSS_AGG//_/}-${_C_WTAG}}"
+    ARM_CUSTOM="${COLBENCH_ARM_NAME:-colbench-${COLBENCH_USERS}-${_C_CTAG}-${_C_ATAG}-${COLBENCH_LOSS_AGG//_/}-${_C_WTAG}${STEP_TAG}}"
     COLBENCH_ARM_NAME="${ARM_CUSTOM}"
-    DEFAULT_JOB_NAME="lgx-cb-${_C_CTAG:0:4}-${_C_ATAG:0:4}-${COLBENCH_LOSS_AGG//_/}-${_C_WTAG}-4gpu"
+    DEFAULT_JOB_NAME="lgx-cb-${_C_CTAG:0:4}-${_C_ATAG:0:4}-${COLBENCH_LOSS_AGG//_/}-${_C_WTAG}${STEP_TAG}-4gpu"
     DEFAULT_JOB_NAME="${DEFAULT_JOB_NAME:0:46}"
+    DEFAULT_JOB_NAME="${DEFAULT_JOB_NAME%-}"
     ;;
   1user_whiten)
     RUN_1USER_WHITEN=1
@@ -321,6 +338,9 @@ esac
 
 if [[ "${USE_WARMUP}" -eq 0 && "${RUN_WARMUP_ONLY}" -eq 0 && "${RUN_BLIND_WARMUP_ONLY}" -eq 0 && "${RUN_CUSTOM}" -eq 0 ]]; then
   DEFAULT_JOB_NAME="${DEFAULT_JOB_NAME%-4gpu}-nw-4gpu"
+fi
+if [[ "${TRAIN_STEPS}" -ne 160 && "${RUN_WARMUP_ONLY}" -eq 0 && "${RUN_BLIND_WARMUP_ONLY}" -eq 0 && "${RUN_CUSTOM}" -eq 0 ]]; then
+  DEFAULT_JOB_NAME="${DEFAULT_JOB_NAME%-4gpu}${STEP_TAG}-4gpu"
 fi
 JOB_NAME="${JOB_NAME:-${DEFAULT_JOB_NAME}}"
 
@@ -451,7 +471,7 @@ mkdir -p "\$STUDY_ROOT"
 
 wait_for_gpfs_headroom() {
   local need_gib="\$1"
-  local waited=0 max_wait=7200
+  local waited=0 max_wait="$GPFS_WAIT_MAX_SEC"
   while true; do
     local avail="\$(df -BG --output=avail /root/phai-data | tail -n 1 | tr -dc '0-9')"
     if [[ "\$avail" =~ ^[0-9]+$ ]] && (( avail >= need_gib )); then
@@ -473,7 +493,7 @@ eval_and_prune_arm() {
   if [[ "$POST_TRAIN_EVAL_PRUNE" -ne 1 ]]; then
     return 0
   fi
-  if [[ -f "\${arm_root}/eval_curve_summary.json" ]]; then
+  if [[ -f "\${arm_root}/eval_curve_summary.json" ]] && python3 -c "import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if (d.get('latest_checkpoint') or {}).get('global_step', -1) >= int(sys.argv[2]) else 1)" "\${arm_root}/eval_curve_summary.json" "$FINAL_GLOBALSTEP" 2>/dev/null; then
     if [[ "$POST_TRAIN_UNSEEN_EVAL" -eq 0 ]]; then
       echo "=== [Post-Train Eval] SKIP \${arm_root} (Seen-3 summary already complete) ==="
       return 0
@@ -589,8 +609,10 @@ eval_and_prune_arm() {
 }
 
 TRAIN_STAGE_TO_GDRIVE=1
+PRUNE_CRITIC_DURING_TRAIN="${PRUNE_CRITIC_DURING_TRAIN:-0}"
 if [[ "$POST_TRAIN_EVAL_PRUNE" -eq 1 && "$ONLINE_EVAL_ENABLED" -eq 0 ]]; then
   TRAIN_STAGE_TO_GDRIVE=0
+  PRUNE_CRITIC_DURING_TRAIN="${PRUNE_CRITIC_DURING_TRAIN_OVERRIDE:-1}"
 fi
 
 COMMON_ENV=(
@@ -632,6 +654,7 @@ COMMON_ENV=(
   COLBENCH_LOSS_AGG="$COLBENCH_LOSS_AGG"
   WARMUP_KIND="$WARMUP_KIND"
   STAGE_TO_GDRIVE="\$TRAIN_STAGE_TO_GDRIVE"
+  PRUNE_CRITIC_DURING_TRAIN="\$PRUNE_CRITIC_DURING_TRAIN"
 )
 if [[ "$ONLINE_EVAL_ENABLED" -eq 1 ]]; then
   COMMON_ENV+=(COLBENCH_ASYNC_EVAL_URL=http://127.0.0.1:30090)

@@ -106,7 +106,17 @@ else
   WARM_TAG="nowarm"
 fi
 TRAIN_STEPS="${TRAIN_STEPS:-160}"
-TRAIN_EPOCHS="${TRAIN_EPOCHS:-3}"
+if [[ -z "${TRAIN_EPOCHS:-}" ]]; then
+  if (( TRAIN_STEPS <= 234 )); then
+    TRAIN_EPOCHS=3
+  else
+    TRAIN_EPOCHS=$(( (TRAIN_STEPS + 77) / 78 ))
+  fi
+fi
+STEP_TAG=""
+if [[ "${TRAIN_STEPS}" -ne 160 ]]; then
+  STEP_TAG="-s${TRAIN_STEPS}"
+fi
 REWARD_MODE="${REWARD_MODE:-pass_frac}"
 USER_SEQ_MIN_TOKENS="${USER_SEQ_MIN_TOKENS:-128}"
 USER_TURN_MIN_TOKENS="${USER_TURN_MIN_TOKENS:-64}"
@@ -120,20 +130,22 @@ CHECKPOINT_KEEP_MODE="${CHECKPOINT_KEEP_MODE:-best_latest}"
 BEST_METRIC="${BEST_METRIC:-eval/reward_mean}"
 STAGE_TO_GDRIVE="${STAGE_TO_GDRIVE:-1}"
 ONLINE_EVAL_ENABLED="${ONLINE_EVAL_ENABLED:-1}"
+PRUNE_CRITIC_DURING_TRAIN="${PRUNE_CRITIC_DURING_TRAIN:-0}"
+CRITIC_IN_TRAIN_KEEP="${CRITIC_IN_TRAIN_KEEP:-1}"
 
 WARMUP_ARM="${WARMUP_ARM:-warmup-uacritic-3user-colbench-s${WARMUP_STEPS}}"
 BLIND_WARMUP_ARM="${BLIND_WARMUP_ARM:-warmup-blind-3user-colbench-s${WARMUP_STEPS}}"
-ARM_1USER="${ARM_1USER:-colbench-base-1user-27b-whiten}"
-ARM_3USER="${ARM_3USER:-colbench-base-3user-whiten}"
-ARM_3USER_W20="${ARM_3USER_W20:-colbench-base-3user-whiten-w${WARMUP_STEPS}}"
-ARM_UASEQ="${ARM_UASEQ:-colbench-m1-uacritic-userseq${USER_SEQ_MIN_TOKENS}-${WARM_TAG}}"
-ARM_UABAL="${ARM_UABAL:-colbench-m1-uacritic-bal-${WARM_TAG}}"
-ARM_UAEMA="${ARM_UAEMA:-colbench-m1-uacritic-emalen-${WARM_TAG}}"
-ARM_UATURNMEAN="${ARM_UATURNMEAN:-colbench-m1-uacritic-turnmean${USER_TURN_MIN_TOKENS}-${WARM_TAG}}"
-ARM_UATURNSQRT="${ARM_UATURNSQRT:-colbench-m1-uacritic-turnsqrt${USER_TURN_MIN_TOKENS}-${WARM_TAG}}"
-ARM_UAUSERWHITENBAL="${ARM_UAUSERWHITENBAL:-colbench-m1-uacritic-userwhiten-bal-${WARM_TAG}}"
-ARM_UAUSERWHITENTURNMEAN="${ARM_UAUSERWHITENTURNMEAN:-colbench-m1-uacritic-userwhiten-turnmean${USER_TURN_MIN_TOKENS}-${WARM_TAG}}"
-ARM_UAUSERWHITENTURNSQRT="${ARM_UAUSERWHITENTURNSQRT:-colbench-m1-uacritic-userwhiten-turnsqrt${USER_TURN_MIN_TOKENS}-${WARM_TAG}}"
+ARM_1USER="${ARM_1USER:-colbench-base-1user-27b-whiten${STEP_TAG}}"
+ARM_3USER="${ARM_3USER:-colbench-base-3user-whiten${STEP_TAG}}"
+ARM_3USER_W20="${ARM_3USER_W20:-colbench-base-3user-whiten-w${WARMUP_STEPS}${STEP_TAG}}"
+ARM_UASEQ="${ARM_UASEQ:-colbench-m1-uacritic-userseq${USER_SEQ_MIN_TOKENS}-${WARM_TAG}${STEP_TAG}}"
+ARM_UABAL="${ARM_UABAL:-colbench-m1-uacritic-bal-${WARM_TAG}${STEP_TAG}}"
+ARM_UAEMA="${ARM_UAEMA:-colbench-m1-uacritic-emalen-${WARM_TAG}${STEP_TAG}}"
+ARM_UATURNMEAN="${ARM_UATURNMEAN:-colbench-m1-uacritic-turnmean${USER_TURN_MIN_TOKENS}-${WARM_TAG}${STEP_TAG}}"
+ARM_UATURNSQRT="${ARM_UATURNSQRT:-colbench-m1-uacritic-turnsqrt${USER_TURN_MIN_TOKENS}-${WARM_TAG}${STEP_TAG}}"
+ARM_UAUSERWHITENBAL="${ARM_UAUSERWHITENBAL:-colbench-m1-uacritic-userwhiten-bal-${WARM_TAG}${STEP_TAG}}"
+ARM_UAUSERWHITENTURNMEAN="${ARM_UAUSERWHITENTURNMEAN:-colbench-m1-uacritic-userwhiten-turnmean${USER_TURN_MIN_TOKENS}-${WARM_TAG}${STEP_TAG}}"
+ARM_UAUSERWHITENTURNSQRT="${ARM_UAUSERWHITENTURNSQRT:-colbench-m1-uacritic-userwhiten-turnsqrt${USER_TURN_MIN_TOKENS}-${WARM_TAG}${STEP_TAG}}"
 
 resolve_latest_critic_ckpt() {
   local warmup_root="$1"
@@ -464,7 +476,7 @@ case "${PRESET}" in
       *) echo "ERROR: WARMUP_KIND must be none|uacritic|blind|auto (got ${C_WKIND})" >&2; exit 2 ;;
     esac
 
-    DEFAULT_CUSTOM_ARM="colbench-${C_USERS}-${C_CTAG}-${C_ATAG}-${C_AGG//_/}-${C_WTAG}"
+    DEFAULT_CUSTOM_ARM="colbench-${C_USERS}-${C_CTAG}-${C_ATAG}-${C_AGG//_/}-${C_WTAG}${STEP_TAG}"
     ARM="${COLBENCH_ARM_NAME:-${DEFAULT_CUSTOM_ARM}}"
     C_GCOS="${GRAD_COS_FREQ}"
     if [[ "${C_USERS}" == "1user" ]]; then
@@ -599,6 +611,7 @@ LOG_FILE="${RUN_ROOT}/launch/$(date -u +%Y%m%dT%H%M%SZ).log"
 
 SWEEPER_SCRIPT="${REPO_ROOT}/scripts/ailab/checkpoint_stage_sweeper.sh"
 SWEEPER_PID=""
+CRITIC_PRUNER_PID=""
 STAGING_ROOT="${COLBENCH_GDRIVE_STAGING_ROOT:-${ARTIFACT_ROOT%/}/_gdrive_staging}"
 SWEEPER_REQUIRE_EVAL="1"
 SWEEPER_ACTOR_REQUIRE_EVAL="inherit"
@@ -607,10 +620,14 @@ SWEEPER_CRITIC_KEEP="${CRITIC_CHECKPOINT_KEEP:-${CHECKPOINT_KEEP}}"
 SWEEPER_CRITIC_FINALIZE_KEEP="${CRITIC_FINALIZE_KEEP:-${SWEEPER_CRITIC_KEEP}}"
 if [[ "${PRESET}" == "warmup" || "${PRESET}" == "warmup_blind" ]]; then
   SWEEPER_REQUIRE_EVAL="0"
+  PRUNE_CRITIC_DURING_TRAIN=0
 elif [[ "${ONLINE_EVAL_ENABLED}" == "0" ]]; then
-  # Offline-eval + prune-to-best+latest mode: hold both Actor and Critic checkpoints
-  # on GPFS during training so Drive upload is deferred until offline Seen-3 eval
-  # deletes non-best/latest steps and only backs up best + latest (~31 GiB/arm).
+  # Offline-eval + prune-to-best+latest mode: hold Actor checkpoints on GPFS
+  # during training so post-train Seen-3 curve eval scores every saved step
+  # and retains best + latest (~15 GiB/arm). When PRUNE_CRITIC_DURING_TRAIN=1,
+  # older completed Critic HF checkpoints (unused by offline Actor eval and
+  # crash recovery) are trimmed during training to halve peak GPFS footprint
+  # (e.g. 23 checkpoints at 230 steps / freq=10: ~190 GiB instead of ~365 GiB).
   SWEEPER_REQUIRE_EVAL="1"
   SWEEPER_ACTOR_REQUIRE_EVAL="${ACTOR_REQUIRE_EVAL_EVIDENCE:-1}"
   SWEEPER_CRITIC_REQUIRE_EVAL="${CRITIC_REQUIRE_EVAL_EVIDENCE:-1}"
@@ -618,12 +635,60 @@ elif [[ "${ONLINE_EVAL_ENABLED}" == "0" ]]; then
   SWEEPER_CRITIC_FINALIZE_KEEP="${CRITIC_FINALIZE_KEEP:-${CHECKPOINT_KEEP}}"
 fi
 
+prune_old_critic_checkpoints_once() {
+  local run_dir="$1"
+  local keep_n="$2"
+  "${PYTHON_BIN}" - "${run_dir}" "${keep_n}" <<'PY'
+from __future__ import annotations
+
+import re
+import shutil
+import sys
+from pathlib import Path
+
+run_root = Path(sys.argv[1])
+keep_n = max(1, int(sys.argv[2]))
+ckpt_root = run_root / "checkpoints"
+if not ckpt_root.is_dir():
+    sys.exit(0)
+
+step_re = re.compile(r"^epoch(\d+)epochstep(\d+)globalstep(\d+)$")
+for critic_dir in sorted(ckpt_root.rglob("critic")):
+    if not critic_dir.is_dir():
+        continue
+    completed: list[tuple[int, Path]] = []
+    for child in critic_dir.iterdir():
+        if not child.is_dir():
+            continue
+        m = step_re.match(child.name)
+        if m is None or not (child / "config.json").is_file():
+            continue
+        has_weights = (child / "model.safetensors.index.json").is_file() or any(
+            p.is_file() and p.stat().st_size > 0 for p in child.glob("*.safetensors")
+        )
+        if has_weights:
+            completed.append((int(m.group(3)), child))
+    completed.sort(key=lambda item: item[0])
+    if len(completed) <= keep_n:
+        continue
+    for _, old_dir in completed[:-keep_n]:
+        shutil.rmtree(old_dir, ignore_errors=True)
+        print(f"[critic-pruner] Pruned intermediate critic checkpoint: {old_dir}", flush=True)
+PY
+}
+
 stop_sweeper() {
   if [[ -n "${SWEEPER_PID}" ]]; then
     local pid="${SWEEPER_PID}"
     SWEEPER_PID=""
     kill "${pid}" 2>/dev/null || true
     wait "${pid}" 2>/dev/null || true
+  fi
+  if [[ -n "${CRITIC_PRUNER_PID}" ]]; then
+    local cpid="${CRITIC_PRUNER_PID}"
+    CRITIC_PRUNER_PID=""
+    kill "${cpid}" 2>/dev/null || true
+    wait "${cpid}" 2>/dev/null || true
   fi
 }
 trap stop_sweeper EXIT INT TERM
@@ -646,6 +711,15 @@ if [[ "${STAGE_TO_GDRIVE}" -eq 1 && -x "${SWEEPER_SCRIPT}" ]]; then
     done
   ) >>"${LOG_FILE}" 2>&1 &
   SWEEPER_PID=$!
+elif [[ "${PRUNE_CRITIC_DURING_TRAIN}" -eq 1 ]]; then
+  (
+    while :; do
+      sleep 45
+      prune_old_critic_checkpoints_once "${RUN_ROOT}" "${CRITIC_IN_TRAIN_KEEP}" \
+        || echo "[critic-pruner] prune_old_critic_checkpoints_once returned non-zero; continuing"
+    done
+  ) >>"${LOG_FILE}" 2>&1 &
+  CRITIC_PRUNER_PID=$!
 fi
 
 printf '=== ColBench PPO arm=%s preset=%s mode=%s reward=%s ===\n' "${ARM}" "${PRESET}" "${MODE}" "${REWARD_MODE}"
@@ -675,6 +749,8 @@ if [[ "${STAGE_TO_GDRIVE}" -eq 1 && -x "${SWEEPER_SCRIPT}" ]]; then
   ACTOR_REQUIRE_EVAL_EVIDENCE="${SWEEPER_ACTOR_REQUIRE_EVAL}" \
   CRITIC_REQUIRE_EVAL_EVIDENCE="${SWEEPER_CRITIC_REQUIRE_EVAL}" \
     bash "${SWEEPER_SCRIPT}" "${SWEEP_ACTION}" "${RUN_ROOT}" >>"${LOG_FILE}" 2>&1 || true
+elif [[ "${PRUNE_CRITIC_DURING_TRAIN}" -eq 1 && "${STATUS}" -eq 0 ]]; then
+  prune_old_critic_checkpoints_once "${RUN_ROOT}" "${CRITIC_IN_TRAIN_KEEP}" >>"${LOG_FILE}" 2>&1 || true
 fi
 
 if [[ "${STATUS}" -eq 0 && -d "${RUN_ROOT}/checkpoints" ]]; then

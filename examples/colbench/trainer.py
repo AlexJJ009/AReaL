@@ -383,11 +383,19 @@ class ColBenchPPOTrainer(PPOTrainer):
         global_step: int,
         force: bool = False,
     ) -> None:
+        steps_per_epoch = len(self.train_dataloader)
+        max_steps = int(self.config.total_train_epochs) * steps_per_epoch
+        eff_total = (
+            min(max_steps, int(self.config.total_train_steps))
+            if self.config.total_train_steps is not None
+            else max_steps
+        )
+        is_final_step = eff_total > 0 and (global_step + 1) == eff_total
         super()._save_training_state(
             epoch=epoch,
             epoch_step=epoch_step,
             global_step=global_step,
-            force=force,
+            force=bool(force or is_final_step),
         )
         if self._user_memory is not None:
             out_path = Path(self.config.cluster.fileroot) / "user_memory_state.json"

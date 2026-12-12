@@ -821,3 +821,230 @@ def test_run_colbench_ppo_nowarm_presets_ignore_existing_warmup_artifacts(
     assert custom_cfg["user_adv_norm"] is True
     assert custom_cfg["user_loss_agg_mode"] == "turn_sqrt"
     assert custom_cfg["user_turn_min_tokens"] == 128
+
+
+def test_3epoch_230step_ckpt10_cli_isolation_and_23ckpt_prune(
+    tmp_path: Path, monkeypatch
+):
+    """Verify 3-epoch (230-step, ckpt_every=10) CLI schedule validation,
+    automatic `-s230` output directory isolation, and 23-checkpoint Seen-3
+    curve evaluation + pruning to strictly `best + latest` when intermediate
+    Critic checkpoints were pruned during training."""
+    import importlib.util
+    import os
+    import re
+    import subprocess
+
+    import yaml
+
+    repo_root = Path(__file__).resolve().parents[1]
+
+    # 1. Negative check first: --train-epochs 2 --train-steps 230 MUST fail (230 > 2*78=156).
+    bad_plan = subprocess.run(
+        [
+            "bash",
+            str(repo_root / "scripts/train/submit_colbench_train.sh"),
+            "--arm",
+            "3user_whiten",
+            "--train-epochs",
+            "2",
+            "--train-steps",
+            "230",
+            "--checkpoint-every",
+            "10",
+            "--dry-run",
+        ],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+    )
+    assert bad_plan.returncode == 2
+    assert "exceeds --train-epochs" in bad_plan.stderr
+
+    # 2. Valid 3-epoch / 230-step / ckpt_every=10 plan check:
+    for arm_arg in ("3user_whiten", "uacritic_turn_mean_nowarm"):
+        ok_plan = subprocess.run(
+            [
+                "bash",
+                str(repo_root / "scripts/train/submit_colbench_train.sh"),
+                "--arm",
+                arm_arg,
+                "--train-epochs",
+                "3",
+                "--train-steps",
+                "230",
+                "--checkpoint-every",
+                "10",
+                "--priority",
+                "4",
+                "--dry-run",
+            ],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert "epochs=3 steps=230 ckpt_every=10" in ok_plan.stdout
+        assert "priority=4" in ok_plan.stdout
+
+    # 3. Verify run_colbench_ppo.sh resolves distinct `-s230` trial directories and 29,440 episodes:
+    def _resolve_230(preset: str) -> dict:
+        proc = subprocess.run(
+            [
+                "bash",
+                str(repo_root / "scripts/colbench/run_colbench_ppo.sh"),
+                preset,
+                "formal",
+                "--check-config",
+            ],
+            cwd=repo_root,
+            env={
+                **os.environ,
+                "COLBENCH_PPO_ARTIFACT_ROOT": str(tmp_path),
+                "TRAIN_EPOCHS": "3",
+                "TRAIN_STEPS": "230",
+                "CHECKPOINT_EVERY": "10",
+                "ONLINE_EVAL_ENABLED": "0",
+            },
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        marker = "ColBench PPO resolved summary:\n"
+        clean_out = re.sub(r"\x1b\[[0-9;]*m", "", proc.stdout)
+        return yaml.safe_load(clean_out[clean_out.index(marker) + len(marker) :])
+
+    base_230 = _resolve_230("3user_whiten")
+    assert base_230["trial_name"] == "colbench-base-3user-whiten-s230"
+    assert base_230["total_train_epochs"] == 3
+    assert base_230["total_train_steps"] == 230
+    assert base_230["effective_episodes"] == 29440
+    assert base_230["saver_freq_steps"] == 10
+    assert base_230["critic_user_memory"] is False
+    assert base_230["adv_norm_mean_level"] == "batch"
+    assert base_230["user_loss_agg_mode"] == "none"
+
+    tmean_230 = _resolve_230("uacritic_turn_mean_nowarm")
+    assert tmean_230["trial_name"] == "colbench-m1-uacritic-turnmean64-nowarm-s230"
+    assert tmean_230["total_train_epochs"] == 3
+    assert tmean_230["total_train_steps"] == 230
+    assert tmean_230["effective_episodes"] == 29440
+    assert tmean_230["saver_freq_steps"] == 10
+    assert tmean_230["critic_user_memory"] is True
+    assert tmean_230["user_adv_norm"] is False
+    assert tmean_230["adv_norm_mean_level"] is None
+    assert tmean_230["user_loss_agg_mode"] == "turn_mean"
+    assert tmean_230["critic_path"] == tmean_230["actor_path"]
+    assert tmean_230["user_memory_init_path"] is None
+
+    # 4. Simulate all 23 checkpoints (step 10..230 across 3 epochs of 78 steps/epoch)
+    #    with in-training Critic pruning active (only latest Critic gs=229 kept),
+    #    and verify Stage-1 evaluates all 23 points and prunes strictly to best + latest!
+    spec = importlib.util.spec_from_file_location(
+        "eval_colbench_arm_ckpts_4gpu_230",
+        repo_root / "scripts/colbench/eval_colbench_arm_ckpts_4gpu.py",
+    )
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    ppo_runs = tmp_path / "ppo-runs-230"
+    run_root = (
+        ppo_runs
+        / "colbench-user-aware-ppo"
+        / "colbench-m1-uacritic-turnmean64-nowarm-s230"
+    )
+    def_dir = (
+        run_root
+        / "checkpoints"
+        / "root"
+        / "colbench-user-aware-ppo"
+        / "colbench-m1-uacritic-turnmean64-nowarm-s230"
+        / "default"
+    )
+    cri_dir = def_dir.parent / "critic"
+    (def_dir / "recover_checkpoint").mkdir(parents=True, exist_ok=True)
+    (cri_dir / "recover_checkpoint").mkdir(parents=True, exist_ok=True)
+
+    all_names: list[str] = []
+    for step_num in range(10, 231, 10):
+        gs = step_num - 1
+        ep = gs // 78
+        ep_step = gs % 78
+        cname = f"epoch{ep}epochstep{ep_step}globalstep{gs}"
+        all_names.append(cname)
+        cdir = def_dir / cname
+        cdir.mkdir(parents=True, exist_ok=True)
+        (cdir / "config.json").write_text('{"model_type":"qwen3"}')
+        (cdir / "model.safetensors").write_bytes(b"actor")
+        if gs == 229:
+            kdir = cri_dir / cname
+            kdir.mkdir(parents=True, exist_ok=True)
+            (kdir / "config.json").write_text('{"model_type":"qwen3"}')
+            (kdir / "model.safetensors").write_bytes(b"critic")
+
+    assert len(all_names) == 23
+    best_expected = "epoch2epochstep23globalstep179"  # Step 180
+    latest_expected = "epoch2epochstep73globalstep229"  # Step 230
+
+    test_jsonl = tmp_path / "test_230.jsonl"
+    test_jsonl.write_text(
+        json.dumps(
+            {
+                "problem_description": "Write f(x).",
+                "ground_truth": "def f(x):\n    return x + 1\n",
+                "test_cases": {"t1": "f(1)"},
+            }
+        )
+        + "\n"
+    )
+
+    def fake_eval_23(*, checkpoint_path, policy_base_url, **kwargs):
+        _ = (policy_base_url, kwargs)
+        cname = Path(checkpoint_path).name
+        parsed = mod.parse_ckpt_dirname(cname)
+        assert parsed is not None
+        step_n = parsed[2] + 1
+        # Peak at Step 180 (0.740), latest Step 230 at 0.705:
+        score = 0.740 if step_n == 180 else (0.500 + 0.0009 * step_n)
+        return {
+            "metrics": {
+                "eval/reward_mean": score,
+                "eval/pass_frac": score,
+                "eval/strict_pass": score - 0.10,
+                "eval/qwen3-4b/strict_pass": score - 0.05,
+                "eval/qwen35-4b/strict_pass": score - 0.20,
+                "eval/qwen38-27b/strict_pass": score - 0.05,
+            },
+            "users": ["qwen3-4b", "qwen35-4b", "qwen38-27b"],
+            "tasks_per_user": 1,
+            "wall_sec": 0.1,
+        }
+
+    monkeypatch.setattr(mod, "evaluate_seen_users_on_dedicated_server", fake_eval_23)
+
+    summary = mod.evaluate_all_checkpoints(
+        run_root=run_root,
+        policy_urls=["http://127.0.0.1:30091"],
+        per_gpu_concurrency=4,
+        wait_final_globalstep=229,
+        test_file_override=str(test_jsonl),
+        num_eval_tasks_override=1,
+        sweeper_script=repo_root / "scripts/ailab/checkpoint_stage_sweeper.sh",
+        prune_non_best_latest=True,
+        finalize_staging=True,
+        prune_recover=True,
+    )
+
+    assert summary["num_evaluated_checkpoints"] == 23
+    assert summary["best_checkpoint"]["step_num"] == 180
+    assert summary["best_checkpoint"]["checkpoint_name"] == best_expected
+    assert summary["latest_checkpoint"]["step_num"] == 230
+    assert summary["latest_checkpoint"]["checkpoint_name"] == latest_expected
+
+    remaining_actor = sorted(p.name for p in def_dir.iterdir() if p.is_dir())
+    assert remaining_actor == sorted([best_expected, latest_expected])
+    remaining_critic = sorted(p.name for p in cri_dir.iterdir() if p.is_dir())
+    assert remaining_critic == [latest_expected]
+    assert not (def_dir / "recover_checkpoint").exists()
+    assert not (cri_dir / "recover_checkpoint").exists()

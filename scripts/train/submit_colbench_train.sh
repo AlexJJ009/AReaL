@@ -35,6 +35,7 @@ JOB_NAME="${JOB_NAME:-}"
 PRIVILEGED="${PRIVILEGED:-auto}"
 CHECKPOINT_EVERY="${CHECKPOINT_EVERY:-20}"
 TRAIN_STEPS="${TRAIN_STEPS:-160}"
+TRAIN_EPOCHS="${TRAIN_EPOCHS:-}"
 ONLINE_EVAL_ENABLED="${ONLINE_EVAL_ENABLED:-0}"
 POST_TRAIN_EVAL_PRUNE="${POST_TRAIN_EVAL_PRUNE:-1}"
 POST_TRAIN_UNSEEN_EVAL="${POST_TRAIN_UNSEEN_EVAL:-1}"
@@ -63,7 +64,8 @@ Options:
   --arm-name DIR_NAME          [custom] Explicit output directory name under study root
   --ovr KEY=VAL                [custom] Repeatable extra Hydra/CLI override passed to train.py
   --checkpoint-every N         Save cadence in steps (default: 20)
-  --train-steps N              Total training steps (default: 160)
+  --train-steps N              Total training steps (default: 160; 3 full epochs ~= 230-234)
+  --train-epochs N             Total training epochs (default: 3, auto-scaled if steps > 234)
   --online-eval 0|1            Enable in-training online eval (default: 0)
   --post-train-eval 0|1        Run fast 3+1 Seen-3 eval + prune best+latest (default: 1)
   --unseen-eval 0|1            Run Stage-2 Unseen eval on best+latest (default: 1)
@@ -94,6 +96,7 @@ while [[ $# -gt 0 ]]; do
     --ovr) EXTRA_OVRS+=("$2"); CUSTOM_FLAG_SET=1; shift 2 ;;
     --checkpoint-every) CHECKPOINT_EVERY="$2"; shift 2 ;;
     --train-steps) TRAIN_STEPS="$2"; shift 2 ;;
+    --train-epochs) TRAIN_EPOCHS="$2"; shift 2 ;;
     --online-eval) ONLINE_EVAL_ENABLED="$2"; shift 2 ;;
     --post-train-eval) POST_TRAIN_EVAL_PRUNE="$2"; shift 2 ;;
     --unseen-eval) POST_TRAIN_UNSEEN_EVAL="$2"; shift 2 ;;
@@ -128,6 +131,30 @@ if [[ "${ARM}" == *_nowarm && ( "${BASE_ARM}" == "1user_whiten" || "${BASE_ARM}"
   exit 2
 fi
 
+if ! [[ "${TRAIN_STEPS}" =~ ^[0-9]+$ ]] || (( TRAIN_STEPS < 1 )); then
+  echo "ERROR: --train-steps must be a positive integer (got '${TRAIN_STEPS}')" >&2
+  exit 2
+fi
+if ! [[ "${CHECKPOINT_EVERY}" =~ ^[0-9]+$ ]] || (( CHECKPOINT_EVERY < 1 )); then
+  echo "ERROR: --checkpoint-every must be a positive integer (got '${CHECKPOINT_EVERY}')" >&2
+  exit 2
+fi
+if [[ -z "${TRAIN_EPOCHS}" ]]; then
+  if (( TRAIN_STEPS <= 234 )); then
+    TRAIN_EPOCHS=3
+  else
+    TRAIN_EPOCHS=$(( (TRAIN_STEPS + 77) / 78 ))
+  fi
+fi
+if ! [[ "${TRAIN_EPOCHS}" =~ ^[0-9]+$ ]] || (( TRAIN_EPOCHS < 1 )); then
+  echo "ERROR: --train-epochs must be a positive integer (got '${TRAIN_EPOCHS}')" >&2
+  exit 2
+fi
+if (( TRAIN_STEPS > TRAIN_EPOCHS * 78 )); then
+  echo "ERROR: --train-steps (${TRAIN_STEPS}) exceeds --train-epochs (${TRAIN_EPOCHS}) * 78 steps/epoch = $(( TRAIN_EPOCHS * 78 ))" >&2
+  exit 2
+fi
+
 EXTRA_OVRS_B64=""
 if [[ "${#EXTRA_OVRS[@]}" -gt 0 ]]; then
   EXTRA_OVRS_B64="$(printf '%s\n' "${EXTRA_OVRS[@]}" | base64 -w0)"
@@ -138,7 +165,7 @@ if [[ "${DO_SUBMIT}" -eq 1 ]]; then
   SUB_FLAG="--submit"
 fi
 
-echo "[PLAN] colbench train: arm=${ARM} (users=${COLBENCH_USERS} cmem=${COLBENCH_CRITIC_MEM} adv=${COLBENCH_ADV_NORM} agg=${COLBENCH_LOSS_AGG} warmup=${WARMUP_KIND} name=${COLBENCH_ARM_NAME:-<auto>}) steps=${TRAIN_STEPS} ckpt_every=${CHECKPOINT_EVERY} online_eval=${ONLINE_EVAL_ENABLED} post_eval_prune=${POST_TRAIN_EVAL_PRUNE} unseen_eval=${POST_TRAIN_UNSEEN_EVAL} (${POST_TRAIN_UNSEEN_POOL}) priority=${PRIORITY} node_tag=${NODE_TAG:-<any>}"
+echo "[PLAN] colbench train: arm=${ARM} (users=${COLBENCH_USERS} cmem=${COLBENCH_CRITIC_MEM} adv=${COLBENCH_ADV_NORM} agg=${COLBENCH_LOSS_AGG} warmup=${WARMUP_KIND} name=${COLBENCH_ARM_NAME:-<auto>}) epochs=${TRAIN_EPOCHS} steps=${TRAIN_STEPS} ckpt_every=${CHECKPOINT_EVERY} online_eval=${ONLINE_EVAL_ENABLED} post_eval_prune=${POST_TRAIN_EVAL_PRUNE} unseen_eval=${POST_TRAIN_UNSEEN_EVAL} (${POST_TRAIN_UNSEEN_POOL}) priority=${PRIORITY} node_tag=${NODE_TAG:-<any>}"
 if [[ "${DO_SUBMIT}" -eq 0 ]] && ! command -v rjob >/dev/null 2>&1; then
   echo "[DRY-RUN] Would invoke scripts/colbench/submit_colbench_4gpu_rjob.sh --arm ${ARM} ${SUB_FLAG}"
   echo "[DRY-RUN] (rjob CLI not installed locally; plan validated successfully)"
@@ -150,6 +177,7 @@ exec env \
   NODE_TAG="${NODE_TAG}" \
   JOB_NAME="${JOB_NAME}" \
   PRIVILEGED="${PRIVILEGED}" \
+  TRAIN_EPOCHS="${TRAIN_EPOCHS}" \
   TRAIN_STEPS="${TRAIN_STEPS}" \
   CHECKPOINT_EVERY="${CHECKPOINT_EVERY}" \
   ONLINE_EVAL_ENABLED="${ONLINE_EVAL_ENABLED}" \
