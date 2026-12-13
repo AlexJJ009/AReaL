@@ -77,10 +77,27 @@ def build_openai_chat_payload(
     return payload
 
 
+CRITIC_REFERENCE_HEADER = (
+    "Privileged context for value estimation. The Python code below is the hidden"
+    " reference solution given to the simulated user of this conversation to answer"
+    " the assistant's clarification questions. The assistant never sees this code."
+    " Use it to estimate how likely the conversation is to end with a solution that"
+    " passes all unit tests, and to tell whether later user answers and assistant"
+    " drafts follow or deviate from this reference."
+)
+
+
 def render_critic_reference_prefix(ground_truth: str) -> str:
     """Format hidden ground-truth reference when ``critic_user_scenario=True``."""
+    body = ground_truth.strip()
+    if not body:
+        return ""
     return (
-        f"<user_hidden_reference>\n{ground_truth.strip()}\n</user_hidden_reference>\n"
+        "<|im_start|>system\n<user_hidden_reference>\n"
+        + CRITIC_REFERENCE_HEADER
+        + "\n\n"
+        + body
+        + "\n</user_hidden_reference><|im_end|>\n"
     )
 
 

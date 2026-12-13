@@ -1307,3 +1307,154 @@ def test_require_answer_format_turn10_gate_cli_and_dedup(tmp_path: Path, monkeyp
         assert "fmt_gate=1" in sub.stdout
         assert 'REQUIRE_ANSWER_FORMAT="1"' in sub.stdout
         assert expected_trial in sub.stdout
+
+
+def test_critic_user_scenario_privileged_reference_prefix_and_isolation(
+    monkeypatch, tmp_path: Path
+):
+    import torch
+
+    from examples.colbench.workflow import (
+        CRITIC_REFERENCE_HEADER,
+        render_critic_reference_prefix,
+    )
+    from examples.tau2.user_memory import OnlineUserMemory
+
+    from areal.trainer.ppo.critic_input import (
+        actor_input,
+        align_critic_values,
+        prepare_critic_input,
+    )
+
+    tok = FakeChatMLTokenizer()
+    gt_code = (
+        "def calculate_total_tips(tip_amounts, individuals_tipped):\n"
+        "    return sum(tip_amounts.values()) * len(individuals_tipped)\n"
+    )
+    rendered_ref = render_critic_reference_prefix(gt_code)
+    assert rendered_ref.startswith("<|im_start|>system\n<user_hidden_reference>\n")
+    assert rendered_ref.endswith("\n</user_hidden_reference><|im_end|>\n")
+    assert CRITIC_REFERENCE_HEADER in rendered_ref
+    assert gt_code.strip() in rendered_ref
+    assert render_critic_reference_prefix("   ") == ""
+
+    task = {
+        "task_id": 15,
+        "problem_description": "Write calculate_total_tips(tip_amounts, individuals_tipped).",
+        "ground_truth": gt_code,
+        "test_cases": json.dumps(
+            {"t1": "calculate_total_tips({'delivery': 5, 'cleaning': 3}, [10, 5])"}
+        ),
+        "user_id": 2,
+    }
+    econfig = {
+        "max_steps": 10,
+        "max_completion_tokens": 256,
+        "context_window_tokens": 4096,
+        "enable_thinking": False,
+        "reward_mode": "pass_frac",
+        "prompt_format": "chat",
+        "user_llm": "openai/Qwen/Qwen3.8-27B-FP8",
+        "user_llm_base_url": "http://127.0.0.1:23000/v1",
+        "user_pool": [
+            {
+                "name": "qwen3-4b",
+                "user_llm": "openai/Qwen/Qwen3-4B-Instruct-2507",
+                "user_llm_base_url": "http://127.0.0.1:23001/v1",
+            },
+            {
+                "name": "qwen35-4b",
+                "user_llm": "openai/Qwen/Qwen3.5-4B",
+                "user_llm_base_url": "http://127.0.0.1:23002/v1",
+            },
+            {
+                "name": "qwen38-27b",
+                "user_llm": "openai/Qwen/Qwen3.8-27B-FP8",
+                "user_llm_base_url": "http://127.0.0.1:23000/v1",
+            },
+        ],
+    }
+
+    async def fake_query_user(self, **kwargs):
+        return (
+            "Sum all values in tip_amounts and multiply by len(individuals_tipped).",
+            12,
+        )
+
+    monkeypatch.setattr(
+        ColBenchRolloutWorkflow, "_query_user_simulator", fake_query_user
+    )
+
+    final_ans = (
+        "I WANT TO ANSWER:\n```python\n"
+        "def calculate_total_tips(tip_amounts, individuals_tipped):\n"
+        "    return sum(tip_amounts.values()) * len(individuals_tipped)\n```"
+    )
+    wf_train = ColBenchRolloutWorkflow(
+        econfig=econfig,
+        gconfig={"max_new_tokens": 256, "temperature": 1.0},
+        tokenizer_path=tok,
+        critic_user_scenario=True,
+    )
+    eng = FakeInferenceEngine(
+        tok,
+        [
+            ("How should tip_amounts and individuals_tipped be combined?", True),
+            (final_ans, True),
+        ],
+    )
+    group = asyncio.run(wf_train.arun_episode(eng, task))
+    assert "critic_prefix_input_ids" in group
+    assert "critic_prefix_lengths" in group
+
+    # Eval workflow must never emit privileged critic prefix even if critic_user_scenario=True:
+    wf_eval = ColBenchRolloutWorkflow(
+        econfig=econfig,
+        gconfig={"max_new_tokens": 256, "temperature": 0.0},
+        tokenizer_path=tok,
+        evaluation=True,
+        critic_user_scenario=True,
+    )
+    assert wf_eval.critic_user_scenario is False
+
+    # Compose <user_memory> + <user_hidden_reference> and verify strict Actor/Critic isolation:
+    mem = OnlineUserMemory(
+        ["qwen3-4b", "qwen35-4b", "qwen38-27b"],
+        loss_agg_mode="turn_sqrt",
+        turn_min_tokens=64,
+    )
+    mem.attach_critic_memory_prefix([group], tok, include_user_name=True)
+
+    act_batch = actor_input(group)
+    assert "critic_prefix_input_ids" not in act_batch
+    assert "critic_prefix_lengths" not in act_batch
+    actor_decoded = tok.decode(act_batch["input_ids"][0].tolist())
+    assert "<user_memory>" not in actor_decoded
+    assert "<user_hidden_reference>" not in actor_decoded
+    assert CRITIC_REFERENCE_HEADER not in actor_decoded
+
+    crit_batch = prepare_critic_input(group)
+    critic_decoded = tok.decode(crit_batch["input_ids"][0].tolist())
+    assert critic_decoded.index("<user_memory>") < critic_decoded.index(
+        "<user_hidden_reference>"
+    )
+    assert critic_decoded.index("<user_hidden_reference>") < critic_decoded.index(
+        AGENT_SYSTEM_PROMPT
+    )
+    pref_len = int(group["critic_prefix_lengths"][0].item())
+    assert int(crit_batch["loss_mask"][0, :pref_len].sum().item()) == 0
+    fake_vals = torch.arange(
+        crit_batch["input_ids"].shape[1], dtype=torch.float32
+    ).unsqueeze(0)
+    aligned = align_critic_values(fake_vals, group)
+    assert aligned.shape == group["input_ids"].shape
+    torch.testing.assert_close(
+        aligned[0],
+        torch.arange(
+            pref_len,
+            pref_len + group["input_ids"].shape[1],
+            dtype=torch.float32,
+        ),
+        rtol=0.0,
+        atol=0.0,
+    )
