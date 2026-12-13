@@ -100,6 +100,7 @@ ulimit -n 65536 2>/dev/null || true
 CONFIG="${TAU2_PPO_CONFIG:-config_user_aware_ppo.yaml}"
 CHECKPOINT_EVERY="${TAU2_CHECKPOINT_EVERY:-10}"
 CHECKPOINT_KEEP="${TAU2_CHECKPOINT_KEEP:-2}"
+CRITIC_CHECKPOINT_KEEP="${TAU2_CRITIC_CHECKPOINT_KEEP:-${CHECKPOINT_KEEP}}"
 CHECKPOINT_KEEP_MODE="${TAU2_CHECKPOINT_KEEP_MODE:-best_latest}"
 BEST_METRIC="${TAU2_BEST_METRIC:-eval/reward_mean}"
 STAGE_TO_GDRIVE="${TAU2_STAGE_TO_GDRIVE:-1}"
@@ -151,21 +152,29 @@ PY
 # by BEST_METRIC (if present in engine_dir) plus the newest remaining slots.
 checkpoint_sweep_once() {
   local base="$1" keep="$2" run_root="${3:-}" mode="${4:-${CHECKPOINT_KEEP_MODE}}"
-  local metric="${5:-${BEST_METRIC}}"
-  local engine_dir n i best_name=""
+  local metric="${5:-${BEST_METRIC}}" critic_keep="${6:-${CRITIC_CHECKPOINT_KEEP}}"
+  local engine_dir engine_keep n i best_name=""
   [[ -n "${base}" && -d "${base}" ]] || return 0
   if [[ "${mode}" == "best_latest" && "${keep}" -ge 2 && -n "${run_root}" ]]; then
     best_name="$(resolve_best_checkpoint_name "${run_root}" "${metric}")"
   fi
   while IFS= read -r engine_dir; do
+    engine_keep="${keep}"
+    if [[ "${engine_dir}" == */critic ]]; then
+      engine_keep="${critic_keep}"
+    fi
     local -a ckpts=()
-    while IFS= read -r line; do ckpts+=("${line#* }"); done < <(
+    while IFS= read -r line; do
+      local cname="${line#* }"
+      [[ -f "${engine_dir}/${cname}/config.json" ]] || continue
+      ckpts+=("${cname}")
+    done < <(
       find "${engine_dir}" -mindepth 1 -maxdepth 1 -type d -name 'epoch*globalstep*' -printf '%f\n' 2>/dev/null \
         | sed -E 's/.*globalstep([0-9]+)$/\1 &/' | sort -n)
     n=${#ckpts[@]}
-    (( n > keep )) || continue
+    (( n > engine_keep )) || continue
     local has_best=0
-    if [[ -n "${best_name}" ]]; then
+    if [[ -n "${best_name}" && "${engine_keep}" -ge 2 ]]; then
       for c in "${ckpts[@]}"; do
         if [[ "${c}" == "${best_name}" ]]; then
           has_best=1
@@ -177,7 +186,7 @@ checkpoint_sweep_once() {
     if (( has_best )); then
       keep_set+=("${best_name}")
     fi
-    for (( i = n - 1; i >= 0 && ${#keep_set[@]} < keep; i-- )); do
+    for (( i = n - 1; i >= 0 && ${#keep_set[@]} < engine_keep; i-- )); do
       local cand="${ckpts[$i]}"
       if (( has_best )) && [[ "${cand}" == "${best_name}" ]]; then
         continue
@@ -206,12 +215,14 @@ run_checkpoint_sweep() {
     PPO_RUNS_ROOT="${ARTIFACT_ROOT}" \
     STAGING_ROOT="${GDRIVE_STAGING_ROOT}" \
     CHECKPOINT_KEEP="${CHECKPOINT_KEEP}" \
+    ACTOR_CHECKPOINT_KEEP="${CHECKPOINT_KEEP}" \
+    CRITIC_CHECKPOINT_KEEP="${CRITIC_CHECKPOINT_KEEP}" \
     CHECKPOINT_KEEP_MODE="${CHECKPOINT_KEEP_MODE}" \
     BEST_METRIC="${BEST_METRIC}" \
     REQUIRE_EVAL_EVIDENCE="${TAU2_REQUIRE_EVAL_EVIDENCE:-auto}" \
       bash "${GDRIVE_SWEEPER_SCRIPT}" "${action}" "${run_root}"
   else
-    checkpoint_sweep_once "${run_root}/checkpoints" "${CHECKPOINT_KEEP}" "${run_root}" "${CHECKPOINT_KEEP_MODE}" "${BEST_METRIC}"
+    checkpoint_sweep_once "${run_root}/checkpoints" "${CHECKPOINT_KEEP}" "${run_root}" "${CHECKPOINT_KEEP_MODE}" "${BEST_METRIC}" "${CRITIC_CHECKPOINT_KEEP}"
   fi
 }
 

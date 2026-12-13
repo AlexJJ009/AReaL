@@ -21,10 +21,12 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import queue
 import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -881,7 +883,9 @@ def plan_eval_layout(
         return plan_3gpu_layout(judge_mode, gpus, user_order=user_order, port_offset=po)
     if len(gpus) == 4:
         return plan_4gpu_layout(judge_mode, gpus, user_order=user_order, port_offset=po)
-    raise ValueError(f"Expected 1, 2, 3, or 4 GPUs, got {gpus}")
+    if len(gpus) == 6:
+        return plan_6gpu_layout(judge_mode, gpus, user_order=user_order, port_offset=po)
+    raise ValueError(f"Expected 1, 2, 3, 4, or 6 GPUs, got {gpus}")
 
 
 def plan_3gpu_layout(
@@ -992,12 +996,127 @@ def plan_4gpu_layout(
         "serial_by_user": False,
         "policy_gpu": g3,
         "policy_port": 22020 + po,
+        "policy_gpus": [g3],
+        "policy_ports": [22020 + po],
         "policy_mem": 0.82,
         "policy_bs": 128,
         "judge_proxy_port": 30099 + po,
         "user_slots": user_slots,
         "judge_slot": judge_slot,
     }
+
+
+def plan_6gpu_layout(
+    judge_mode: str,
+    gpus: list[int],
+    user_order: tuple[str, ...] = UNSEEN_USER_ORDER,
+    port_offset: int = 0,
+) -> dict:
+    """Plan GPU placements for 6 GPUs with multi-policy parallel slots:
+    - external: up to 4 dedicated User GPUs + remaining (2..5) concurrent Policy GPUs
+    - local-fp8 / local-8b: 1..3 User GPUs + 1 dedicated Judge GPU + remaining (2..4) Policy GPUs
+    """
+    if len(gpus) != 6:
+        raise ValueError(f"Expected 6 GPUs, got {gpus}")
+    if judge_mode not in SUPPORTED_JUDGE_MODES:
+        raise ValueError(f"Unsupported judge_mode: {judge_mode!r}")
+    po = int(port_offset)
+    n_users = max(1, len(user_order))
+    if judge_mode == "external":
+        n_user_gpus = min(n_users, 4)
+        user_gpus = list(gpus[:n_user_gpus])
+        policy_gpus = list(gpus[n_user_gpus:])
+        user_slots = _pack_users_onto_gpus(user_order, user_gpus, max_gpu_mem=0.84)
+        judge_slot = None
+    else:
+        if n_users == 1:
+            n_user_gpus = 1
+        elif n_users <= 3:
+            n_user_gpus = 2
+        else:
+            n_user_gpus = 3
+        user_gpus = list(gpus[:n_user_gpus])
+        judge_gpu = gpus[n_user_gpus]
+        policy_gpus = list(gpus[n_user_gpus + 1 :])
+        user_slots = _pack_users_onto_gpus(user_order, user_gpus, max_gpu_mem=0.86)
+        if judge_mode == "local-8b":
+            judge_slot = {
+                "gpu": judge_gpu,
+                "port": 31010 + po,
+                "mem_fraction": 0.78,
+                "max_bs": 80,
+            }
+        else:  # local-fp8
+            judge_slot = {
+                "gpu": judge_gpu,
+                "port": 31010 + po,
+                "mem_fraction": 0.80,
+                "max_bs": 64,
+            }
+    policy_ports = [22020 + po + idx * 10 for idx in range(len(policy_gpus))]
+    return {
+        "gpus": list(gpus),
+        "serial_1gpu": False,
+        "serial_by_user": False,
+        "policy_gpu": policy_gpus[0],
+        "policy_port": policy_ports[0],
+        "policy_gpus": policy_gpus,
+        "policy_ports": policy_ports,
+        "policy_mem": 0.82,
+        "policy_bs": 128,
+        "judge_proxy_port": 30099 + po,
+        "user_slots": user_slots,
+        "judge_slot": judge_slot,
+    }
+
+
+def parse_user_max_tokens_map(raw: str | None) -> dict[str, int]:
+    """Parse `user:tokens[,user:tokens]` (or `user=tokens`) into per-user max_tokens overrides."""
+    if not raw or not raw.strip():
+        return {}
+    out: dict[str, int] = {}
+    for item in raw.split(","):
+        tok = item.strip()
+        if not tok:
+            continue
+        sep = "=" if "=" in tok else ":"
+        if sep not in tok:
+            raise ValueError(
+                f"Invalid --user-max-tokens-map entry {tok!r}; expected USER:TOKENS"
+            )
+        u, val = tok.split(sep, 1)
+        u = u.strip()
+        mt = int(val.strip())
+        if not u or mt <= 0:
+            raise ValueError(
+                f"Invalid --user-max-tokens-map entry {tok!r}; tokens must be > 0"
+            )
+        out[u] = mt
+    return out
+
+
+def parse_user_out_roots(raw: str | None) -> dict[str, Path]:
+    """Parse `user=path[,user=path]` into per-user output root directories."""
+    if not raw or not raw.strip():
+        return {}
+    out: dict[str, Path] = {}
+    for item in raw.split(","):
+        tok = item.strip()
+        if not tok:
+            continue
+        if "=" not in tok:
+            raise ValueError(
+                f"Invalid --user-out-roots entry {tok!r}; expected USER=PATH"
+            )
+        u, p = tok.split("=", 1)
+        u = u.strip()
+        p = p.strip()
+        if not u or not p:
+            raise ValueError(
+                f"Invalid --user-out-roots entry {tok!r}; expected non-empty USER=PATH"
+            )
+        out[u] = Path(p)
+    return out
 
 
 def normalize_base_url(url: str) -> str:
@@ -1627,8 +1746,23 @@ def write_summary(
     nb_trials: int,
     max_steps: int,
     user_order: tuple[str, ...] = UNSEEN_USER_ORDER,
+    user_out_roots: dict[str, Path] | None = None,
+    summary_json_path: Path | None = None,
+    skip_tau2: bool = False,
+    skip_nb: bool = False,
 ) -> Path:
-    """Write incremental Markdown summary across unseen τ² and AgentNoiseBench users."""
+    """Write incremental Markdown (+ optional JSON) summary across τ² and AgentNoiseBench users."""
+
+    def _u_tau2(u: str) -> Path:
+        if user_out_roots and u in user_out_roots:
+            return user_out_roots[u] / "tau2"
+        return tau2_out
+
+    def _u_nb(u: str) -> Path:
+        if user_out_roots and u in user_out_roots:
+            return user_out_roots[u] / f"noisebench-ms{max_steps}"
+        return nb_out
+
     hdr_cols = " | ".join(f"{u} (A / R / All)" for u in user_order)
     sep_cols = " | ".join("---" for _ in user_order)
     lines = [
@@ -1641,12 +1775,16 @@ def write_summary(
         f"| Checkpoint | {hdr_cols} | Unseen Macro (A / R / All) |",
         f"| --- | {sep_cols} | --- |",
     ]
+    ckpt_records: list[dict] = []
+    all_tau2_complete = True
     for c in ckpts:
         name = c["name"]
         cells = []
         vals = {"a": [], "r": [], "all": []}
+        per_user_json: dict[str, dict] = {}
+        completed_u = 0
         for u in user_order:
-            sp = tau2_out / f"{name}__{u}" / "summary.json"
+            sp = _u_tau2(u) / f"{name}__{u}" / "summary.json"
             if sp.exists():
                 try:
                     d = json.loads(sp.read_text())
@@ -1663,24 +1801,47 @@ def write_summary(
                     if all_v is None:
                         all_v = off.get("pass1_mean")
                     if a is not None and r is not None and all_v is not None:
-                        vals["a"].append(a)
-                        vals["r"].append(r)
-                        vals["all"].append(all_v)
-                        tag = "" if d.get("status") == "complete" else "*"
+                        is_comp = d.get("status") == "complete"
+                        if is_comp:
+                            completed_u += 1
+                        vals["a"].append(float(a))
+                        vals["r"].append(float(r))
+                        vals["all"].append(float(all_v))
+                        per_user_json[u] = {
+                            "airline": round(float(a), 6),
+                            "retail": round(float(r), 6),
+                            "all": round(float(all_v), 6),
+                            "complete": bool(is_comp),
+                        }
+                        tag = "" if is_comp else "*"
                         cells.append(f"{a:.3f} / {r:.3f} / {all_v:.3f}{tag}")
                         continue
                 except Exception:
                     pass
             cells.append("-")
-        if len(vals["all"]) == len(user_order) and len(user_order) > 0:
-            nu = len(user_order)
-            macro = (
-                f"**{sum(vals['a']) / nu:.3f} / {sum(vals['r']) / nu:.3f} / "
-                f"{sum(vals['all']) / nu:.3f}**"
-            )
+        nu = len(user_order)
+        if completed_u < nu:
+            all_tau2_complete = False
+        if len(vals["all"]) == nu and nu > 0:
+            ma = sum(vals["a"]) / nu
+            mr = sum(vals["r"]) / nu
+            mall = sum(vals["all"]) / nu
+            macro = f"**{ma:.3f} / {mr:.3f} / {mall:.3f}**"
         else:
+            ma = mr = mall = None
             macro = "-"
         lines.append(f"| `{name}` | {' | '.join(cells)} | {macro} |")
+        ckpt_records.append(
+            {
+                "name": name,
+                "completed_users": completed_u,
+                "total_users": nu,
+                "macro_airline": round(ma, 6) if ma is not None else None,
+                "macro_retail": round(mr, 6) if mr is not None else None,
+                "macro_all": round(mall, 6) if mall is not None else None,
+                "per_user": per_user_json,
+            }
+        )
 
     lines.extend(
         [
@@ -1694,7 +1855,7 @@ def write_summary(
     for c in ckpts:
         name = c["name"]
         for u in user_order:
-            prof = compute_tau2_heterogeneity_profile(tau2_out / f"{name}__{u}")
+            prof = compute_tau2_heterogeneity_profile(_u_tau2(u) / f"{name}__{u}")
             if prof is None:
                 continue
             tok_str = (
@@ -1713,7 +1874,9 @@ def write_summary(
 
     tool_names = [n for n, _, _, _ in ev.NB_CONDITIONS if n.startswith("tool_")]
     user_names = [n for n, _, _, _ in ev.NB_CONDITIONS if n.startswith("user_")]
+    all_nb_complete = True
     for u in user_order:
+        u_nb_dir = _u_nb(u)
         lines.extend(
             [
                 "",
@@ -1729,8 +1892,8 @@ def write_summary(
             done = tot_sims = ie_sims = 0
             for dom in ev.NB_DOMAINS:
                 for cond_name, _, _, _ in ev.NB_CONDITIONS:
-                    p = nb_out / name / u / f"{dom}_{cond_name}.json"
-                    if is_nb_done(nb_out, name, u, dom, cond_name, nb_trials):
+                    p = u_nb_dir / name / u / f"{dom}_{cond_name}.json"
+                    if is_nb_done(u_nb_dir, name, u, dom, cond_name, nb_trials):
                         done += 1
                         sims = json.loads(p.read_text()).get("simulations", [])
                         tot_sims += len(sims)
@@ -1741,6 +1904,8 @@ def write_summary(
                             for s in valid
                         ]
                         res[(dom, cond_name)] = sum(rews) / len(rews) if rews else 0.0
+            if done < len(ev.NB_DOMAINS) * len(ev.NB_CONDITIONS):
+                all_nb_complete = False
 
             def fmt(dom: str, keys: list[str]) -> str:
                 vs = [res[(dom, k)] for k in keys if (dom, k) in res]
@@ -1756,9 +1921,29 @@ def write_summary(
                 f"{fmt('retail', ['clean'])} | {fmt('retail', tool_names)} | {fmt('retail', user_names)} | {ie_str} | {done}/24 |"
             )
 
+    md_text = "\n".join(lines) + "\n"
     out_path = out_root / "SUMMARY.md"
     out_root.mkdir(parents=True, exist_ok=True)
-    out_path.write_text("\n".join(lines) + "\n")
+    out_path.write_text(md_text)
+    if summary_json_path is not None:
+        summary_json_path.parent.mkdir(parents=True, exist_ok=True)
+        overall_complete = bool(
+            len(ckpts) > 0
+            and (skip_tau2 or all_tau2_complete)
+            and (skip_nb or all_nb_complete)
+        )
+        payload = {
+            "complete": overall_complete,
+            "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            "users": list(user_order),
+            "skip_tau2": bool(skip_tau2),
+            "skip_nb": bool(skip_nb),
+            "checkpoints": ckpt_records,
+        }
+        tmp_json = summary_json_path.with_suffix(".json.tmp")
+        tmp_json.write_text(json.dumps(payload, indent=2) + "\n")
+        tmp_json.replace(summary_json_path)
+        summary_json_path.with_suffix(".md").write_text(md_text)
     return out_path
 
 
@@ -1932,6 +2117,22 @@ def main() -> None:
         default=None,
         help="Optional per-turn max_tokens cap for user simulator LLM calls (applies to both τ² and AgentNoiseBench).",
     )
+    ap.add_argument(
+        "--user-max-tokens-map",
+        default=None,
+        help="Optional per-user max_tokens overrides (`USER:TOKENS[,USER:TOKENS]`, e.g. `glm-4.7-flash:512`).",
+    )
+    ap.add_argument(
+        "--user-out-roots",
+        default=None,
+        help="Optional per-user output root overrides (`USER=PATH[,USER=PATH]`) for single-pass multi-user runs.",
+    )
+    ap.add_argument(
+        "--summary-json",
+        type=Path,
+        default=None,
+        help="Optional JSON path (plus sibling .md) to record self-contained run summary.",
+    )
     ap.add_argument("--skip-tau2", action="store_true")
     ap.add_argument("--skip-nb", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
@@ -1945,6 +2146,18 @@ def main() -> None:
         raise ValueError(
             f"Unknown users: {unknown_u}; available: {sorted(all_specs.keys())}"
         )
+    user_mt_map = parse_user_max_tokens_map(args.user_max_tokens_map)
+    unknown_mt = [u for u in user_mt_map if u not in all_specs]
+    if unknown_mt:
+        raise ValueError(
+            f"Unknown users in --user-max-tokens-map: {unknown_mt}; available: {sorted(all_specs.keys())}"
+        )
+    user_out_roots = parse_user_out_roots(args.user_out_roots)
+    unknown_roots = [u for u in user_out_roots if u not in all_specs]
+    if unknown_roots:
+        raise ValueError(
+            f"Unknown users in --user-out-roots: {unknown_roots}; available: {sorted(all_specs.keys())}"
+        )
     port_offset = int(args.port_offset or 0)
     user_specs = {}
     for u in user_order:
@@ -1952,6 +2165,8 @@ def main() -> None:
         sp["port"] = int(sp["port"]) + port_offset
         if args.user_max_tokens is not None:
             sp["max_tokens"] = int(args.user_max_tokens)
+        if u in user_mt_map:
+            sp["max_tokens"] = int(user_mt_map[u])
         user_specs[u] = sp
     layout = plan_eval_layout(
         args.judge_mode, gpus, user_order=user_order, port_offset=port_offset
@@ -2008,14 +2223,49 @@ def main() -> None:
     ckpts = resolve_checkpoints(ckpt_names, arm_run_root=args.arm_run_root)
     tau2_out = args.out_root / "tau2"
     nb_out = args.out_root / f"noisebench-ms{args.max_steps}"
+
+    def tau2_out_for_user(u: str) -> Path:
+        return (user_out_roots[u] / "tau2") if u in user_out_roots else tau2_out
+
+    def nb_out_for_user(u: str) -> Path:
+        return (
+            (user_out_roots[u] / f"noisebench-ms{args.max_steps}")
+            if u in user_out_roots
+            else nb_out
+        )
+
+    summary_lock = threading.Lock()
+
+    def sync_summary() -> Path:
+        with summary_lock:
+            return write_summary(
+                args.out_root,
+                tau2_out,
+                nb_out,
+                ckpts,
+                args.nb_trials,
+                args.max_steps,
+                user_order=user_order,
+                user_out_roots=user_out_roots or None,
+                summary_json_path=args.summary_json,
+                skip_tau2=args.skip_tau2,
+                skip_nb=args.skip_nb,
+            )
+
     for c in ckpts:
-        m_t2 = [u for u in user_order if not is_tau2_done(tau2_out, c["name"], u)]
+        m_t2 = [
+            u
+            for u in user_order
+            if not is_tau2_done(tau2_out_for_user(u), c["name"], u)
+        ]
         m_nb = [
             (u, d, cond[0])
             for u in user_order
             for d in ev.NB_DOMAINS
             for cond in ev.NB_CONDITIONS
-            if not is_nb_done(nb_out, c["name"], u, d, cond[0], args.nb_trials)
+            if not is_nb_done(
+                nb_out_for_user(u), c["name"], u, d, cond[0], args.nb_trials
+            )
         ]
         ev.log(
             f"  Ckpt {c['name']:36s}: pending_tau2={len(m_t2)}/{len(user_order)} "
@@ -2026,9 +2276,10 @@ def main() -> None:
         return
 
     ensure_target_gpus_clean(gpus)
-    args.out_root.mkdir(parents=True, exist_ok=True)
-    tau2_out.mkdir(parents=True, exist_ok=True)
-    nb_out.mkdir(parents=True, exist_ok=True)
+    for root_dir in {args.out_root} | set(user_out_roots.values()):
+        root_dir.mkdir(parents=True, exist_ok=True)
+        (root_dir / "tau2").mkdir(parents=True, exist_ok=True)
+        (root_dir / f"noisebench-ms{args.max_steps}").mkdir(parents=True, exist_ok=True)
     base_config = args.out_root / "eval_base_config.yaml"
     if not base_config.exists():
         shutil.copy2(ev.PREV_TAU2_ROOT / "eval_base_config.yaml", base_config)
@@ -2064,10 +2315,12 @@ def main() -> None:
             # 1-GPU serial or 2-GPU split mode: outer loop by user so User (+ optional local
             # FP8 Judge) boot once per user on `user_gpu` while 4B Policy runs on `pol_gpu`.
             for u_idx, u in enumerate(user_order):
+                u_tau2_out = tau2_out_for_user(u)
+                u_nb_out = nb_out_for_user(u)
                 user_ckpts: list[tuple[dict, bool, list[tuple[str, str, tuple]]]] = []
                 for c in ckpts:
                     need_t2 = not args.skip_tau2 and not is_tau2_done(
-                        tau2_out, c["name"], u
+                        u_tau2_out, c["name"], u
                     )
                     need_nb = [
                         (u, dom, cond)
@@ -2075,7 +2328,7 @@ def main() -> None:
                         for cond in ev.NB_CONDITIONS
                         if not args.skip_nb
                         and not is_nb_done(
-                            nb_out, c["name"], u, dom, cond[0], args.nb_trials
+                            u_nb_out, c["name"], u, dom, cond[0], args.nb_trials
                         )
                     ]
                     if need_t2 or need_nb:
@@ -2154,7 +2407,7 @@ def main() -> None:
                                     judge_proxy_url=judge_proxy.base_url,
                                     judge_model_name=judge_model_name,
                                     base_config=base_config,
-                                    tau2_out=tau2_out,
+                                    tau2_out=u_tau2_out,
                                     repeats=args.tau2_repeats,
                                     port_base=24000
                                     + port_offset
@@ -2162,15 +2415,7 @@ def main() -> None:
                                     tasks_filter=args.tau2_tasks,
                                     judge_disable_thinking=judge_disable_thinking,
                                 )
-                                write_summary(
-                                    args.out_root,
-                                    tau2_out,
-                                    nb_out,
-                                    ckpts,
-                                    args.nb_trials,
-                                    args.max_steps,
-                                    user_order=user_order,
-                                )
+                                sync_summary()
                                 if not ok:
                                     raise RuntimeError(
                                         f"τ² failed for {c['name']} x {u}"
@@ -2229,7 +2474,7 @@ def main() -> None:
                                             pol_port,
                                             judge_proxy.base_url,
                                             judge_model_name,
-                                            nb_out,
+                                            u_nb_out,
                                             args.nb_trials,
                                             nb_c,
                                             args.max_steps,
@@ -2243,7 +2488,7 @@ def main() -> None:
                                             fut.result()
                                         )
                                         if rc != 0 or not is_nb_done(
-                                            nb_out,
+                                            u_nb_out,
                                             cname,
                                             uname,
                                             dom,
@@ -2256,15 +2501,7 @@ def main() -> None:
                                                 f"rc={rc} sims={n_sims} ({dt:.1f}s)"
                                             )
                                         if done_i % 6 == 0 or done_i == len(ordered):
-                                            write_summary(
-                                                args.out_root,
-                                                tau2_out,
-                                                nb_out,
-                                                ckpts,
-                                                args.nb_trials,
-                                                args.max_steps,
-                                                user_order=user_order,
-                                            )
+                                            sync_summary()
                                 if fails:
                                     raise RuntimeError(
                                         f"{fails} AgentNoiseBench runs failed for {c['name']} x {u}"
@@ -2316,11 +2553,15 @@ def main() -> None:
                 for f in as_completed(futs):
                     f.result()
 
+            pending_ckpts: list[
+                tuple[dict, list[str], list[tuple[str, str, tuple]]]
+            ] = []
             for c in ckpts:
                 need_t2 = [
                     u
                     for u in user_order
-                    if not args.skip_tau2 and not is_tau2_done(tau2_out, c["name"], u)
+                    if not args.skip_tau2
+                    and not is_tau2_done(tau2_out_for_user(u), c["name"], u)
                 ]
                 need_nb = [
                     (u, dom, cond)
@@ -2329,77 +2570,130 @@ def main() -> None:
                     for cond in ev.NB_CONDITIONS
                     if not args.skip_nb
                     and not is_nb_done(
-                        nb_out, c["name"], u, dom, cond[0], args.nb_trials
+                        nb_out_for_user(u),
+                        c["name"],
+                        u,
+                        dom,
+                        cond[0],
+                        args.nb_trials,
                     )
                 ]
-                if not need_t2 and not need_nb:
-                    continue
+                if need_t2 or need_nb:
+                    pending_ckpts.append((c, need_t2, need_nb))
 
-                pol_proc = ev.start_sglang_server(
-                    c,
-                    pol_gpu,
-                    pol_port,
-                    logs_dir / f"policy_{c['name']}_gpu{pol_gpu}.log",
-                    mem_fraction=float(layout.get("policy_mem", 0.80)),
-                    max_running_requests=int(layout.get("policy_bs", 96)),
-                    hicache_size_gb=policy_hicache_gb,
-                    hicache_write_policy=args.policy_hicache_policy,
-                    sglang_stack="qwen38",
+            policy_gpus = list(layout.get("policy_gpus") or [pol_gpu])
+            policy_ports = list(layout.get("policy_ports") or [pol_port])
+            policy_mem = float(layout.get("policy_mem", 0.80))
+            policy_bs = int(layout.get("policy_bs", 96))
+            areal_base_root = 11000 + (port_offset % 4000)
+
+            def _order_nb_jobs(
+                nb_items: list[tuple[str, str, tuple]],
+            ) -> list[tuple[str, str, tuple]]:
+                by_user: dict[str, list[tuple[str, str, tuple]]] = {
+                    u: [] for u in user_order
+                }
+                for u, dom, cond in nb_items:
+                    by_user[u].append((u, dom, cond))
+                for lst in by_user.values():
+                    lst.sort(
+                        key=lambda item: (
+                            ev.NB_DOMAIN_LPT_RANK.get(item[1], 99),
+                            ev.NB_COND_LPT_RANK.get(item[2][0], 99),
+                        )
+                    )
+                ordered_nb: list[tuple[str, str, tuple]] = []
+                max_n = max((len(v) for v in by_user.values()), default=0)
+                for i in range(max_n):
+                    for u in user_order:
+                        if i < len(by_user[u]):
+                            ordered_nb.append(by_user[u][i])
+                return ordered_nb
+
+            if len(pending_ckpts) == 1 and len(policy_gpus) >= 2:
+                # Single pending checkpoint (e.g. best == latest on Unseen-4) across K >= 2 Policy GPUs:
+                # replicate the checkpoint across K Policy GPUs and parallelize across users / NB jobs.
+                c, need_t2, need_nb = pending_ckpts[0]
+                n_rep = min(
+                    len(policy_gpus),
+                    max(len(need_t2), len(policy_gpus) if need_nb else 1),
                 )
+                rep_gpus = policy_gpus[:n_rep]
+                rep_ports = policy_ports[:n_rep]
+                ev.log(
+                    f"[Multi-Policy Replica x{n_rep}] Replicating {c['name']} on GPUs {rep_gpus} (ports {rep_ports})"
+                )
+                rep_procs: list[subprocess.Popen] = []
                 try:
+                    with ThreadPoolExecutor(max_workers=n_rep) as boot_pol_ex:
+                        pfuts = [
+                            boot_pol_ex.submit(
+                                ev.start_sglang_server,
+                                c,
+                                rg,
+                                rp,
+                                logs_dir / f"policy_{c['name']}_rep{wi}_gpu{rg}.log",
+                                mem_fraction=policy_mem,
+                                max_running_requests=policy_bs,
+                                hicache_size_gb=policy_hicache_gb,
+                                hicache_write_policy=args.policy_hicache_policy,
+                                sglang_stack="qwen38",
+                            )
+                            for wi, (rg, rp) in enumerate(
+                                zip(rep_gpus, rep_ports, strict=True)
+                            )
+                        ]
+                        for pf in pfuts:
+                            rep_procs.append(pf.result())
+
                     if need_t2:
-                        # Run users sequentially per checkpoint so policy & users keep high cache hit rates
-                        for idx, u in enumerate(need_t2):
-                            ok = run_tau2_attached(
-                                ckpt=c,
-                                user_name=u,
-                                spec=user_specs[u],
-                                policy_gpu=pol_gpu,
-                                policy_port=pol_port,
-                                judge_proxy_url=judge_proxy.base_url,
-                                judge_model_name=judge_model_name,
-                                base_config=base_config,
-                                tau2_out=tau2_out,
-                                repeats=args.tau2_repeats,
-                                port_base=21000 + port_offset + idx * 200,
-                                tasks_filter=args.tau2_tasks,
-                                judge_disable_thinking=judge_disable_thinking,
-                            )
-                            write_summary(
-                                args.out_root,
-                                tau2_out,
-                                nb_out,
-                                ckpts,
-                                args.nb_trials,
-                                args.max_steps,
-                                user_order=user_order,
-                            )
-                            if not ok:
-                                raise RuntimeError(f"τ² failed for {c['name']} x {u}")
+                        u_queue: queue.Queue[tuple[int, str]] = queue.Queue()
+                        for u_i, u_name in enumerate(need_t2):
+                            u_queue.put((u_i, u_name))
+
+                        def _rep_tau2_worker(w_idx: int) -> None:
+                            rg = rep_gpus[w_idx]
+                            rp = rep_ports[w_idx]
+                            while True:
+                                try:
+                                    u_i, u_name = u_queue.get_nowait()
+                                except queue.Empty:
+                                    return
+                                ok = run_tau2_attached(
+                                    ckpt=c,
+                                    user_name=u_name,
+                                    spec=user_specs[u_name],
+                                    policy_gpu=rg,
+                                    policy_port=rp,
+                                    judge_proxy_url=judge_proxy.base_url,
+                                    judge_model_name=judge_model_name,
+                                    base_config=base_config,
+                                    tau2_out=tau2_out_for_user(u_name),
+                                    repeats=args.tau2_repeats,
+                                    port_base=areal_base_root
+                                    + w_idx * 1600
+                                    + u_i * 200,
+                                    tasks_filter=args.tau2_tasks,
+                                    judge_disable_thinking=judge_disable_thinking,
+                                )
+                                sync_summary()
+                                if not ok:
+                                    raise RuntimeError(
+                                        f"τ² failed for {c['name']} x {u_name}"
+                                    )
+
+                        with ThreadPoolExecutor(max_workers=n_rep) as t2_ex:
+                            tfuts = [
+                                t2_ex.submit(_rep_tau2_worker, wi)
+                                for wi in range(n_rep)
+                            ]
+                            for tf in as_completed(tfuts):
+                                tf.result()
 
                     if need_nb:
-                        # LPT order: retail before airline, slowest conditions first, interleaved across users
-                        by_user: dict[str, list[tuple[str, str, tuple]]] = {
-                            u: [] for u in user_order
-                        }
-                        for u, dom, cond in need_nb:
-                            by_user[u].append((u, dom, cond))
-                        for u, lst in by_user.items():
-                            lst.sort(
-                                key=lambda item: (
-                                    ev.NB_DOMAIN_LPT_RANK.get(item[1], 99),
-                                    ev.NB_COND_LPT_RANK.get(item[2][0], 99),
-                                )
-                            )
-                        ordered: list[tuple[str, str, tuple]] = []
-                        max_n = max((len(v) for v in by_user.values()), default=0)
-                        for i in range(max_n):
-                            for u in user_order:
-                                if i < len(by_user[u]):
-                                    ordered.append(by_user[u][i])
-
+                        ordered = _order_nb_jobs(need_nb)
                         ev.log(
-                            f"[NB] Running {len(ordered)} jobs for {c['name']} "
+                            f"[NB x{n_rep} Replicas] Running {len(ordered)} jobs for {c['name']} "
                             f"(parallel={args.nb_parallel}, conc={args.nb_conc})"
                         )
                         fails = 0
@@ -2413,54 +2707,177 @@ def main() -> None:
                                     user_specs,
                                     dom,
                                     cond,
-                                    pol_port,
+                                    rep_ports[job_i % n_rep],
                                     judge_proxy.base_url,
                                     judge_model_name,
-                                    nb_out,
+                                    nb_out_for_user(u),
                                     args.nb_trials,
                                     args.nb_conc,
                                     args.max_steps,
                                     args.nb_task_limit,
                                     judge_disable_thinking,
                                 )
-                                for u, dom, cond in ordered
+                                for job_i, (u, dom, cond) in enumerate(ordered)
                             ]
                             for done_i, fut in enumerate(as_completed(futs), 1):
                                 cname, u, dom, cond_name, rc, dt, n_sims = fut.result()
                                 if rc != 0 or not is_nb_done(
-                                    nb_out, cname, u, dom, cond_name, args.nb_trials
+                                    nb_out_for_user(u),
+                                    cname,
+                                    u,
+                                    dom,
+                                    cond_name,
+                                    args.nb_trials,
                                 ):
                                     fails += 1
                                     ev.log(
                                         f"[NB] FAIL {cname} {u}/{dom}/{cond_name} rc={rc} sims={n_sims} ({dt:.1f}s)"
                                     )
                                 if done_i % 6 == 0 or done_i == len(ordered):
-                                    write_summary(
-                                        args.out_root,
-                                        tau2_out,
-                                        nb_out,
-                                        ckpts,
-                                        args.nb_trials,
-                                        args.max_steps,
-                                        user_order=user_order,
-                                    )
+                                    sync_summary()
                         if fails:
                             raise RuntimeError(
                                 f"{fails} AgentNoiseBench runs failed for {c['name']}"
                             )
                 finally:
-                    ev.stop_process(pol_proc)
+                    for rp_proc in rep_procs:
+                        ev.stop_process(rp_proc)
                     time.sleep(3)
+            elif len(pending_ckpts) >= 1:
+                num_workers = min(len(policy_gpus), len(pending_ckpts))
+                ckpt_queue: queue.Queue[
+                    tuple[int, dict, list[str], list[tuple[str, str, tuple]]]
+                ] = queue.Queue()
+                for c_idx, (c, need_t2, need_nb) in enumerate(pending_ckpts):
+                    ckpt_queue.put((c_idx, c, need_t2, need_nb))
+                nb_par_per_worker = max(1, args.nb_parallel // num_workers)
 
-        sp = write_summary(
-            args.out_root,
-            tau2_out,
-            nb_out,
-            ckpts,
-            args.nb_trials,
-            args.max_steps,
-            user_order=user_order,
-        )
+                def _ckpt_policy_worker(w_idx: int) -> None:
+                    my_gpu = policy_gpus[w_idx]
+                    my_port = policy_ports[w_idx]
+                    while True:
+                        try:
+                            _c_idx, c, need_t2, need_nb = ckpt_queue.get_nowait()
+                        except queue.Empty:
+                            return
+                        pol_proc = ev.start_sglang_server(
+                            c,
+                            my_gpu,
+                            my_port,
+                            logs_dir / f"policy_{c['name']}_gpu{my_gpu}.log",
+                            mem_fraction=policy_mem,
+                            max_running_requests=policy_bs,
+                            hicache_size_gb=policy_hicache_gb,
+                            hicache_write_policy=args.policy_hicache_policy,
+                            sglang_stack="qwen38",
+                        )
+                        try:
+                            if need_t2:
+                                # Stagger starting user across concurrent workers so all User GPUs stay saturated
+                                shift = w_idx % len(need_t2)
+                                staggered_t2 = need_t2[shift:] + need_t2[:shift]
+                                for idx, u in enumerate(staggered_t2):
+                                    ok = run_tau2_attached(
+                                        ckpt=c,
+                                        user_name=u,
+                                        spec=user_specs[u],
+                                        policy_gpu=my_gpu,
+                                        policy_port=my_port,
+                                        judge_proxy_url=judge_proxy.base_url,
+                                        judge_model_name=judge_model_name,
+                                        base_config=base_config,
+                                        tau2_out=tau2_out_for_user(u),
+                                        repeats=args.tau2_repeats,
+                                        port_base=areal_base_root
+                                        + w_idx * 1600
+                                        + idx * 200,
+                                        tasks_filter=args.tau2_tasks,
+                                        judge_disable_thinking=judge_disable_thinking,
+                                    )
+                                    sync_summary()
+                                    if not ok:
+                                        raise RuntimeError(
+                                            f"τ² failed for {c['name']} x {u}"
+                                        )
+
+                            if need_nb:
+                                ordered = _order_nb_jobs(need_nb)
+                                ev.log(
+                                    f"[NB GPU {my_gpu}] Running {len(ordered)} jobs for {c['name']} "
+                                    f"(parallel={nb_par_per_worker}, conc={args.nb_conc})"
+                                )
+                                fails = 0
+                                with ThreadPoolExecutor(
+                                    max_workers=nb_par_per_worker
+                                ) as ex:
+                                    futs = [
+                                        ex.submit(
+                                            run_nb_unseen,
+                                            c["name"],
+                                            u,
+                                            user_specs[u],
+                                            user_specs,
+                                            dom,
+                                            cond,
+                                            my_port,
+                                            judge_proxy.base_url,
+                                            judge_model_name,
+                                            nb_out_for_user(u),
+                                            args.nb_trials,
+                                            args.nb_conc,
+                                            args.max_steps,
+                                            args.nb_task_limit,
+                                            judge_disable_thinking,
+                                        )
+                                        for u, dom, cond in ordered
+                                    ]
+                                    for done_i, fut in enumerate(as_completed(futs), 1):
+                                        (
+                                            cname,
+                                            u,
+                                            dom,
+                                            cond_name,
+                                            rc,
+                                            dt,
+                                            n_sims,
+                                        ) = fut.result()
+                                        if rc != 0 or not is_nb_done(
+                                            nb_out_for_user(u),
+                                            cname,
+                                            u,
+                                            dom,
+                                            cond_name,
+                                            args.nb_trials,
+                                        ):
+                                            fails += 1
+                                            ev.log(
+                                                f"[NB] FAIL {cname} {u}/{dom}/{cond_name} rc={rc} sims={n_sims} ({dt:.1f}s)"
+                                            )
+                                        if done_i % 6 == 0 or done_i == len(ordered):
+                                            sync_summary()
+                                if fails:
+                                    raise RuntimeError(
+                                        f"{fails} AgentNoiseBench runs failed for {c['name']}"
+                                    )
+                        finally:
+                            ev.stop_process(pol_proc)
+                            time.sleep(3)
+
+                if num_workers == 1:
+                    _ckpt_policy_worker(0)
+                else:
+                    ev.log(
+                        f"[Multi-Policy Pool x{num_workers}] Evaluating {len(pending_ckpts)} ckpts across Policy GPUs {policy_gpus[:num_workers]}"
+                    )
+                    with ThreadPoolExecutor(max_workers=num_workers) as ckpt_ex:
+                        cfuts = [
+                            ckpt_ex.submit(_ckpt_policy_worker, wi)
+                            for wi in range(num_workers)
+                        ]
+                        for cf in as_completed(cfuts):
+                            cf.result()
+
+        sp = sync_summary()
         ev.log(f"ALL DONE. Summary written to {sp}")
     finally:
         if judge_proxy is not None:

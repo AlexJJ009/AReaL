@@ -9,6 +9,7 @@ Single source of truth shared between online RL rollouts
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 from collections.abc import Mapping, Sequence
@@ -21,6 +22,7 @@ from areal.utils.hf_utils import apply_chat_template
 HUMAN_RESPONSE_CHAR_LIMIT = 400
 VALID_PROMPT_FORMATS = frozenset({"chat", "legacy"})
 VALID_REWARD_MODES = frozenset({"pass_frac", "strict_pass"})
+ANSWER_TAG_RE = re.compile(r"i\s+want\s+to\s+answer\s*:", re.IGNORECASE)
 
 HUMAN_SIMULATOR_PROMPT = """Your task is to simulate a human user that interacts with an LLM agent in a dialogue.
 You would like the LLM agent to help you with the following problem:
@@ -174,6 +176,22 @@ def parse_agent_reply(raw_reply: str) -> tuple[str, bool, str]:
     return reply, False, ""
 
 
+def extract_explicit_answer_tag(raw_reply: str) -> tuple[bool, str]:
+    """Match explicit ``I want to answer:`` header via case-insensitive regex.
+
+    Returns ``(has_answer_format, trailing_answer_text)`` for format-gated RL
+    grading (ensuring Turn-10 unsubmitted drafts or prose questions without an
+    explicit answer tag receive ``0.0`` reward when format gating is enabled).
+    """
+    reply = raw_reply
+    if "OUTPUT:" in reply:
+        reply = reply.split("OUTPUT:", 1)[1]
+    m = ANSWER_TAG_RE.search(reply)
+    if m is None:
+        return False, ""
+    return True, reply[m.end() :]
+
+
 def _chat_template_kwargs(enable_thinking: bool) -> dict[str, Any]:
     if enable_thinking:
         return {}
@@ -319,13 +337,22 @@ def compute_colbench_reward(
     strict_pass: bool,
     *,
     reward_mode: str = "pass_frac",
+    require_answer_format: bool = False,
+    has_answer_format: bool = True,
 ) -> float:
-    """Map ``(pass_frac, strict_pass)`` to scalar RL reward."""
+    """Map ``(pass_frac, strict_pass)`` to scalar RL reward with optional format gate.
+
+    When ``require_answer_format=True`` (analogous to ``\\boxed{}`` format gating in
+    math RLVR), episodes whose final turn lacks an explicit ``I want to answer:``
+    tag receive ``0.0`` reward across the entire trajectory.
+    """
+    if reward_mode not in VALID_REWARD_MODES:
+        raise ValueError(
+            f"Unsupported reward_mode={reward_mode!r}, expected one of "
+            f"{sorted(VALID_REWARD_MODES)}"
+        )
+    if require_answer_format and not has_answer_format:
+        return 0.0
     if reward_mode == "pass_frac":
         return float(pass_frac)
-    if reward_mode == "strict_pass":
-        return 1.0 if strict_pass else 0.0
-    raise ValueError(
-        f"Unsupported reward_mode={reward_mode!r}, expected one of "
-        f"{sorted(VALID_REWARD_MODES)}"
-    )
+    return 1.0 if strict_pass else 0.0

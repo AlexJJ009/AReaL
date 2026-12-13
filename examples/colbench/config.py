@@ -115,6 +115,14 @@ class ColBenchEnvConfig:
             "'strict_pass' (binary 1.0 iff all unit tests pass)."
         },
     )
+    require_answer_format: bool = field(
+        default=False,
+        metadata={
+            "help": "When True, training rollouts must emit an explicit "
+            "'I want to answer:' tag (case-insensitive regex) on the final turn "
+            "or receive 0.0 reward (blocks Turn-10 unformatted draft fallback)."
+        },
+    )
     prompt_format: str = field(
         default="chat",
         metadata={
@@ -209,6 +217,8 @@ class ColBenchEnvConfig:
                 f"Unsupported reward_mode={self.reward_mode!r}, expected one of "
                 f"{sorted(VALID_REWARD_MODES)}"
             )
+        if not isinstance(self.require_answer_format, bool):
+            raise ValueError("econfig.require_answer_format must be a bool")
         if self.prompt_format not in VALID_PROMPT_FORMATS:
             raise ValueError(
                 f"Unsupported prompt_format={self.prompt_format!r}, expected one of "

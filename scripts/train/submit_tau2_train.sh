@@ -7,22 +7,25 @@
 #     - GPU 0..1 : 3 local Seen Qwen user simulators (27B-FP8 + 3-4B/3.5-4B)
 #     - GPU 2..5 : AReaL 4-GPU PPO/GRPO (`offline_eval_only=true` by default, zero online eval)
 #     - Saves checkpoints every `--checkpoint-every` steps (default: 20) with
-#       `TAU2_STAGE_TO_GDRIVE=0` and `TAU2_CHECKPOINT_KEEP=99` so all curve checkpoints
-#       stay locally until Seen-3 selection finishes (no wasted Drive uploads of dropped steps!).
-#   Phase 2 (Post-Train Seen-3 τ² Curve + Prune on 4 GPUs):
+#       `TAU2_STAGE_TO_GDRIVE=0`, `TAU2_CHECKPOINT_KEEP=99` (Actor), and
+#       `TAU2_CRITIC_CHECKPOINT_KEEP=1` (trimming intermediate Critic HF saves during training)
+#       so all Actor curve checkpoints stay locally until Seen-3 selection finishes.
+#   Phase 2 (Post-Train Seen-3 τ² Curve + Prune on ALL 6 GPUs):
 #     - Stops training user servers so all 6 GPUs are clean.
 #     - Evaluates ALL saved Actor checkpoints (`step20..step120`) on Seen-3 τ²-bench via
-#       `eval_unseen_crossfamily.py --gpus <4 GPUs> --arm-run-root <run_root> --skip-nb`.
+#       `eval_unseen_crossfamily.py --gpus <all 6 GPUs> --arm-run-root <run_root> --skip-nb`
+#       (3 concurrent Policy GPUs + dedicated Judge/User GPUs).
 #     - Calls `scripts/eval/prune_tau2_ckpts_best_latest.py --prune-non-best-latest
 #       --prune-recover --finalize-staging`: picks `best` (Seen-3 macro) & `latest`,
 #       deletes all other Actor+Critic+recover checkpoints, and archives ONLY `best+latest`
 #       to Google Drive.
-#   Phase 3 (Full Seen-3 NB + Unseen-4 τ²/NB on `best + latest` only):
-#     - Evaluates ONLY the retained `best + latest` checkpoints on Seen-3 AgentNoiseBench
-#       (`ms200`) and (when `--unseen-eval 1`) the 4 Unseen users (`ministral-3-3b`,
-#       `gemma-4-e4b`, `gemma-4-12b`, `glm-4.7-flash mt512`).
+#   Phase 3 (Unseen-4 τ² [+ optional NB when `--run-nb 1`] on `best + latest` across ALL 6 GPUs):
+#     - Evaluates ONLY the retained `best + latest` checkpoints on all 4 Unseen users
+#       (`ministral-3-3b`, `gemma-4-e4b`, `gemma-4-12b`, `glm-4.7-flash mt512`) in ONE
+#       6-GPU multi-policy pass, writing canonical output dirs + `<run_root>/unseen_eval_summary.{json,md}`.
 #
-# Supports `--domain retail|mixed` and `--judge-mode external|local-fp8|local-8b`.
+# Supports `--domain retail|mixed`, `*_nowarm` / `--warmup 0|1`, composable `--arm custom` flags,
+# and `--judge-mode external|local-fp8|local-8b`.
 # Default mode is `--dry-run`; pass `--submit` only after approval.
 set -euo pipefail
 
@@ -36,18 +39,27 @@ PRIORITY="${PRIORITY:-2}"
 JOB_NAME="${JOB_NAME:-}"
 PRIVILEGED="${PRIVILEGED:-0}"
 
+WARMUP_MODE="${WARMUP_MODE:-auto}"
 WARMUP_STEPS="${WARMUP_STEPS:-30}"
-WARMUP_BIAS_INIT="${WARMUP_BIAS_INIT:-0.35}"
+WARMUP_BIAS_INIT="${WARMUP_BIAS_INIT:-}"
 CHECKPOINT_EVERY="${CHECKPOINT_EVERY:-20}"
 ONLINE_EVAL="${ONLINE_EVAL:-0}"
 POST_TRAIN_EVAL="${POST_TRAIN_EVAL:-1}"
 UNSEEN_EVAL="${UNSEEN_EVAL:-1}"
+RUN_NB="${RUN_NB:-0}"
 USER_SEQ_MIN_TOKENS="${USER_SEQ_MIN_TOKENS:-128}"
 USER_TURN_MIN_TOKENS="${USER_TURN_MIN_TOKENS:-64}"
 USER_EMA_LEN_CLIP_MIN="${USER_EMA_LEN_CLIP_MIN:-0.5}"
 USER_EMA_LEN_CLIP_MAX="${USER_EMA_LEN_CLIP_MAX:-2.0}"
 GRAD_COS_FREQ="${GRAD_COS_FREQ:-10}"
 MIN_FREE_GIB="${MIN_FREE_GIB:-80}"
+GPFS_WAIT_MAX_SEC="${GPFS_WAIT_MAX_SEC:-1800}"
+
+CUSTOM_LOSS_AGG="${CUSTOM_LOSS_AGG:-turn_sqrt}"
+CUSTOM_ADV_NORM="${CUSTOM_ADV_NORM:-std_only}"
+CUSTOM_CRITIC_MEM="${CUSTOM_CRITIC_MEM:-1}"
+CUSTOM_CRITIC_SCENARIO="${CUSTOM_CRITIC_SCENARIO:-1}"
+EXTRA_OVRS=()
 
 JUDGE_MODE="${JUDGE_MODE:-external}"
 JUDGE_URL="${JUDGE_URL:-http://100.96.66.33:23010/v1}"
@@ -65,24 +77,32 @@ usage() {
 Usage: submit_tau2_train.sh [options] [--dry-run|--submit]
 
 Options:
-  --domain retail|mixed            Training task pack: retail (632) or mixed (Airline+Retail 1982) (default: mixed)
-  --arm PRESET                     uacritic_emalen | uacritic_userseq128 | uacritic_bal |
-                                   uacritic_turn_mean | uacritic_turn_sqrt |
-                                   uacritic_userwhiten_bal | uacritic_userwhiten_turn_mean |
-                                   uacritic_userwhiten_turn_sqrt |
-                                   base_1user_27b_whiten | base_3user_whiten | grpo_3user_groupmixed | warmup
+  --domain retail|mixed            Training task pack: retail (563+69=632) or mixed (Airline+Retail 1982) (default: mixed)
+  --arm PRESET                     uacritic_emalen[_nowarm] | uacritic_userseq128[_nowarm] | uacritic_bal[_nowarm] |
+                                   uacritic_turn_mean[_nowarm] | uacritic_turn_sqrt[_nowarm] |
+                                   uacritic_userwhiten_bal[_nowarm] | uacritic_userwhiten_turn_mean[_nowarm] |
+                                   uacritic_userwhiten_turn_sqrt[_nowarm] |
+                                   base_1user_27b_whiten | base_3user_whiten (or 3user_whiten) |
+                                   grpo_3user_groupmixed | warmup | custom
                                    (default: uacritic_emalen)
   --arm-name NAME                  Optional run directory name override
+  --warmup 0|1|none|uacritic       Enable or disable shared 30-step critic warmup (default: auto by preset)
+  --warmup-steps N                 Shared critic warmup steps when warmup is enabled (default: 30)
+  --loss-agg MODE                  Custom arm user_loss_agg_mode (none|user_bal|user_seq|turn_mean|turn_sqrt|user_ema_len)
+  --adv-norm MODE                  Custom arm advantage normalization (std_only|batch_whiten|user_whiten)
+  --critic-mem 0|1                 Custom arm critic_user_memory toggle (default: 1)
+  --critic-scenario 0|1            Custom arm critic_user_scenario toggle (default: 1)
+  --ovr KEY=VAL                    Extra CLI override passed to run_user_aware_ppo.sh (repeatable)
   --checkpoint-every N             Checkpoint save cadence in steps (default: 20)
-  --warmup-steps N                 Shared critic warmup steps for UA-PPO arms (default: 30)
   --online-eval 0|1                Enable in-training online eval (default: 0 = pure train)
-  --post-train-eval 0|1            Run post-train 4-GPU Seen-3 curve eval + prune best+latest (default: 1)
-  --unseen-eval 0|1                Also run Unseen-4 τ²+NB on retained best+latest (default: 1)
+  --post-train-eval 0|1            Run post-train 6-GPU Seen-3 curve eval + prune best+latest (default: 1)
+  --unseen-eval 0|1                Run post-train 6-GPU Unseen-4 eval on retained best+latest (default: 1)
+  --run-nb 0|1                     Also run 24-condition AgentNoiseBench ms200 in Phase 3 (default: 0 = fast τ²-only)
   --judge-mode external|local-fp8|local-8b  Judge backend for post-train eval (default: external)
   --judge-url URL                  External judge gateway URL
   --judge-model NAME               Judge served model override
   --judge-path PATH                Local model snapshot override for local-8b
-  --node-tag TAG                   Optional RJob node positive-tag (recommended to pin 0111 or 1745)
+  --node-tag TAG                   Optional RJob node positive-tag
   --priority N                     RJob priority (default: 2)
   --job-name NAME                  Optional RJob name override
   --privileged 0|1|auto            Container privilege mode (default: 0; Volcano GPU isolation)
@@ -99,11 +119,18 @@ while [[ $# -gt 0 ]]; do
     --domain) DOMAIN="$2"; shift 2 ;;
     --arm) ARM_KIND="$2"; shift 2 ;;
     --arm-name) ARM_NAME="$2"; shift 2 ;;
-    --checkpoint-every) CHECKPOINT_EVERY="$2"; shift 2 ;;
+    --warmup) WARMUP_MODE="$2"; shift 2 ;;
     --warmup-steps) WARMUP_STEPS="$2"; shift 2 ;;
+    --loss-agg) CUSTOM_LOSS_AGG="$2"; shift 2 ;;
+    --adv-norm) CUSTOM_ADV_NORM="$2"; shift 2 ;;
+    --critic-mem) CUSTOM_CRITIC_MEM="$2"; shift 2 ;;
+    --critic-scenario) CUSTOM_CRITIC_SCENARIO="$2"; shift 2 ;;
+    --ovr) EXTRA_OVRS+=("$2"); shift 2 ;;
+    --checkpoint-every) CHECKPOINT_EVERY="$2"; shift 2 ;;
     --online-eval) ONLINE_EVAL="$2"; shift 2 ;;
     --post-train-eval) POST_TRAIN_EVAL="$2"; shift 2 ;;
     --unseen-eval) UNSEEN_EVAL="$2"; shift 2 ;;
+    --run-nb) RUN_NB="$2"; shift 2 ;;
     --judge-mode) JUDGE_MODE="$2"; shift 2 ;;
     --judge-url) JUDGE_URL="$2"; shift 2 ;;
     --judge-model) JUDGE_MODEL="$2"; shift 2 ;;
@@ -118,15 +145,17 @@ done
 
 case "${DOMAIN}" in
   retail)
-    AREAL_PACK="/root/phai-data/lgx/datasets/tau2-packs/areal-retail-632"
+    AREAL_PACK="/root/phai-data/lgx/datasets/tau2-packs/areal-retail-563"
     WARMUP_ARM="warmup-uacritic-3user-retail-s${WARMUP_STEPS}"
     DOMAIN_PREFIX="retail"
     TRAIN_DOMAINS_OVR='domains=[retail]'
-    EVAL_DOMAINS_OVR='eval_domains=[retail]'
-    ECONFIG_DOMAIN_OVR='econfig.domain=retail'
+    EVAL_DOMAINS_OVR='eval_domains=[airline,retail]'
+    ECONFIG_DOMAIN_OVR='econfig.domain=mixed'
     GRPO_DOMAIN_ARG="retail"
     PPO_EPOCHS="24"
     GRPO_EPOCHS="3"
+    WARMUP_EPOCHS="$(( (WARMUP_STEPS + 4) / 5 ))"
+    WARMUP_BIAS_INIT="${WARMUP_BIAS_INIT:-0.39}"
     ;;
   mixed)
     AREAL_PACK="/root/phai-data/lgx/datasets/tau2-packs/areal-all-1982"
@@ -138,9 +167,36 @@ case "${DOMAIN}" in
     GRPO_DOMAIN_ARG="mixed"
     PPO_EPOCHS="8"
     GRPO_EPOCHS="1"
+    WARMUP_EPOCHS="$(( (WARMUP_STEPS + 14) / 15 ))"
+    WARMUP_BIAS_INIT="${WARMUP_BIAS_INIT:-0.35}"
     ;;
   *) echo "ERROR: --domain must be retail|mixed (got ${DOMAIN})" >&2; exit 2 ;;
 esac
+
+case "${RUN_NB}" in
+  0|1) ;;
+  *) echo "ERROR: --run-nb must be 0|1 (got ${RUN_NB})" >&2; exit 2 ;;
+esac
+
+USE_WARMUP=1
+BASE_ARM_KIND="${ARM_KIND}"
+if [[ "${BASE_ARM_KIND}" == *_nowarm ]]; then
+  USE_WARMUP=0
+  BASE_ARM_KIND="${BASE_ARM_KIND%_nowarm}"
+fi
+case "${WARMUP_MODE}" in
+  auto) ;;
+  1|true|uacritic) USE_WARMUP=1 ;;
+  0|false|none) USE_WARMUP=0 ;;
+  *) echo "ERROR: --warmup must be 0|1|none|uacritic|auto (got ${WARMUP_MODE})" >&2; exit 2 ;;
+esac
+if [[ "${USE_WARMUP}" -eq 1 ]]; then
+  WARM_TAG="w${WARMUP_STEPS}mem"
+  JOB_WARM_TAG=""
+else
+  WARM_TAG="nowarm"
+  JOB_WARM_TAG="-nw"
+fi
 
 case "${JUDGE_MODE}" in
   external|local-fp8|local-8b) ;;
@@ -155,67 +211,107 @@ if [[ -z "${JUDGE_MODEL}" ]]; then
   esac
 fi
 
-UA_AGG_MODE=""
+RUN_FLAVOR="ua_ppo"
+UA_AGG_MODE="none"
 UA_MIN_TOK="0"
+UA_MEAN_LEVEL="null"
+UA_STD_LEVEL="batch"
 UA_USER_ADV_NORM="false"
-case "${ARM_KIND}" in
+UA_CRITIC_MEM="true"
+UA_CRITIC_SCENARIO="true"
+case "${BASE_ARM_KIND}" in
   uacritic_emalen)
-    ARM_NAME="${ARM_NAME:-${DOMAIN_PREFIX}-m1-uacritic-emalen-w${WARMUP_STEPS}mem}"
-    DEFAULT_JOB_PREFIX="lgx-${DOMAIN_PREFIX}-ua-emalen-6g"
+    ARM_NAME="${ARM_NAME:-${DOMAIN_PREFIX}-m1-uacritic-emalen-${WARM_TAG}}"
+    DEFAULT_JOB_PREFIX="lgx-${DOMAIN_PREFIX}-ua-emalen${JOB_WARM_TAG}-6g"
     UA_AGG_MODE="user_ema_len"
     ;;
   uacritic_userseq128)
-    ARM_NAME="${ARM_NAME:-${DOMAIN_PREFIX}-m1-uacritic-userseq${USER_SEQ_MIN_TOKENS}-w${WARMUP_STEPS}mem}"
-    DEFAULT_JOB_PREFIX="lgx-${DOMAIN_PREFIX}-ua-seq128-6g"
+    ARM_NAME="${ARM_NAME:-${DOMAIN_PREFIX}-m1-uacritic-userseq${USER_SEQ_MIN_TOKENS}-${WARM_TAG}}"
+    DEFAULT_JOB_PREFIX="lgx-${DOMAIN_PREFIX}-ua-seq128${JOB_WARM_TAG}-6g"
     UA_AGG_MODE="user_seq"
     UA_MIN_TOK="${USER_SEQ_MIN_TOKENS}"
     ;;
   uacritic_bal)
-    ARM_NAME="${ARM_NAME:-${DOMAIN_PREFIX}-m1-uacritic-bal-w${WARMUP_STEPS}mem}"
-    DEFAULT_JOB_PREFIX="lgx-${DOMAIN_PREFIX}-ua-bal-6g"
+    ARM_NAME="${ARM_NAME:-${DOMAIN_PREFIX}-m1-uacritic-bal-${WARM_TAG}}"
+    DEFAULT_JOB_PREFIX="lgx-${DOMAIN_PREFIX}-ua-bal${JOB_WARM_TAG}-6g"
     UA_AGG_MODE="user_bal"
     ;;
   uacritic_turn_mean|turn_mean)
-    ARM_NAME="${ARM_NAME:-${DOMAIN_PREFIX}-m1-uacritic-turnmean${USER_TURN_MIN_TOKENS}-w${WARMUP_STEPS}mem}"
-    DEFAULT_JOB_PREFIX="lgx-${DOMAIN_PREFIX}-ua-tmean-6g"
+    ARM_NAME="${ARM_NAME:-${DOMAIN_PREFIX}-m1-uacritic-turnmean${USER_TURN_MIN_TOKENS}-${WARM_TAG}}"
+    DEFAULT_JOB_PREFIX="lgx-${DOMAIN_PREFIX}-ua-tmean${JOB_WARM_TAG}-6g"
     UA_AGG_MODE="turn_mean"
     ;;
   uacritic_turn_sqrt|turn_sqrt)
-    ARM_NAME="${ARM_NAME:-${DOMAIN_PREFIX}-m1-uacritic-turnsqrt${USER_TURN_MIN_TOKENS}-w${WARMUP_STEPS}mem}"
-    DEFAULT_JOB_PREFIX="lgx-${DOMAIN_PREFIX}-ua-tsqrt-6g"
+    ARM_NAME="${ARM_NAME:-${DOMAIN_PREFIX}-m1-uacritic-turnsqrt${USER_TURN_MIN_TOKENS}-${WARM_TAG}}"
+    DEFAULT_JOB_PREFIX="lgx-${DOMAIN_PREFIX}-ua-tsqrt${JOB_WARM_TAG}-6g"
     UA_AGG_MODE="turn_sqrt"
     ;;
   uacritic_userwhiten_bal|userwhiten_bal)
-    ARM_NAME="${ARM_NAME:-${DOMAIN_PREFIX}-m1-uacritic-userwhiten-bal-w${WARMUP_STEPS}mem}"
-    DEFAULT_JOB_PREFIX="lgx-${DOMAIN_PREFIX}-ua-uwbal-6g"
+    ARM_NAME="${ARM_NAME:-${DOMAIN_PREFIX}-m1-uacritic-userwhiten-bal-${WARM_TAG}}"
+    DEFAULT_JOB_PREFIX="lgx-${DOMAIN_PREFIX}-ua-uwbal${JOB_WARM_TAG}-6g"
     UA_AGG_MODE="user_bal"
     UA_USER_ADV_NORM="true"
     ;;
   uacritic_userwhiten_turn_mean|userwhiten_turn_mean)
-    ARM_NAME="${ARM_NAME:-${DOMAIN_PREFIX}-m1-uacritic-userwhiten-turnmean${USER_TURN_MIN_TOKENS}-w${WARMUP_STEPS}mem}"
-    DEFAULT_JOB_PREFIX="lgx-${DOMAIN_PREFIX}-ua-uwtmean-6g"
+    ARM_NAME="${ARM_NAME:-${DOMAIN_PREFIX}-m1-uacritic-userwhiten-turnmean${USER_TURN_MIN_TOKENS}-${WARM_TAG}}"
+    DEFAULT_JOB_PREFIX="lgx-${DOMAIN_PREFIX}-ua-uwtmean${JOB_WARM_TAG}-6g"
     UA_AGG_MODE="turn_mean"
     UA_USER_ADV_NORM="true"
     ;;
   uacritic_userwhiten_turn_sqrt|userwhiten_turn_sqrt)
-    ARM_NAME="${ARM_NAME:-${DOMAIN_PREFIX}-m1-uacritic-userwhiten-turnsqrt${USER_TURN_MIN_TOKENS}-w${WARMUP_STEPS}mem}"
-    DEFAULT_JOB_PREFIX="lgx-${DOMAIN_PREFIX}-ua-uwtsqrt-6g"
+    ARM_NAME="${ARM_NAME:-${DOMAIN_PREFIX}-m1-uacritic-userwhiten-turnsqrt${USER_TURN_MIN_TOKENS}-${WARM_TAG}}"
+    DEFAULT_JOB_PREFIX="lgx-${DOMAIN_PREFIX}-ua-uwtsqrt${JOB_WARM_TAG}-6g"
     UA_AGG_MODE="turn_sqrt"
     UA_USER_ADV_NORM="true"
     ;;
-  base_1user_27b_whiten)
+  custom)
+    case "${CUSTOM_LOSS_AGG}" in
+      none|user_bal|user_seq|turn_mean|turn_sqrt|user_ema_len) UA_AGG_MODE="${CUSTOM_LOSS_AGG}" ;;
+      *) echo "ERROR: Invalid --loss-agg '${CUSTOM_LOSS_AGG}'" >&2; exit 2 ;;
+    esac
+    if [[ "${UA_AGG_MODE}" == "user_seq" ]]; then
+      UA_MIN_TOK="${USER_SEQ_MIN_TOKENS}"
+    fi
+    case "${CUSTOM_ADV_NORM}" in
+      std_only) UA_MEAN_LEVEL="null"; UA_STD_LEVEL="batch"; UA_USER_ADV_NORM="false" ;;
+      batch_whiten) UA_MEAN_LEVEL="batch"; UA_STD_LEVEL="batch"; UA_USER_ADV_NORM="false" ;;
+      user_whiten) UA_MEAN_LEVEL="null"; UA_STD_LEVEL="batch"; UA_USER_ADV_NORM="true" ;;
+      *) echo "ERROR: Invalid --adv-norm '${CUSTOM_ADV_NORM}' (expected std_only|batch_whiten|user_whiten)" >&2; exit 2 ;;
+    esac
+    case "${CUSTOM_CRITIC_MEM}" in
+      1|true) UA_CRITIC_MEM="true" ;;
+      0|false) UA_CRITIC_MEM="false" ;;
+      *) echo "ERROR: --critic-mem must be 0|1 (got ${CUSTOM_CRITIC_MEM})" >&2; exit 2 ;;
+    esac
+    case "${CUSTOM_CRITIC_SCENARIO}" in
+      1|true) UA_CRITIC_SCENARIO="true" ;;
+      0|false) UA_CRITIC_SCENARIO="false" ;;
+      *) echo "ERROR: --critic-scenario must be 0|1 (got ${CUSTOM_CRITIC_SCENARIO})" >&2; exit 2 ;;
+    esac
+    ARM_NAME="${ARM_NAME:-${DOMAIN_PREFIX}-custom-${UA_AGG_MODE}-${CUSTOM_ADV_NORM}-${WARM_TAG}}"
+    DEFAULT_JOB_PREFIX="lgx-${DOMAIN_PREFIX}-custom${JOB_WARM_TAG}-6g"
+    ;;
+  base_1user_27b_whiten|1user_whiten)
+    RUN_FLAVOR="1user_whiten"
+    USE_WARMUP=0
     ARM_NAME="${ARM_NAME:-${DOMAIN_PREFIX}-base-1user-27b-whiten}"
     DEFAULT_JOB_PREFIX="lgx-${DOMAIN_PREFIX}-1u-whiten-6g"
     ;;
-  base_3user_whiten)
+  base_3user_whiten|3user_whiten)
+    RUN_FLAVOR="3user_whiten"
+    USE_WARMUP=0
     ARM_NAME="${ARM_NAME:-${DOMAIN_PREFIX}-base-3user-whiten}"
     DEFAULT_JOB_PREFIX="lgx-${DOMAIN_PREFIX}-3u-whiten-6g"
     ;;
   grpo_3user_groupmixed)
+    RUN_FLAVOR="grpo"
+    USE_WARMUP=0
     ARM_NAME="${ARM_NAME:-${DOMAIN_PREFIX}-grpo-3user-groupmixed}"
     DEFAULT_JOB_PREFIX="lgx-${DOMAIN_PREFIX}-grpo-gm-6g"
     ;;
   warmup)
+    RUN_FLAVOR="warmup_only"
+    USE_WARMUP=1
     ARM_NAME="${WARMUP_ARM}"
     DEFAULT_JOB_PREFIX="lgx-${DOMAIN_PREFIX}-warmup-6g"
     POST_TRAIN_EVAL=0
@@ -223,6 +319,16 @@ case "${ARM_KIND}" in
     ;;
   *) echo "ERROR: Unsupported --arm '${ARM_KIND}'" >&2; exit 2 ;;
 esac
+
+EXTRA_OVRS_STR=""
+if (( ${#EXTRA_OVRS[@]} > 0 )); then
+  printf -v EXTRA_OVRS_STR '%q ' "${EXTRA_OVRS[@]}"
+fi
+
+CRITIC_IN_TRAIN_KEEP=99
+if [[ "${ONLINE_EVAL}" -eq 0 && "${POST_TRAIN_EVAL}" -eq 1 ]]; then
+  CRITIC_IN_TRAIN_KEEP=1
+fi
 
 if [[ "${PRIVILEGED}" == "auto" ]]; then
   PRIVILEGED=0
@@ -271,11 +377,25 @@ mkdir -p "\$STUDY_ROOT" "$SEEN_OUT" "$BATCH1_OUT" "$EXTRA3_OUT" "$GLM_OUT"
 
 echo "=== [Precheck] GPFS disk space (>= ${MIN_FREE_GIB} GiB required) ==="
 df -h /root/phai-data
-_avail_gib="\$(df -BG --output=avail /root/phai-data | tail -n 1 | tr -dc '0-9')"
-if [[ "\$_avail_gib" =~ ^[0-9]+$ ]] && (( _avail_gib < ${MIN_FREE_GIB} )); then
-  echo "ERROR: GPFS only has \${_avail_gib} GiB free (< ${MIN_FREE_GIB} GiB)." >&2
-  exit 1
-fi
+wait_for_gpfs_headroom() {
+  local need_gib="\$1"
+  local waited=0 max_wait="${GPFS_WAIT_MAX_SEC}"
+  while true; do
+    local avail="\$(df -BG --output=avail /root/phai-data | tail -n 1 | tr -dc '0-9')"
+    if [[ "\$avail" =~ ^[0-9]+$ ]] && (( avail >= need_gib )); then
+      echo "=== [GPFS headroom OK] \${avail} GiB free (>= \${need_gib} GiB) ==="
+      return 0
+    fi
+    if (( waited >= max_wait )); then
+      echo "ERROR: GPFS stayed below \${need_gib} GiB (\${avail} GiB) after \${max_wait}s." >&2
+      return 1
+    fi
+    echo "[\$(date +%T)] Waiting for GPFS headroom: \${avail} GiB < \${need_gib} GiB (waited \${waited}s/\${max_wait}s)..."
+    sleep 60
+    waited=\$(( waited + 60 ))
+  done
+}
+wait_for_gpfs_headroom "${MIN_FREE_GIB}"
 
 if [[ "${PRIVILEGED}" -eq 0 ]]; then
   echo "=== [Precheck] Verifying 6 Volcano-isolated container GPUs (<2048 MiB used) ==="
@@ -334,8 +454,8 @@ export QWEN38_27B_GPU="\${FREE_ARR[0]}"
 export QWEN3_4B_GPU="\${FREE_ARR[1]}"
 export QWEN35_4B_GPU="\${FREE_ARR[1]}"
 export TAU2_TRAIN_GPUS="\${FREE_ARR[2]},\${FREE_ARR[3]},\${FREE_ARR[4]},\${FREE_ARR[5]}"
-EVAL_4_GPUS="\${FREE_ARR[0]},\${FREE_ARR[1]},\${FREE_ARR[2]},\${FREE_ARR[3]}"
-echo "=== Selected 6 GPUs: user_27b=\$QWEN38_27B_GPU user_4b=\$QWEN3_4B_GPU train=\$TAU2_TRAIN_GPUS ==="
+EVAL_6_GPUS="\${FREE_ARR[0]},\${FREE_ARR[1]},\${FREE_ARR[2]},\${FREE_ARR[3]},\${FREE_ARR[4]},\${FREE_ARR[5]}"
+echo "=== Selected 6 GPUs: user_27b=\$QWEN38_27B_GPU user_4b=\$QWEN3_4B_GPU train=\$TAU2_TRAIN_GPUS eval_all6=\$EVAL_6_GPUS ==="
 
 echo "=== [Phase 1/3] Booting 3 Seen Qwen user simulators for training ==="
 bash "\$D/bin/serve-local-users.sh" start all
@@ -349,6 +469,7 @@ export TAU2_DATA_DIR="\$D/datasets/tau2-data-fixed-v3/data"
 export TAU2_USER_ENV_FILE="\$D/home/.config/local-user-gateway.env"
 export TAU2_CHECKPOINT_EVERY="${CHECKPOINT_EVERY}"
 export TAU2_CHECKPOINT_KEEP=99
+export TAU2_CRITIC_CHECKPOINT_KEEP="${CRITIC_IN_TRAIN_KEEP}"
 export TAU2_CHECKPOINT_KEEP_MODE=latest
 export TAU2_STAGE_TO_GDRIVE=0
 export TAU2_ROLLOUT_DISABLE_RADIX_CACHE=false
@@ -373,71 +494,85 @@ PPO_4GPU_OVRS=(
   "${TRAIN_DOMAINS_OVR}"
   "${EVAL_DOMAINS_OVR}"
   "${ECONFIG_DOMAIN_OVR}"
-  "\${TRAIN_JUDGE_OVRS[@]}"
+  \${TRAIN_JUDGE_OVRS[@]+"\${TRAIN_JUDGE_OVRS[@]}"}
 )
+EXTRA_CLI_OVRS=(${EXTRA_OVRS_STR})
 
-case "${ARM_KIND}" in
-  warmup|uacritic_emalen|uacritic_userseq128|uacritic_bal|uacritic_turn_mean|uacritic_turn_sqrt|turn_mean|turn_sqrt|uacritic_userwhiten_bal|uacritic_userwhiten_turn_mean|uacritic_userwhiten_turn_sqrt|userwhiten_bal|userwhiten_turn_mean|userwhiten_turn_sqrt)
-    WARMUP_ROOT="\$STUDY_ROOT/${WARMUP_ARM}"
-    WARMUP_MEM="\$WARMUP_ROOT/user_memory_state.json"
-    (
-      flock -x 9
-      if [[ -f "\$WARMUP_MEM" ]] && find "\$WARMUP_ROOT/checkpoints" -type d -path '*/critic/epoch*globalstep*' 2>/dev/null | grep -q .; then
-        echo "=== [Warmup] SKIP shared warmup (${WARMUP_ARM} already ready) ==="
-      else
-        echo "=== [Warmup] Running shared ${WARMUP_STEPS}-step critic warmup: ${WARMUP_ARM} ==="
-        TAU2_PPO_CONFIG=config_multi_user_ppo.yaml \
-        TAU2_TRAIN_EPOCHS=2 \
-        TAU2_CHECKPOINT_EVERY="${WARMUP_STEPS}" \
-        TAU2_CHECKPOINT_KEEP=1 \
-          bash "\$REPO/scripts/tau2/run_user_aware_ppo.sh" "${WARMUP_ARM}" formal \
-            "\${PPO_4GPU_OVRS[@]}" \
-            critic_user_memory=true \
-            critic_user_scenario=true \
-            user_memory_enabled=true \
-            num_critic_only_steps="${WARMUP_STEPS}" \
-            total_train_steps="${WARMUP_STEPS}" \
-            critic_head_bias_init="${WARMUP_BIAS_INIT}" \
-            user_loss_agg_mode=none \
-            user_grad_cosine_freq=0
-      fi
-    ) 9>"\$STUDY_ROOT/.lock-${WARMUP_ARM}"
+case "${RUN_FLAVOR}" in
+  warmup_only|ua_ppo)
+    WARMUP_OVRS=()
+    if [[ "${USE_WARMUP}" -eq 1 ]]; then
+      WARMUP_ROOT="\$STUDY_ROOT/${WARMUP_ARM}"
+      WARMUP_MEM="\$WARMUP_ROOT/user_memory_state.json"
+      (
+        flock -x 9
+        if [[ -f "\$WARMUP_MEM" ]] && find "\$WARMUP_ROOT/checkpoints" -type d -path '*/critic/epoch*globalstep*' 2>/dev/null | grep -q .; then
+          echo "=== [Warmup] SKIP shared warmup (${WARMUP_ARM} already ready) ==="
+        else
+          echo "=== [Warmup] Running shared ${WARMUP_STEPS}-step critic warmup: ${WARMUP_ARM} (epochs=${WARMUP_EPOCHS}, bias_init=${WARMUP_BIAS_INIT}) ==="
+          TAU2_PPO_CONFIG=config_multi_user_ppo.yaml \
+          TAU2_TRAIN_EPOCHS="${WARMUP_EPOCHS}" \
+          TAU2_CHECKPOINT_EVERY="${WARMUP_STEPS}" \
+          TAU2_CHECKPOINT_KEEP=1 \
+          TAU2_CRITIC_CHECKPOINT_KEEP=1 \
+            bash "\$REPO/scripts/tau2/run_user_aware_ppo.sh" "${WARMUP_ARM}" formal \
+              "\${PPO_4GPU_OVRS[@]}" \
+              critic_user_memory=true \
+              critic_user_scenario=true \
+              user_memory_enabled=true \
+              num_critic_only_steps="${WARMUP_STEPS}" \
+              total_train_steps="${WARMUP_STEPS}" \
+              critic_head_bias_init="${WARMUP_BIAS_INIT}" \
+              user_loss_agg_mode=none \
+              user_grad_cosine_freq=0
+        fi
+      ) 9>"\$STUDY_ROOT/.lock-${WARMUP_ARM}"
 
-    if [[ "${ARM_KIND}" != "warmup" ]]; then
-      WARMUP_CRITIC_CKPT="\$(find "\$WARMUP_ROOT/checkpoints" -type d -path '*/critic/epoch*globalstep*' 2>/dev/null | sed -E 's/.*globalstep([0-9]+)\$/\1 &/' | sort -n | tail -1 | awk '{print \$2}')"
-      if [[ -z "\$WARMUP_CRITIC_CKPT" || ! -f "\$WARMUP_MEM" ]]; then
-        echo "ERROR: Warmup artifacts missing under \$WARMUP_ROOT" >&2
-        exit 1
+      if [[ "${RUN_FLAVOR}" != "warmup_only" ]]; then
+        WARMUP_CRITIC_CKPT="\$(find "\$WARMUP_ROOT/checkpoints" -type d -path '*/critic/epoch*globalstep*' 2>/dev/null | sed -E 's/.*globalstep([0-9]+)\$/\1 &/' | sort -n | tail -1 | awk '{print \$2}')"
+        if [[ -z "\$WARMUP_CRITIC_CKPT" || ! -f "\$WARMUP_MEM" ]]; then
+          echo "ERROR: Warmup artifacts missing under \$WARMUP_ROOT" >&2
+          exit 1
+        fi
+        WARMUP_OVRS=(
+          "critic.path=\${WARMUP_CRITIC_CKPT}"
+          "user_memory_init_path=\${WARMUP_MEM}"
+        )
       fi
+    fi
+
+    if [[ "${RUN_FLAVOR}" != "warmup_only" ]]; then
       (
         flock -n 9 || { echo "ERROR: Lock held for ${ARM_NAME}" >&2; exit 1; }
         if find "\$RUN_ROOT/checkpoints" -type d -name '*globalstep119' 2>/dev/null | grep -q .; then
           echo "=== [Train] SKIP ${ARM_NAME} (globalstep119 already complete) ==="
         else
-          echo "=== [Train] ${ARM_NAME} (domain=${DOMAIN}, 120 steps, mode=${UA_AGG_MODE}, ckpt_every=${CHECKPOINT_EVERY}) ==="
+          echo "=== [Train] ${ARM_NAME} (domain=${DOMAIN}, 120 steps, warmup=${USE_WARMUP}, mode=${UA_AGG_MODE}, ckpt_every=${CHECKPOINT_EVERY}) ==="
           TAU2_PPO_CONFIG=config_multi_user_ppo.yaml \
           TAU2_TRAIN_EPOCHS="${PPO_EPOCHS}" \
             bash "\$REPO/scripts/tau2/run_user_aware_ppo.sh" "${ARM_NAME}" formal \
               "\${PPO_4GPU_OVRS[@]}" \
-              critic_user_memory=true \
-              critic_user_scenario=true \
+              critic_user_memory="${UA_CRITIC_MEM}" \
+              critic_user_scenario="${UA_CRITIC_SCENARIO}" \
               user_memory_enabled=true \
-              "critic.path=\${WARMUP_CRITIC_CKPT}" \
-              "user_memory_init_path=\${WARMUP_MEM}" \
+              \${WARMUP_OVRS[@]+"\${WARMUP_OVRS[@]}"} \
               num_critic_only_steps=0 \
+              actor.adv_norm.mean_level="${UA_MEAN_LEVEL}" \
+              actor.adv_norm.std_level="${UA_STD_LEVEL}" \
               actor.user_adv_norm="${UA_USER_ADV_NORM}" \
               user_loss_agg_mode="${UA_AGG_MODE}" \
               user_seq_min_tokens="${UA_MIN_TOK}" \
               user_turn_min_tokens="${USER_TURN_MIN_TOKENS}" \
               user_ema_len_clip_min="${USER_EMA_LEN_CLIP_MIN}" \
               user_ema_len_clip_max="${USER_EMA_LEN_CLIP_MAX}" \
-              user_grad_cosine_freq="${GRAD_COS_FREQ}"
+              user_grad_cosine_freq="${GRAD_COS_FREQ}" \
+              \${EXTRA_CLI_OVRS[@]+"\${EXTRA_CLI_OVRS[@]}"}
         fi
       ) 9>"\$STUDY_ROOT/.lock-${ARM_NAME}"
     fi
     ;;
 
-  base_1user_27b_whiten)
+  1user_whiten)
     (
       flock -n 9 || { echo "ERROR: Lock held for ${ARM_NAME}" >&2; exit 1; }
       if find "\$RUN_ROOT/checkpoints" -type d -name '*globalstep119' 2>/dev/null | grep -q .; then
@@ -453,12 +588,13 @@ case "${ARM_KIND}" in
             actor.adv_norm.mean_level=batch \
             actor.adv_norm.std_level=batch \
             user_loss_agg_mode=none \
-            user_grad_cosine_freq=0
+            user_grad_cosine_freq=0 \
+            \${EXTRA_CLI_OVRS[@]+"\${EXTRA_CLI_OVRS[@]}"}
       fi
     ) 9>"\$STUDY_ROOT/.lock-${ARM_NAME}"
     ;;
 
-  base_3user_whiten)
+  3user_whiten)
     (
       flock -n 9 || { echo "ERROR: Lock held for ${ARM_NAME}" >&2; exit 1; }
       if find "\$RUN_ROOT/checkpoints" -type d -name '*globalstep119' 2>/dev/null | grep -q .; then
@@ -474,12 +610,13 @@ case "${ARM_KIND}" in
             actor.adv_norm.mean_level=batch \
             actor.adv_norm.std_level=batch \
             user_loss_agg_mode=none \
-            user_grad_cosine_freq="${GRAD_COS_FREQ}"
+            user_grad_cosine_freq="${GRAD_COS_FREQ}" \
+            \${EXTRA_CLI_OVRS[@]+"\${EXTRA_CLI_OVRS[@]}"}
       fi
     ) 9>"\$STUDY_ROOT/.lock-${ARM_NAME}"
     ;;
 
-  grpo_3user_groupmixed)
+  grpo)
     (
       flock -n 9 || { echo "ERROR: Lock held for ${ARM_NAME}" >&2; exit 1; }
       if find "\$RUN_ROOT/checkpoints" -type d -name '*globalstep119' 2>/dev/null | grep -q .; then
@@ -495,7 +632,8 @@ case "${ARM_KIND}" in
             "recover.freq_steps=${CHECKPOINT_EVERY}" \
             user_memory_enabled=true \
             user_grad_cosine_freq="${GRAD_COS_FREQ}" \
-            "\${TRAIN_JUDGE_OVRS[@]}"
+            \${TRAIN_JUDGE_OVRS[@]+"\${TRAIN_JUDGE_OVRS[@]}"} \
+            \${EXTRA_CLI_OVRS[@]+"\${EXTRA_CLI_OVRS[@]}"}
       fi
     ) 9>"\$STUDY_ROOT/.lock-${ARM_NAME}"
     ;;
@@ -506,7 +644,7 @@ if [[ "${POST_TRAIN_EVAL}" -eq 0 ]]; then
   exit 0
 fi
 
-echo "=== [Phase 2/3] Stopping training user servers before 4-GPU offline Seen-3 eval & prune ==="
+echo "=== [Phase 2/3] Stopping training user servers before 6-GPU offline Seen-3 eval & prune ==="
 bash "\$D/bin/serve-local-users.sh" stop all || true
 sleep 5
 
@@ -525,12 +663,13 @@ else
   EVAL_JUDGE_ARGS=(--judge-mode local-fp8)
 fi
 
-echo "=== [Phase 2/3] Evaluating ALL saved checkpoints of ${ARM_NAME} on Seen-3 τ²-bench (GPUs \$EVAL_4_GPUS) ==="
+mkdir -p "\$RUN_ROOT/launch"
+echo "=== [Phase 2/3] Evaluating ALL saved checkpoints of ${ARM_NAME} on Seen-3 τ²-bench (ALL 6 GPUs: \$EVAL_6_GPUS) ==="
 \$REPO/.venv/bin/python -u \$REPO/scripts/benchmark/eval/eval_unseen_crossfamily.py \
   --out-root "$SEEN_OUT" \
   --arm-run-root "\$RUN_ROOT" \
   --users "qwen3-4b,qwen35-4b,qwen38-27b" \
-  --gpus "\$EVAL_4_GPUS" \
+  --gpus "\$EVAL_6_GPUS" \
   "\${EVAL_JUDGE_ARGS[@]}" \
   --skip-nb \
   2>&1 | tee -a "\$RUN_ROOT/launch/post_train_seen_tau2.log"
@@ -547,53 +686,38 @@ SELECTED_CKPTS="\$(
 )"
 echo "=== Selected best+latest checkpoints: \$SELECTED_CKPTS ==="
 
-echo "=== [Phase 3/3] Evaluating retained best+latest on Seen-3 AgentNoiseBench (ms200) ==="
-\$REPO/.venv/bin/python -u \$REPO/scripts/benchmark/eval/eval_unseen_crossfamily.py \
-  --out-root "$SEEN_OUT" \
-  --ckpts "\$SELECTED_CKPTS" \
-  --users "qwen3-4b,qwen35-4b,qwen38-27b" \
-  --gpus "\$EVAL_4_GPUS" \
-  "\${EVAL_JUDGE_ARGS[@]}" \
-  --skip-tau2 \
-  --nb-parallel 14 \
-  --nb-conc 16 \
-  2>&1 | tee -a "\$RUN_ROOT/launch/post_train_seen_nb.log"
+UNSEEN_NB_ARGS=(--skip-nb)
+if [[ "${RUN_NB}" -eq 1 ]]; then
+  UNSEEN_NB_ARGS=(--nb-parallel 14 --nb-conc 16)
+  echo "=== [Phase 3a/3] Evaluating retained best+latest on Seen-3 AgentNoiseBench (ms200, 6 GPUs: \$EVAL_6_GPUS) ==="
+  \$REPO/.venv/bin/python -u \$REPO/scripts/benchmark/eval/eval_unseen_crossfamily.py \
+    --out-root "$SEEN_OUT" \
+    --ckpts "\$SELECTED_CKPTS" \
+    --users "qwen3-4b,qwen35-4b,qwen38-27b" \
+    --gpus "\$EVAL_6_GPUS" \
+    "\${EVAL_JUDGE_ARGS[@]}" \
+    --skip-tau2 \
+    --nb-parallel 14 \
+    --nb-conc 16 \
+    2>&1 | tee -a "\$RUN_ROOT/launch/post_train_seen_nb.log"
+fi
 
 if [[ "${UNSEEN_EVAL}" -eq 1 ]]; then
-  echo "=== [Phase 3/3] Evaluating retained best+latest on Unseen-4 (τ² + NB ms200) ==="
+  echo "=== [Phase 3/3] Evaluating retained best+latest on ALL 4 Unseen users in 1 pass (ALL 6 GPUs: \$EVAL_6_GPUS, run_nb=${RUN_NB}) ==="
   \$REPO/.venv/bin/python -u \$REPO/scripts/benchmark/eval/eval_unseen_crossfamily.py \
     --out-root "$BATCH1_OUT" \
     --ckpts "\$SELECTED_CKPTS" \
-    --users "ministral-3-3b,gemma-4-e4b" \
-    --gpus "\$EVAL_4_GPUS" \
+    --users "ministral-3-3b,gemma-4-e4b,gemma-4-12b,glm-4.7-flash" \
+    --user-max-tokens-map "glm-4.7-flash:512" \
+    --user-out-roots "ministral-3-3b=$BATCH1_OUT,gemma-4-e4b=$BATCH1_OUT,gemma-4-12b=$EXTRA3_OUT,glm-4.7-flash=$GLM_OUT" \
+    --summary-json "\$RUN_ROOT/unseen_eval_summary.json" \
+    --gpus "\$EVAL_6_GPUS" \
     "\${EVAL_JUDGE_ARGS[@]}" \
-    --nb-parallel 14 \
-    --nb-conc 16 \
-    2>&1 | tee -a "\$RUN_ROOT/launch/post_train_unseen_batch1.log"
-
-  \$REPO/.venv/bin/python -u \$REPO/scripts/benchmark/eval/eval_unseen_crossfamily.py \
-    --out-root "$EXTRA3_OUT" \
-    --ckpts "\$SELECTED_CKPTS" \
-    --users "gemma-4-12b" \
-    --gpus "\$EVAL_4_GPUS" \
-    "\${EVAL_JUDGE_ARGS[@]}" \
-    --nb-parallel 14 \
-    --nb-conc 16 \
-    2>&1 | tee -a "\$RUN_ROOT/launch/post_train_unseen_gemma12b.log"
-
-  \$REPO/.venv/bin/python -u \$REPO/scripts/benchmark/eval/eval_unseen_crossfamily.py \
-    --out-root "$GLM_OUT" \
-    --ckpts "\$SELECTED_CKPTS" \
-    --users "glm-4.7-flash" \
-    --user-max-tokens 512 \
-    --gpus "\$EVAL_4_GPUS" \
-    "\${EVAL_JUDGE_ARGS[@]}" \
-    --nb-parallel 14 \
-    --nb-conc 16 \
-    2>&1 | tee -a "\$RUN_ROOT/launch/post_train_unseen_glm47.log"
+    "\${UNSEEN_NB_ARGS[@]}" \
+    2>&1 | tee -a "\$RUN_ROOT/launch/post_train_unseen4_6gpu.log"
 fi
 
-echo "=== ALL τ² TRAIN + SEEN-3 PRUNE + UNSEEN EVAL STAGES COMPLETE: ${ARM_NAME} ==="
+echo "=== ALL τ² TRAIN + SEEN-3 PRUNE + UNSEEN-4 6-GPU EVAL STAGES COMPLETE: ${ARM_NAME} ==="
 EOF
 )
 
@@ -624,7 +748,7 @@ RJOB_ARGS+=(
   --image registry.h.pjlab.org.cn/library/ml-base:22.04-pjlab
 )
 
-echo "[PLAN] tau2 train: domain=${DOMAIN} arm=${ARM_KIND} (${ARM_NAME}) ckpt_every=${CHECKPOINT_EVERY} online_eval=${ONLINE_EVAL} post_eval_prune=${POST_TRAIN_EVAL} unseen_eval=${UNSEEN_EVAL} judge_mode=${JUDGE_MODE} priority=${PRIORITY} node_tag=${NODE_TAG:-<any>}"
+echo "[PLAN] tau2 train: domain=${DOMAIN} arm=${ARM_KIND} (${ARM_NAME}) warmup=${USE_WARMUP} ckpt_every=${CHECKPOINT_EVERY} online_eval=${ONLINE_EVAL} post_eval_prune=${POST_TRAIN_EVAL} unseen_eval=${UNSEEN_EVAL} run_nb=${RUN_NB} judge_mode=${JUDGE_MODE} priority=${PRIORITY} node_tag=${NODE_TAG:-<any>}"
 if [[ "$DO_SUBMIT" -eq 0 ]]; then
   RJOB_ARGS+=(--dry-run True)
   echo "[DRY-RUN] rjob ${RJOB_ARGS[*]} -- bash -lc <POD_CMD>"

@@ -464,6 +464,7 @@ def colbench_config_summary(
         "actor_path": config.actor.path,
         "critic_path": config.critic.path if config.critic else None,
         "reward_mode": config.econfig.reward_mode,
+        "require_answer_format": config.econfig.require_answer_format,
         "prompt_format": config.econfig.prompt_format,
         "context_window_tokens": config.econfig.context_window_tokens,
         "max_completion_tokens": config.econfig.max_completion_tokens,
@@ -573,6 +574,7 @@ def main(argv: list[str] | None = None) -> None:
 
     eval_econfig = dict(econfig_dict)
     eval_econfig["user_pool"] = []
+    eval_econfig["require_answer_format"] = False
     eval_workflow_kwargs: dict[str, Any] | None = (
         {
             "econfig": eval_econfig,

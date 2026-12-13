@@ -9,6 +9,9 @@
 #   --gpus 4 : 4-GPU parallel
 #              - external judge : 3 User GPUs (g0..g2) + 1 Policy GPU (g3)
 #              - local judge    : 2 User GPUs (g0..g1) + 1 dedicated Judge GPU (g2) + 1 Policy GPU (g3)
+#   --gpus 6 : 6-GPU multi-policy parallel (saturates all 6 GPUs from a τ² training pod):
+#              - Seen-3   : 2-3 User GPUs + optional dedicated Judge GPU + 3 concurrent Policy GPUs
+#              - Unseen-4 : 3-4 User GPUs + optional dedicated Judge GPU + 2 concurrent Policy GPUs
 #   --gpus 8 : 2x 4-GPU concurrent shards (g0..g3 @ port-offset 0, g4..g7 @ port-offset 4000);
 #              shards by checkpoints when >=2 ckpts, otherwise by users.
 #
@@ -63,7 +66,7 @@ usage() {
 Usage: submit_tau2_nb_eval.sh [options] [--dry-run|--submit]
 
 Options:
-  --gpus 1|2|3|4|8                 Number of H200 GPUs (default: 2)
+  --gpus 1|2|3|4|6|8               Number of H200 GPUs (default: 2)
   --judge-mode external|local-fp8|local-8b  Judge backend (default: external)
   --judge-url URL                  External judge base URL
   --judge-model NAME               Served judge model name override
@@ -124,8 +127,8 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "${NUM_GPUS}" in
-  1|2|3|4|8) ;;
-  *) echo "ERROR: --gpus must be one of 1, 2, 3, 4, 8 (got ${NUM_GPUS})" >&2; exit 2 ;;
+  1|2|3|4|6|8) ;;
+  *) echo "ERROR: --gpus must be one of 1, 2, 3, 4, 6, 8 (got ${NUM_GPUS})" >&2; exit 2 ;;
 esac
 
 case "${JUDGE_MODE}" in
@@ -165,14 +168,14 @@ if [[ "${NB_PARALLEL}" == "auto" ]]; then
     1) NB_PARALLEL=4 ;;
     2) NB_PARALLEL=10 ;;
     3) NB_PARALLEL=12 ;;
-    4|8) NB_PARALLEL=14 ;;
+    4|6|8) NB_PARALLEL=14 ;;
   esac
 fi
 if [[ "${NB_CONC}" == "auto" ]]; then
   case "${NUM_GPUS}" in
     1) NB_CONC=10 ;;
     2|3) NB_CONC=14 ;;
-    4|8) NB_CONC=16 ;;
+    4|6|8) NB_CONC=16 ;;
   esac
 fi
 
@@ -383,21 +386,29 @@ if [[ "${EVAL_MODE}" == "custom" ]]; then
     2>&1 | tee -a "$OUT_ROOT/rjob_${NUM_GPUS}gpu_custom.log"
 elif [[ "${EVAL_MODE}" == "ckpt" ]]; then
   GLM_MT="${USER_MAX_TOKENS:-512}"
-  echo "=== [${NUM_GPUS}-GPU ckpt 1/4] Seen-3 (τ² + NB ms${MAX_STEPS}) ==="
+  echo "=== [${NUM_GPUS}-GPU ckpt] Seen-3 (τ² + NB ms${MAX_STEPS}) ==="
   run_eval_stage "$SEEN_OUT" "$CKPTS" "qwen3-4b,qwen35-4b,qwen38-27b" \
     2>&1 | tee -a "$SEEN_OUT/rjob_${NUM_GPUS}gpu.log"
 
-  echo "=== [${NUM_GPUS}-GPU ckpt 2/4] Unseen ministral-3-3b,gemma-4-e4b ==="
-  run_eval_stage "$BATCH1_OUT" "$CKPTS" "ministral-3-3b,gemma-4-e4b" \
-    2>&1 | tee -a "$BATCH1_OUT/rjob_${NUM_GPUS}gpu.log"
+  if (( ${NUM_GPUS} == 6 )); then
+    echo "=== [6-GPU single-pass ckpt] Unseen-4 (ministral-3-3b, gemma-4-e4b, gemma-4-12b, glm-4.7-flash mt=\${GLM_MT}) ==="
+    run_eval_stage "$BATCH1_OUT" "$CKPTS" "ministral-3-3b,gemma-4-e4b,gemma-4-12b,glm-4.7-flash" \
+      --user-max-tokens-map "glm-4.7-flash:\${GLM_MT}" \
+      --user-out-roots "ministral-3-3b=$BATCH1_OUT,gemma-4-e4b=$BATCH1_OUT,gemma-4-12b=$EXTRA3_OUT,glm-4.7-flash=$GLM_OUT" \
+      2>&1 | tee -a "$BATCH1_OUT/rjob_6gpu_unseen4.log"
+  else
+    echo "=== [${NUM_GPUS}-GPU ckpt 2/4] Unseen ministral-3-3b,gemma-4-e4b ==="
+    run_eval_stage "$BATCH1_OUT" "$CKPTS" "ministral-3-3b,gemma-4-e4b" \
+      2>&1 | tee -a "$BATCH1_OUT/rjob_${NUM_GPUS}gpu.log"
 
-  echo "=== [${NUM_GPUS}-GPU ckpt 3/4] Unseen gemma-4-12b ==="
-  run_eval_stage "$EXTRA3_OUT" "$CKPTS" "gemma-4-12b" \
-    2>&1 | tee -a "$EXTRA3_OUT/rjob_${NUM_GPUS}gpu.log"
+    echo "=== [${NUM_GPUS}-GPU ckpt 3/4] Unseen gemma-4-12b ==="
+    run_eval_stage "$EXTRA3_OUT" "$CKPTS" "gemma-4-12b" \
+      2>&1 | tee -a "$EXTRA3_OUT/rjob_${NUM_GPUS}gpu.log"
 
-  echo "=== [${NUM_GPUS}-GPU ckpt 4/4] Unseen glm-4.7-flash (max_tokens=\${GLM_MT}) ==="
-  run_eval_stage "$GLM_OUT" "$CKPTS" "glm-4.7-flash" --user-max-tokens "\${GLM_MT}" \
-    2>&1 | tee -a "$GLM_OUT/rjob_${NUM_GPUS}gpu.log"
+    echo "=== [${NUM_GPUS}-GPU ckpt 4/4] Unseen glm-4.7-flash (max_tokens=\${GLM_MT}) ==="
+    run_eval_stage "$GLM_OUT" "$CKPTS" "glm-4.7-flash" --user-max-tokens "\${GLM_MT}" \
+      2>&1 | tee -a "$GLM_OUT/rjob_${NUM_GPUS}gpu.log"
+  fi
 else
   GLM_MT="${USER_MAX_TOKENS:-512}"
   echo "=== [${NUM_GPUS}-GPU pending] Resuming canonical unseen evaluations ==="

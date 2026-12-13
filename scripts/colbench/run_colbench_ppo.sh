@@ -118,6 +118,13 @@ if [[ "${TRAIN_STEPS}" -ne 160 ]]; then
   STEP_TAG="-s${TRAIN_STEPS}"
 fi
 REWARD_MODE="${REWARD_MODE:-pass_frac}"
+REQUIRE_ANSWER_FORMAT="${REQUIRE_ANSWER_FORMAT:-0}"
+case "${REQUIRE_ANSWER_FORMAT}" in
+  1|true|True) REQUIRE_ANSWER_FORMAT=1; REQUIRE_FMT_BOOL="true"; FMT_TAG="-fmt" ;;
+  0|false|False) REQUIRE_ANSWER_FORMAT=0; REQUIRE_FMT_BOOL="false"; FMT_TAG="" ;;
+  *) echo "ERROR: REQUIRE_ANSWER_FORMAT must be 0|1 (got ${REQUIRE_ANSWER_FORMAT})" >&2; exit 2 ;;
+esac
+SUFFIX_TAG="${FMT_TAG}${STEP_TAG}"
 USER_SEQ_MIN_TOKENS="${USER_SEQ_MIN_TOKENS:-128}"
 USER_TURN_MIN_TOKENS="${USER_TURN_MIN_TOKENS:-64}"
 USER_EMA_LEN_CLIP_MIN="${USER_EMA_LEN_CLIP_MIN:-0.5}"
@@ -135,17 +142,17 @@ CRITIC_IN_TRAIN_KEEP="${CRITIC_IN_TRAIN_KEEP:-1}"
 
 WARMUP_ARM="${WARMUP_ARM:-warmup-uacritic-3user-colbench-s${WARMUP_STEPS}}"
 BLIND_WARMUP_ARM="${BLIND_WARMUP_ARM:-warmup-blind-3user-colbench-s${WARMUP_STEPS}}"
-ARM_1USER="${ARM_1USER:-colbench-base-1user-27b-whiten${STEP_TAG}}"
-ARM_3USER="${ARM_3USER:-colbench-base-3user-whiten${STEP_TAG}}"
-ARM_3USER_W20="${ARM_3USER_W20:-colbench-base-3user-whiten-w${WARMUP_STEPS}${STEP_TAG}}"
-ARM_UASEQ="${ARM_UASEQ:-colbench-m1-uacritic-userseq${USER_SEQ_MIN_TOKENS}-${WARM_TAG}${STEP_TAG}}"
-ARM_UABAL="${ARM_UABAL:-colbench-m1-uacritic-bal-${WARM_TAG}${STEP_TAG}}"
-ARM_UAEMA="${ARM_UAEMA:-colbench-m1-uacritic-emalen-${WARM_TAG}${STEP_TAG}}"
-ARM_UATURNMEAN="${ARM_UATURNMEAN:-colbench-m1-uacritic-turnmean${USER_TURN_MIN_TOKENS}-${WARM_TAG}${STEP_TAG}}"
-ARM_UATURNSQRT="${ARM_UATURNSQRT:-colbench-m1-uacritic-turnsqrt${USER_TURN_MIN_TOKENS}-${WARM_TAG}${STEP_TAG}}"
-ARM_UAUSERWHITENBAL="${ARM_UAUSERWHITENBAL:-colbench-m1-uacritic-userwhiten-bal-${WARM_TAG}${STEP_TAG}}"
-ARM_UAUSERWHITENTURNMEAN="${ARM_UAUSERWHITENTURNMEAN:-colbench-m1-uacritic-userwhiten-turnmean${USER_TURN_MIN_TOKENS}-${WARM_TAG}${STEP_TAG}}"
-ARM_UAUSERWHITENTURNSQRT="${ARM_UAUSERWHITENTURNSQRT:-colbench-m1-uacritic-userwhiten-turnsqrt${USER_TURN_MIN_TOKENS}-${WARM_TAG}${STEP_TAG}}"
+ARM_1USER="${ARM_1USER:-colbench-base-1user-27b-whiten${SUFFIX_TAG}}"
+ARM_3USER="${ARM_3USER:-colbench-base-3user-whiten${SUFFIX_TAG}}"
+ARM_3USER_W20="${ARM_3USER_W20:-colbench-base-3user-whiten-w${WARMUP_STEPS}${SUFFIX_TAG}}"
+ARM_UASEQ="${ARM_UASEQ:-colbench-m1-uacritic-userseq${USER_SEQ_MIN_TOKENS}-${WARM_TAG}${SUFFIX_TAG}}"
+ARM_UABAL="${ARM_UABAL:-colbench-m1-uacritic-bal-${WARM_TAG}${SUFFIX_TAG}}"
+ARM_UAEMA="${ARM_UAEMA:-colbench-m1-uacritic-emalen-${WARM_TAG}${SUFFIX_TAG}}"
+ARM_UATURNMEAN="${ARM_UATURNMEAN:-colbench-m1-uacritic-turnmean${USER_TURN_MIN_TOKENS}-${WARM_TAG}${SUFFIX_TAG}}"
+ARM_UATURNSQRT="${ARM_UATURNSQRT:-colbench-m1-uacritic-turnsqrt${USER_TURN_MIN_TOKENS}-${WARM_TAG}${SUFFIX_TAG}}"
+ARM_UAUSERWHITENBAL="${ARM_UAUSERWHITENBAL:-colbench-m1-uacritic-userwhiten-bal-${WARM_TAG}${SUFFIX_TAG}}"
+ARM_UAUSERWHITENTURNMEAN="${ARM_UAUSERWHITENTURNMEAN:-colbench-m1-uacritic-userwhiten-turnmean${USER_TURN_MIN_TOKENS}-${WARM_TAG}${SUFFIX_TAG}}"
+ARM_UAUSERWHITENTURNSQRT="${ARM_UAUSERWHITENTURNSQRT:-colbench-m1-uacritic-userwhiten-turnsqrt${USER_TURN_MIN_TOKENS}-${WARM_TAG}${SUFFIX_TAG}}"
 
 resolve_latest_critic_ckpt() {
   local warmup_root="$1"
@@ -476,7 +483,7 @@ case "${PRESET}" in
       *) echo "ERROR: WARMUP_KIND must be none|uacritic|blind|auto (got ${C_WKIND})" >&2; exit 2 ;;
     esac
 
-    DEFAULT_CUSTOM_ARM="colbench-${C_USERS}-${C_CTAG}-${C_ATAG}-${C_AGG//_/}-${C_WTAG}${STEP_TAG}"
+    DEFAULT_CUSTOM_ARM="colbench-${C_USERS}-${C_CTAG}-${C_ATAG}-${C_AGG//_/}-${C_WTAG}${SUFFIX_TAG}"
     ARM="${COLBENCH_ARM_NAME:-${DEFAULT_CUSTOM_ARM}}"
     C_GCOS="${GRAD_COS_FREQ}"
     if [[ "${C_USERS}" == "1user" ]]; then
@@ -577,6 +584,7 @@ CMD=(
   "trial_name=${ARM}"
   "cluster.fileroot=${RUN_ROOT}"
   "econfig.reward_mode=${REWARD_MODE}"
+  "econfig.require_answer_format=${REQUIRE_FMT_BOOL}"
   "${PRESET_OVRS[@]}"
   "${MODE_OVRS[@]}"
   "${PASSTHROUGH[@]}"

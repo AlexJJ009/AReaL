@@ -36,6 +36,7 @@ PRIVILEGED="${PRIVILEGED:-0}"
 CHECKPOINT_EVERY="${CHECKPOINT_EVERY:-20}"
 TRAIN_STEPS="${TRAIN_STEPS:-160}"
 TRAIN_EPOCHS="${TRAIN_EPOCHS:-}"
+REQUIRE_ANSWER_FORMAT="${REQUIRE_ANSWER_FORMAT:-0}"
 ONLINE_EVAL_ENABLED="${ONLINE_EVAL_ENABLED:-0}"
 POST_TRAIN_EVAL_PRUNE="${POST_TRAIN_EVAL_PRUNE:-1}"
 POST_TRAIN_UNSEEN_EVAL="${POST_TRAIN_UNSEEN_EVAL:-1}"
@@ -66,6 +67,7 @@ Options:
   --checkpoint-every N         Save cadence in steps (default: 20)
   --train-steps N              Total training steps (default: 160; 3 full epochs ~= 230-234)
   --train-epochs N             Total training epochs (default: 3, auto-scaled if steps > 234)
+  --require-answer-format 0|1  Require explicit 'I want to answer:' tag in training reward (default: 0; appends -fmt)
   --online-eval 0|1            Enable in-training online eval (default: 0)
   --post-train-eval 0|1        Run fast 3+1 Seen-3 eval + prune best+latest (default: 1)
   --unseen-eval 0|1            Run Stage-2 Unseen eval on best+latest (default: 1)
@@ -97,6 +99,7 @@ while [[ $# -gt 0 ]]; do
     --checkpoint-every) CHECKPOINT_EVERY="$2"; shift 2 ;;
     --train-steps) TRAIN_STEPS="$2"; shift 2 ;;
     --train-epochs) TRAIN_EPOCHS="$2"; shift 2 ;;
+    --require-answer-format|--format-reward) REQUIRE_ANSWER_FORMAT="$2"; shift 2 ;;
     --online-eval) ONLINE_EVAL_ENABLED="$2"; shift 2 ;;
     --post-train-eval) POST_TRAIN_EVAL_PRUNE="$2"; shift 2 ;;
     --unseen-eval) POST_TRAIN_UNSEEN_EVAL="$2"; shift 2 ;;
@@ -155,6 +158,11 @@ if (( TRAIN_STEPS > TRAIN_EPOCHS * 78 )); then
   exit 2
 fi
 
+if [[ "${REQUIRE_ANSWER_FORMAT}" != "0" && "${REQUIRE_ANSWER_FORMAT}" != "1" ]]; then
+  echo "ERROR: --require-answer-format must be 0|1 (got '${REQUIRE_ANSWER_FORMAT}')" >&2
+  exit 2
+fi
+
 EXTRA_OVRS_B64=""
 if [[ "${#EXTRA_OVRS[@]}" -gt 0 ]]; then
   EXTRA_OVRS_B64="$(printf '%s\n' "${EXTRA_OVRS[@]}" | base64 -w0)"
@@ -165,7 +173,7 @@ if [[ "${DO_SUBMIT}" -eq 1 ]]; then
   SUB_FLAG="--submit"
 fi
 
-echo "[PLAN] colbench train: arm=${ARM} (users=${COLBENCH_USERS} cmem=${COLBENCH_CRITIC_MEM} adv=${COLBENCH_ADV_NORM} agg=${COLBENCH_LOSS_AGG} warmup=${WARMUP_KIND} name=${COLBENCH_ARM_NAME:-<auto>}) epochs=${TRAIN_EPOCHS} steps=${TRAIN_STEPS} ckpt_every=${CHECKPOINT_EVERY} online_eval=${ONLINE_EVAL_ENABLED} post_eval_prune=${POST_TRAIN_EVAL_PRUNE} unseen_eval=${POST_TRAIN_UNSEEN_EVAL} (${POST_TRAIN_UNSEEN_POOL}) priority=${PRIORITY} node_tag=${NODE_TAG:-<any>}"
+echo "[PLAN] colbench train: arm=${ARM} (users=${COLBENCH_USERS} cmem=${COLBENCH_CRITIC_MEM} adv=${COLBENCH_ADV_NORM} agg=${COLBENCH_LOSS_AGG} warmup=${WARMUP_KIND} fmt_gate=${REQUIRE_ANSWER_FORMAT} name=${COLBENCH_ARM_NAME:-<auto>}) epochs=${TRAIN_EPOCHS} steps=${TRAIN_STEPS} ckpt_every=${CHECKPOINT_EVERY} online_eval=${ONLINE_EVAL_ENABLED} post_eval_prune=${POST_TRAIN_EVAL_PRUNE} unseen_eval=${POST_TRAIN_UNSEEN_EVAL} (${POST_TRAIN_UNSEEN_POOL}) priority=${PRIORITY} node_tag=${NODE_TAG:-<any>}"
 if [[ "${DO_SUBMIT}" -eq 0 ]] && ! command -v rjob >/dev/null 2>&1; then
   echo "[DRY-RUN] Would invoke scripts/colbench/submit_colbench_4gpu_rjob.sh --arm ${ARM} ${SUB_FLAG}"
   echo "[DRY-RUN] (rjob CLI not installed locally; plan validated successfully)"
@@ -180,6 +188,7 @@ exec env \
   TRAIN_EPOCHS="${TRAIN_EPOCHS}" \
   TRAIN_STEPS="${TRAIN_STEPS}" \
   CHECKPOINT_EVERY="${CHECKPOINT_EVERY}" \
+  REQUIRE_ANSWER_FORMAT="${REQUIRE_ANSWER_FORMAT}" \
   ONLINE_EVAL_ENABLED="${ONLINE_EVAL_ENABLED}" \
   POST_TRAIN_EVAL_PRUNE="${POST_TRAIN_EVAL_PRUNE}" \
   POST_TRAIN_UNSEEN_EVAL="${POST_TRAIN_UNSEEN_EVAL}" \

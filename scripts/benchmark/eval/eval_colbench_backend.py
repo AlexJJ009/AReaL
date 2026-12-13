@@ -600,7 +600,23 @@ def run_single_episode(
 
 
 def summarize_records(records: list[dict]) -> dict[str, float]:
-    """Compute heterogeneity & pass-rate metrics from completed ColBench records."""
+    """Compute heterogeneity & pass-rate metrics from completed ColBench records.
+
+    Deduplicates by ``task_idx`` (preserving first occurrence) if an interrupted/concurrent
+    resumed evaluator appended duplicate lines for the same task.
+    """
+    if not records:
+        return {}
+    deduped: list[dict] = []
+    seen_ids: set[int] = set()
+    for r in records:
+        tid = r.get("task_idx")
+        if isinstance(tid, int) and not isinstance(tid, bool):
+            if tid in seen_ids:
+                continue
+            seen_ids.add(tid)
+        deduped.append(r)
+    records = deduped
     n = len(records)
     if n == 0:
         return {}

@@ -1048,3 +1048,245 @@ def test_3epoch_230step_ckpt10_cli_isolation_and_23ckpt_prune(
     assert remaining_critic == [latest_expected]
     assert not (def_dir / "recover_checkpoint").exists()
     assert not (cri_dir / "recover_checkpoint").exists()
+
+
+def test_require_answer_format_turn10_gate_cli_and_dedup(tmp_path: Path, monkeypatch):
+    """Verify format-validation reward switch (`require_answer_format`),
+    `-fmt` CLI directory isolation on all 3 target arms, and eval task_idx dedup."""
+    import os
+    import re
+    import subprocess
+
+    import yaml
+
+    from examples.colbench.env import extract_explicit_answer_tag
+    from scripts.benchmark.eval.eval_colbench_backend import summarize_records
+
+    # 1. Regex matcher unit checks (case-insensitive, flexible whitespace, rejects bare code):
+    ok1, tail1 = extract_explicit_answer_tag("I WANT TO ANSWER:\n```python\nx=1\n```")
+    assert ok1 is True and "x=1" in tail1
+    ok2, tail2 = extract_explicit_answer_tag(
+        "Here it is.\ni  want\nto answer :\ndef f(): pass"
+    )
+    assert ok2 is True and "def f(): pass" in tail2
+    ok3, tail3 = extract_explicit_answer_tag(
+        "```python\ndef add_k(x):\n    return x + 5\n```\nIs this acceptable?"
+    )
+    assert ok3 is False and tail3 == ""
+
+    # 2. Direct compute_colbench_reward checks (passing vs failing cases):
+    assert (
+        compute_colbench_reward(
+            0.5,
+            False,
+            reward_mode="pass_frac",
+            require_answer_format=False,
+            has_answer_format=False,
+        )
+        == 0.5
+    )
+    assert (
+        compute_colbench_reward(
+            1.0,
+            True,
+            reward_mode="pass_frac",
+            require_answer_format=True,
+            has_answer_format=False,
+        )
+        == 0.0
+    )
+    assert (
+        compute_colbench_reward(
+            0.5,
+            False,
+            reward_mode="pass_frac",
+            require_answer_format=True,
+            has_answer_format=True,
+        )
+        == 0.5
+    )
+
+    # 3. Full 10-turn workflow episode check at Turn 10 (`max_steps=10`):
+    tok = FakeChatMLTokenizer()
+    task = {
+        "task_id": 99,
+        "problem_description": "Implement add_k(x).",
+        "ground_truth": "def add_k(x):\n    return x + 5\n",
+        "test_cases": json.dumps({"t1": "add_k(1)", "t2": "add_k(2)"}),
+        "user_id": 0,
+    }
+    base_econfig = {
+        "max_steps": 10,
+        "max_completion_tokens": 256,
+        "context_window_tokens": 8192,
+        "enable_thinking": False,
+        "reward_mode": "pass_frac",
+        "prompt_format": "chat",
+        "user_llm": "openai/Qwen/Qwen3-4B-Instruct-2507",
+        "user_llm_base_url": "http://127.0.0.1:23001/v1",
+    }
+
+    async def fake_query_user(self, **kwargs):
+        _ = kwargs
+        return "Keep clarifying.", 5
+
+    monkeypatch.setattr(
+        ColBenchRolloutWorkflow, "_query_user_simulator", fake_query_user
+    )
+
+    unformatted_turn10_draft = (
+        "Drafting code without header:\n"
+        "```python\ndef add_k(x):\n    return x + 5\n```\n"
+        "Would you like any changes?"
+    )
+    ten_turns_unformatted = [("Question?", True)] * 9 + [
+        (unformatted_turn10_draft, True)
+    ]
+
+    # (a) Default require_answer_format=False -> Turn-10 unformatted fallback gets 1.0:
+    wf_legacy = ColBenchRolloutWorkflow(
+        econfig={**base_econfig, "require_answer_format": False},
+        gconfig={"max_new_tokens": 256, "temperature": 1.0},
+        tokenizer_path=tok,
+    )
+    out_legacy = asyncio.run(
+        wf_legacy.arun_episode(FakeInferenceEngine(tok, ten_turns_unformatted), task)
+    )
+    assert out_legacy["rewards"].item() == pytest.approx(1.0)
+
+    # (b) Training with require_answer_format=True -> Turn-10 unformatted fallback gets 0.0!
+    wf_gated = ColBenchRolloutWorkflow(
+        econfig={**base_econfig, "require_answer_format": True},
+        gconfig={"max_new_tokens": 256, "temperature": 1.0},
+        tokenizer_path=tok,
+    )
+    out_gated = asyncio.run(
+        wf_gated.arun_episode(FakeInferenceEngine(tok, ten_turns_unformatted), task)
+    )
+    assert out_gated["rewards"].item() == pytest.approx(0.0)
+
+    # (c) Evaluation mode ALWAYS forces require_answer_format=False for comparability:
+    wf_eval = ColBenchRolloutWorkflow(
+        econfig={**base_econfig, "require_answer_format": True},
+        gconfig={"max_new_tokens": 256, "temperature": 0.0},
+        tokenizer_path=tok,
+        evaluation=True,
+    )
+    assert wf_eval.require_answer_format is False
+    out_eval = asyncio.run(
+        wf_eval.arun_episode(FakeInferenceEngine(tok, ten_turns_unformatted), task)
+    )
+    assert out_eval["rewards"].item() == pytest.approx(1.0)
+
+    # (d) Turn-10 explicit case-insensitive "i want to answer:" gets full reward under gate:
+    formatted_turn10 = (
+        "i want  to\nanswer :\n```python\ndef add_k(x):\n    return x + 5\n```"
+    )
+    ten_turns_formatted = [("Question?", True)] * 9 + [(formatted_turn10, True)]
+    out_fmt_ok = asyncio.run(
+        wf_gated.arun_episode(FakeInferenceEngine(tok, ten_turns_formatted), task)
+    )
+    assert out_fmt_ok["rewards"].item() == pytest.approx(1.0)
+
+    # 4. Eval summarize_records deduplicates duplicate task_idx rows cleanly:
+    dedup_summary = summarize_records(
+        [
+            {
+                "task_idx": 0,
+                "strict_pass": 1.0,
+                "pass_frac": 1.0,
+                "steps": 3,
+                "hit_max_steps": False,
+                "empty_asst": False,
+                "asst_tokens": 100,
+                "user_chars": 400,
+            },
+            {
+                "task_idx": 0,
+                "strict_pass": 0.0,
+                "pass_frac": 0.0,
+                "steps": 10,
+                "hit_max_steps": True,
+                "empty_asst": False,
+                "asst_tokens": 900,
+                "user_chars": 3600,
+            },
+            {
+                "task_idx": 1,
+                "strict_pass": 0.0,
+                "pass_frac": 0.5,
+                "steps": 5,
+                "hit_max_steps": False,
+                "empty_asst": False,
+                "asst_tokens": 200,
+                "user_chars": 800,
+            },
+        ]
+    )
+    assert dedup_summary["n"] == 2
+    assert dedup_summary["strict_pass"] == pytest.approx(0.5)
+    assert dedup_summary["pass_frac"] == pytest.approx(0.75)
+
+    # 5. CLI wiring across all 3 format-gated ColBench arms (non-privileged + `-fmt` naming):
+    repo_root = Path(__file__).resolve().parents[1]
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    rjob_stub = fake_bin / "rjob"
+    rjob_stub.write_text(
+        '#!/usr/bin/env bash\nprintf \'%s\\n\' "$*"\nbash -n <<< "${@: -1}"\n',
+        encoding="utf-8",
+    )
+    rjob_stub.chmod(0o755)
+    stub_env = {
+        **os.environ,
+        "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+        "COLBENCH_PPO_ARTIFACT_ROOT": str(tmp_path),
+    }
+
+    for arm_name, expected_trial in (
+        ("uacritic_turn_sqrt_nowarm", "colbench-m1-uacritic-turnsqrt64-nowarm-fmt"),
+        ("uacritic_turn_mean_nowarm", "colbench-m1-uacritic-turnmean64-nowarm-fmt"),
+        ("3user_whiten", "colbench-base-3user-whiten-fmt"),
+    ):
+        chk = subprocess.run(
+            [
+                "bash",
+                str(repo_root / "scripts/colbench/run_colbench_ppo.sh"),
+                arm_name,
+                "formal",
+                "--check-config",
+            ],
+            cwd=repo_root,
+            env={**stub_env, "REQUIRE_ANSWER_FORMAT": "1"},
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        marker = "ColBench PPO resolved summary:\n"
+        clean = re.sub(r"\x1b\[[0-9;]*m", "", chk.stdout)
+        cfg = yaml.safe_load(clean[clean.index(marker) + len(marker) :])
+        assert cfg["trial_name"] == expected_trial
+        assert cfg["require_answer_format"] is True
+
+        sub = subprocess.run(
+            [
+                "bash",
+                str(repo_root / "scripts/train/submit_colbench_train.sh"),
+                "--arm",
+                arm_name,
+                "--require-answer-format",
+                "1",
+                "--checkpoint-every",
+                "20",
+                "--dry-run",
+            ],
+            cwd=repo_root,
+            env=stub_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert "--privileged true" not in sub.stdout
+        assert "fmt_gate=1" in sub.stdout
+        assert 'REQUIRE_ANSWER_FORMAT="1"' in sub.stdout
+        assert expected_trial in sub.stdout

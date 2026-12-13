@@ -267,6 +267,7 @@ econfig:
   num_train_tasks: 10000
   num_eval_tasks: 1000
   reward_mode: pass_frac
+  require_answer_format: false
   prompt_format: chat
   max_steps: 10
   max_completion_tokens: 1024

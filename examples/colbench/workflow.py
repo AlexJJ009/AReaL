@@ -29,6 +29,7 @@ from examples.colbench.env import (
     compute_colbench_reward,
     encode_initial_chat_prompt,
     encode_next_user_turn_ids,
+    extract_explicit_answer_tag,
     grade_python_solution,
     parse_agent_reply,
 )
@@ -121,6 +122,10 @@ class ColBenchRolloutWorkflow(RolloutWorkflow):
         )
         self.enable_thinking = bool(self.econfig.get("enable_thinking", False))
         self.reward_mode = str(self.econfig.get("reward_mode", "pass_frac"))
+        self.require_answer_format = (
+            bool(self.econfig.get("require_answer_format", False))
+            and not self.evaluation
+        )
         self.prompt_format = str(self.econfig.get("prompt_format", "chat"))
         if self.prompt_format != "chat":
             raise ValueError(
@@ -268,6 +273,7 @@ class ColBenchRolloutWorkflow(RolloutWorkflow):
         user_chars = 0
         empty_asst = False
         answered_early = False
+        has_answer_format = False
         context_limit_hit = False
         answer_code = ""
 
@@ -314,10 +320,13 @@ class ColBenchRolloutWorkflow(RolloutWorkflow):
 
             if is_final:
                 answered_early = True
+                has_answer_format = True
                 answer_code = extracted_answer
                 break
             if step_idx >= self.max_steps:
-                answer_code = reply
+                tag_ok, tag_code = extract_explicit_answer_tag(raw_reply)
+                has_answer_format = tag_ok
+                answer_code = tag_code if tag_ok else reply
                 break
 
             u_reply, u_comp_t = await self._query_user_simulator(
@@ -353,9 +362,19 @@ class ColBenchRolloutWorkflow(RolloutWorkflow):
             self.unit_test_timeout,
         )
         reward = compute_colbench_reward(
-            pass_frac, strict_pass, reward_mode=self.reward_mode
+            pass_frac,
+            strict_pass,
+            reward_mode=self.reward_mode,
+            require_answer_format=self.require_answer_format,
+            has_answer_format=has_answer_format,
         )
         strict_val = 1.0 if strict_pass else 0.0
+        format_valid_val = 1.0 if has_answer_format else 0.0
+        format_zeroed_val = (
+            1.0
+            if (self.require_answer_format and not has_answer_format and pass_frac > 0)
+            else 0.0
+        )
         hit_max_steps = 0.0 if answered_early else 1.0
         empty_val = 1.0 if empty_asst else 0.0
 
@@ -365,6 +384,8 @@ class ColBenchRolloutWorkflow(RolloutWorkflow):
             "reward": float(reward),
             "pass_frac": float(pass_frac),
             "strict_pass": strict_val,
+            "format_valid": format_valid_val,
+            "format_zeroed": format_zeroed_val,
             "num_turns": float(steps_taken),
             "hit_max_steps": hit_max_steps,
             "empty_asst": empty_val,
@@ -377,6 +398,7 @@ class ColBenchRolloutWorkflow(RolloutWorkflow):
             scalar_metrics[f"user_{user_name}/reward"] = float(reward)
             scalar_metrics[f"user_{user_name}/pass_frac"] = float(pass_frac)
             scalar_metrics[f"user_{user_name}/strict_pass"] = strict_val
+            scalar_metrics[f"user_{user_name}/format_valid"] = format_valid_val
             scalar_metrics[f"user_{user_name}/num_turns"] = float(steps_taken)
             scalar_metrics[f"user_{user_name}/asst_tokens"] = float(asst_tokens)
         tracker.scalar(**scalar_metrics)
@@ -391,6 +413,8 @@ class ColBenchRolloutWorkflow(RolloutWorkflow):
                 "user_name": user_name,
                 "reward": float(reward),
                 "reward_mode": self.reward_mode,
+                "require_answer_format": self.require_answer_format,
+                "has_answer_format": has_answer_format,
                 "pass_frac": float(pass_frac),
                 "strict_pass": strict_val,
                 "steps": steps_taken,
