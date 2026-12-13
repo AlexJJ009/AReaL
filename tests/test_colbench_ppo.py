@@ -1062,13 +1062,17 @@ def test_require_answer_format_turn10_gate_cli_and_dedup(tmp_path: Path, monkeyp
     from examples.colbench.env import extract_explicit_answer_tag
     from scripts.benchmark.eval.eval_colbench_backend import summarize_records
 
-    # 1. Regex matcher unit checks (case-insensitive, flexible whitespace, rejects bare code):
+    # 1. Regex matcher unit checks (uppercase matching parse_agent_reply, flexible whitespace, rejects lowercase & bare code):
     ok1, tail1 = extract_explicit_answer_tag("I WANT TO ANSWER:\n```python\nx=1\n```")
     assert ok1 is True and "x=1" in tail1
     ok2, tail2 = extract_explicit_answer_tag(
-        "Here it is.\ni  want\nto answer :\ndef f(): pass"
+        "Here it is.\nI  WANT\nTO ANSWER :\ndef f(): pass"
     )
     assert ok2 is True and "def f(): pass" in tail2
+    ok_lower, tail_lower = extract_explicit_answer_tag(
+        "i want to answer:\ndef f(): pass"
+    )
+    assert ok_lower is False and tail_lower == ""
     ok3, tail3 = extract_explicit_answer_tag(
         "```python\ndef add_k(x):\n    return x + 5\n```\nIs this acceptable?"
     )
@@ -1178,15 +1182,28 @@ def test_require_answer_format_turn10_gate_cli_and_dedup(tmp_path: Path, monkeyp
     )
     assert out_eval["rewards"].item() == pytest.approx(1.0)
 
-    # (d) Turn-10 explicit case-insensitive "i want to answer:" gets full reward under gate:
+    # (d) Turn-10 explicit uppercase "I WANT TO ANSWER :" gets full reward under gate, while lowercase gets 0.0:
     formatted_turn10 = (
-        "i want  to\nanswer :\n```python\ndef add_k(x):\n    return x + 5\n```"
+        "I  WANT\nTO ANSWER :\n```python\ndef add_k(x):\n    return x + 5\n```"
     )
     ten_turns_formatted = [("Question?", True)] * 9 + [(formatted_turn10, True)]
     out_fmt_ok = asyncio.run(
         wf_gated.arun_episode(FakeInferenceEngine(tok, ten_turns_formatted), task)
     )
     assert out_fmt_ok["rewards"].item() == pytest.approx(1.0)
+
+    lowercase_turn10 = (
+        "i want to answer:\n```python\ndef add_k(x):\n    return x + 5\n```"
+    )
+    out_lower_zero = asyncio.run(
+        wf_gated.arun_episode(
+            FakeInferenceEngine(
+                tok, [("Question?", True)] * 9 + [(lowercase_turn10, True)]
+            ),
+            task,
+        )
+    )
+    assert out_lower_zero["rewards"].item() == pytest.approx(0.0)
 
     # 4. Eval summarize_records deduplicates duplicate task_idx rows cleanly:
     dedup_summary = summarize_records(

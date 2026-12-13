@@ -22,7 +22,7 @@ from areal.utils.hf_utils import apply_chat_template
 HUMAN_RESPONSE_CHAR_LIMIT = 400
 VALID_PROMPT_FORMATS = frozenset({"chat", "legacy"})
 VALID_REWARD_MODES = frozenset({"pass_frac", "strict_pass"})
-ANSWER_TAG_RE = re.compile(r"i\s+want\s+to\s+answer\s*:", re.IGNORECASE)
+ANSWER_TAG_RE = re.compile(r"I\s+WANT\s+TO\s+ANSWER\s*:")
 
 HUMAN_SIMULATOR_PROMPT = """Your task is to simulate a human user that interacts with an LLM agent in a dialogue.
 You would like the LLM agent to help you with the following problem:
@@ -177,11 +177,12 @@ def parse_agent_reply(raw_reply: str) -> tuple[str, bool, str]:
 
 
 def extract_explicit_answer_tag(raw_reply: str) -> tuple[bool, str]:
-    """Match explicit ``I want to answer:`` header via case-insensitive regex.
+    """Match explicit uppercase ``I WANT TO ANSWER:`` header (aligned with ``parse_agent_reply``).
 
     Returns ``(has_answer_format, trailing_answer_text)`` for format-gated RL
-    grading (ensuring Turn-10 unsubmitted drafts or prose questions without an
-    explicit answer tag receive ``0.0`` reward when format gating is enabled).
+    grading (ensuring Turn-10 unsubmitted drafts, lowercase mismatches, or prose
+    questions without an explicit answer tag receive ``0.0`` reward when format
+    gating is enabled).
     """
     reply = raw_reply
     if "OUTPUT:" in reply:
