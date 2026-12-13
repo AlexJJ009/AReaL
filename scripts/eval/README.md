@@ -34,7 +34,7 @@ Both τ²-bench (`NL_ASSERTION`) and AgentNoiseBench (`make_noisy.py` /
 `deviation_audit.py`) share the same selected Judge backend:
 
 - `external` (default): connects to remote `Qwen/Qwen3.8-27B-BF16` gateway
-  (`--judge-url http://100.96.66.33:23010/v1`, auto-falls back to `local-fp8` if
+  (`--judge-url http://100.96.66.174:23010/v1`, auto-falls back to `local-fp8` if
   unreachable unless `--no-judge-fallback` is set).
 - `local-fp8`: hosts local `Qwen/Qwen3.8-27B-FP8` with `enable_thinking=false`.
 - `local-8b`: hosts lightweight local `meta-llama/Llama-3.1-8B-Instruct` (~16 GiB BF16,

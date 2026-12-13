@@ -62,7 +62,7 @@ CUSTOM_CRITIC_SCENARIO="${CUSTOM_CRITIC_SCENARIO:-1}"
 EXTRA_OVRS=()
 
 JUDGE_MODE="${JUDGE_MODE:-external}"
-JUDGE_URL="${JUDGE_URL:-http://100.96.66.33:23010/v1}"
+JUDGE_URL="${JUDGE_URL:-http://100.96.66.174:23010/v1}"
 JUDGE_MODEL="${JUDGE_MODEL:-}"
 JUDGE_PATH="${JUDGE_PATH:-}"
 JUDGE_API_KEY_FILE="${JUDGE_API_KEY_FILE:-/root/phai-data/root-config/phai-dev/home/.config/phai-keys/sglang-gateway.key}"

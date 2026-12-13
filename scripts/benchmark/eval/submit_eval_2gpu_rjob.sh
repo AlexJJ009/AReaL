@@ -61,7 +61,7 @@ EXTRA3_OUT="${EXTRA3_OUT:-/root/phai-data/lgx/eval-runs/20261209-unseen-extra3}"
 GLM_OUT="${GLM_OUT:-/root/phai-data/lgx/eval-runs/20261210-glm47-mt512}"
 
 JUDGE_MODE="${JUDGE_MODE:-external}"
-JUDGE_URL="${JUDGE_URL:-http://100.96.66.33:23010/v1}"
+JUDGE_URL="${JUDGE_URL:-http://100.96.66.174:23010/v1}"
 JUDGE_MODEL="${JUDGE_MODEL:-Qwen/Qwen3.8-27B-BF16}"
 JUDGE_API_KEY_FILE="${JUDGE_API_KEY_FILE:-/root/phai-data/root-config/phai-dev/home/.config/phai-keys/sglang-gateway.key}"
 
