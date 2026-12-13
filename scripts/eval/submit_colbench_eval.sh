@@ -36,7 +36,7 @@ PER_GPU_CONCURRENCY="${PER_GPU_CONCURRENCY:-auto}"
 NODE_TAG="${NODE_TAG:-}"
 PRIORITY="${PRIORITY:-5}"
 JOB_NAME="${JOB_NAME:-}"
-PRIVILEGED="${PRIVILEGED:-auto}"
+PRIVILEGED="${PRIVILEGED:-0}"
 AUTO_RESTORE_GDRIVE="${AUTO_RESTORE_GDRIVE:-0}"
 
 usage() {
@@ -59,7 +59,7 @@ Options:
   --node-tag TAG                   Optional RJob node positive-tag
   --priority N                     RJob priority (default: 5)
   --job-name NAME                  Optional RJob name override
-  --privileged 0|1|auto            Container privilege mode (default: auto)
+  --privileged 0|1|auto            Container privilege mode (default: 0; Volcano GPU isolation)
   --dry-run                        Print plan / run rjob --dry-run True (default)
   --submit                         Submit RJob to cluster
 EOF
@@ -142,7 +142,7 @@ fi
 NUM_CPUS="${NUM_CPUS:-$(( NUM_GPUS * 12 ))}"
 MEM_MIB="${MEM_MIB:-$(( NUM_GPUS * 131072 ))}"
 if [[ "${PRIVILEGED}" == "auto" ]]; then
-  if [[ "${NODE_TAG}" == *0111* ]]; then PRIVILEGED=1; else PRIVILEGED=0; fi
+  PRIVILEGED=0
 fi
 if [[ -z "${JOB_NAME}" ]]; then
   JOB_NAME="lgx-colbench-eval-${NUM_GPUS}g-${USER_POOL}"
@@ -175,36 +175,54 @@ CLAIM_FILE="/dev/shm/eval-gpu-claim-\$(hostname -s)-\$\$"
 cleanup_claim() { rm -f "\$CLAIM_FILE" || true; }
 trap cleanup_claim EXIT INT TERM
 
-mkdir -p /dev/shm
-(
-  flock -x 8
-  for cf in /dev/shm/eval-gpu-claim-* /dev/shm/colbench-gpu-claim-*; do
-    [[ -f "\$cf" ]] || continue
-    age=\$(( \$(date +%s) - \$(stat -c %Y "\$cf" 2>/dev/null || echo 0) ))
-    if (( age > 900 )); then rm -f "\$cf" || true; fi
-  done
-  CLAIMED_CSV="\$(cat /dev/shm/eval-gpu-claim-* /dev/shm/colbench-gpu-claim-* 2>/dev/null | tr '\n' ',' || true)"
+if [[ "${PRIVILEGED}" == "0" ]]; then
+  FREE_CSV=""
   for _g in \$(seq 1 13); do
-    _smi="\$(/usr/bin/nvidia-smi --query-gpu=index,memory.used,memory.total --format=csv,noheader,nounits 2>&1 || true)"
-    FREE_CSV="\$(echo "\$_smi" | awk -F',' -v claimed=",\$CLAIMED_CSV," '{gsub(/ /,"",\$1); gsub(/ /,"",\$2); if(\$2+0 < 2048 && index(claimed, ","\$1",") == 0) printf "%s%s", (n++?",":""), \$1}')"
+    _smi="\$(/usr/bin/nvidia-smi --query-gpu=index,uuid,memory.used,memory.total --format=csv,noheader,nounits 2>&1 || true)"
+    FREE_CSV="\$(echo "\$_smi" | awk -F',' '{gsub(/ /,"",\$1); gsub(/ /,"",\$3); if(\$3+0 < 2048) printf "%s%s", (n++?",":""), \$1}')"
     _nfree="\$(echo "\$FREE_CSV" | awk -F',' '{print (\$0==""?0:NF)}')"
-    if (( _nfree >= ${NUM_GPUS} )); then
-      IFS=',' read -r -a _TMP <<< "\$FREE_CSV"
-      : > "\$CLAIM_FILE"
-      for _i in \$(seq 0 $(( NUM_GPUS - 1 ))); do
-        printf '%s\n' "\${_TMP[\$_i]}" >> "\$CLAIM_FILE"
-      done
-      break
-    fi
+    if (( _nfree >= ${NUM_GPUS} )); then break; fi
     if (( _g < 13 )); then sleep 10; fi
   done
-) 8>/dev/shm/.eval-gpu-claim.lock
+  IFS=',' read -r -a FREE_ARR <<< "\$FREE_CSV"
+  if (( \${#FREE_ARR[@]} < ${NUM_GPUS} )); then
+    echo "ERROR: Need ${NUM_GPUS} clean Volcano-assigned GPU(s) (<2048 MiB used)." >&2
+    exit 1
+  fi
+  FREE_ARR=("\${FREE_ARR[@]:0:${NUM_GPUS}}")
+else
+  mkdir -p /dev/shm
+  (
+    flock -x 8
+    for cf in /dev/shm/eval-gpu-claim-* /dev/shm/colbench-gpu-claim-*; do
+      [[ -f "\$cf" ]] || continue
+      age=\$(( \$(date +%s) - \$(stat -c %Y "\$cf" 2>/dev/null || echo 0) ))
+      if (( age > 900 )); then rm -f "\$cf" || true; fi
+    done
+    CLAIMED_CSV="\$(cat /dev/shm/eval-gpu-claim-* /dev/shm/colbench-gpu-claim-* 2>/dev/null | tr '\n' ',' || true)"
+    ALLOWED_UUIDS="\${NVIDIA_VISIBLE_DEVICES:-}"
+    for _g in \$(seq 1 13); do
+      _smi="\$(/usr/bin/nvidia-smi --query-gpu=index,uuid,memory.used,memory.total --format=csv,noheader,nounits 2>&1 || true)"
+      FREE_CSV="\$(echo "\$_smi" | awk -F',' -v claimed=",\$CLAIMED_CSV," -v allowed=",\$ALLOWED_UUIDS," '{gsub(/ /,"",\$1); gsub(/ /,"",\$2); gsub(/ /,"",\$3); ok_uuid=(allowed==",," || allowed==",all," || index(allowed, ","\$2",")>0); if(ok_uuid && \$3+0 < 2048 && index(claimed, ","\$1",") == 0) printf "%s%s", (n++?",":""), \$1}')"
+      _nfree="\$(echo "\$FREE_CSV" | awk -F',' '{print (\$0==""?0:NF)}')"
+      if (( _nfree >= ${NUM_GPUS} )); then
+        IFS=',' read -r -a _TMP <<< "\$FREE_CSV"
+        : > "\$CLAIM_FILE"
+        for _i in \$(seq 0 $(( NUM_GPUS - 1 ))); do
+          printf '%s\n' "\${_TMP[\$_i]}" >> "\$CLAIM_FILE"
+        done
+        break
+      fi
+      if (( _g < 13 )); then sleep 10; fi
+    done
+  ) 8>/dev/shm/.eval-gpu-claim.lock
 
-if [[ ! -s "\$CLAIM_FILE" ]]; then
-  echo "ERROR: Need ${NUM_GPUS} clean GPU(s) (<2048 MiB used & unclaimed)." >&2
-  exit 1
+  if [[ ! -s "\$CLAIM_FILE" ]]; then
+    echo "ERROR: Need ${NUM_GPUS} clean GPU(s) (<2048 MiB used & unclaimed)." >&2
+    exit 1
+  fi
+  mapfile -t FREE_ARR < "\$CLAIM_FILE"
 fi
-mapfile -t FREE_ARR < "\$CLAIM_FILE"
 EVAL_GPUS="\$(IFS=','; echo "\${FREE_ARR[*]}")"
 echo "=== Running standalone ColBench eval on GPU(s) \$EVAL_GPUS (pool=${USER_POOL}, ckpts=${CKPTS}, conc=${CONC}) ==="
 

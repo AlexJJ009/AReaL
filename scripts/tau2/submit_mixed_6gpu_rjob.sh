@@ -344,7 +344,6 @@ RJOB_ARGS=(
   --cpu "$NUM_CPUS"
   --memory "$MEM_MIB"
   -P 1
-  --privileged true
   --enable-sshd
   --share-host-shm True
   --mount
@@ -352,6 +351,9 @@ RJOB_ARGS=(
   gpfs://gpfs2/gpfs2-shared-public:/mnt/shared-storage-gpfs2/gpfs2-shared-public
   --image registry.h.pjlab.org.cn/library/ml-base:22.04-pjlab
 )
+if [[ "${PRIVILEGED:-0}" == "1" ]]; then
+  RJOB_ARGS+=(--privileged true)
+fi
 
 if [[ "$DO_SUBMIT" -eq 0 ]]; then
   RJOB_ARGS+=(--dry-run True)

@@ -40,13 +40,9 @@ NODE_TAG="${NODE_TAG:-node/gpu-lg-cmc-h-h200-1745.host.h.pjlab.org.cn}"
 PRIORITY="${PRIORITY:-2}"
 NUM_CPUS="${NUM_CPUS:-24}"
 MEM_MIB="${MEM_MIB:-262144}"
-USE_PRIVILEGED="${USE_PRIVILEGED:-auto}"
+USE_PRIVILEGED="${USE_PRIVILEGED:-0}"
 if [[ "$USE_PRIVILEGED" == "auto" ]]; then
-  if [[ "$NODE_TAG" == *0111* ]]; then
-    USE_PRIVILEGED="1"
-  else
-    USE_PRIVILEGED="0"
-  fi
+  USE_PRIVILEGED="0"
 fi
 
 EVAL_MODE="${EVAL_MODE:-pending}"

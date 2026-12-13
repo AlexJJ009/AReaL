@@ -34,7 +34,7 @@ NUM_GPUS=6
 NODE_TAG="${NODE_TAG:-}"
 PRIORITY="${PRIORITY:-2}"
 JOB_NAME="${JOB_NAME:-}"
-PRIVILEGED="${PRIVILEGED:-auto}"
+PRIVILEGED="${PRIVILEGED:-0}"
 
 WARMUP_STEPS="${WARMUP_STEPS:-30}"
 WARMUP_BIAS_INIT="${WARMUP_BIAS_INIT:-0.35}"
@@ -85,7 +85,7 @@ Options:
   --node-tag TAG                   Optional RJob node positive-tag (recommended to pin 0111 or 1745)
   --priority N                     RJob priority (default: 2)
   --job-name NAME                  Optional RJob name override
-  --privileged 0|1|auto            Container privilege mode (default: auto)
+  --privileged 0|1|auto            Container privilege mode (default: 0; Volcano GPU isolation)
   --dry-run                        Print plan / run rjob --dry-run True (default)
   --submit                         Submit RJob to cluster
 EOF
@@ -225,7 +225,7 @@ case "${ARM_KIND}" in
 esac
 
 if [[ "${PRIVILEGED}" == "auto" ]]; then
-  PRIVILEGED=1
+  PRIVILEGED=0
 fi
 
 NUM_CPUS="${NUM_CPUS:-64}"
@@ -277,39 +277,59 @@ if [[ "\$_avail_gib" =~ ^[0-9]+$ ]] && (( _avail_gib < ${MIN_FREE_GIB} )); then
   exit 1
 fi
 
-echo "=== [Precheck] Atomic 6-GPU selection (<2048 MiB used & unclaimed) ==="
-mkdir -p /dev/shm
-(
-  flock -x 8
-  for cf in /dev/shm/eval-gpu-claim-* /dev/shm/colbench-gpu-claim-*; do
-    [[ -f "\$cf" ]] || continue
-    age=\$(( \$(date +%s) - \$(stat -c %Y "\$cf" 2>/dev/null || echo 0) ))
-    if (( age > 900 )); then rm -f "\$cf" || true; fi
-  done
-  CLAIMED_CSV="\$(cat /dev/shm/eval-gpu-claim-* /dev/shm/colbench-gpu-claim-* 2>/dev/null | tr '\n' ',' || true)"
+if [[ "${PRIVILEGED}" -eq 0 ]]; then
+  echo "=== [Precheck] Verifying 6 Volcano-isolated container GPUs (<2048 MiB used) ==="
+  FREE_CSV=""
   for _g in \$(seq 1 13); do
-    _smi="\$(/usr/bin/nvidia-smi --query-gpu=index,memory.used,memory.total --format=csv,noheader,nounits 2>&1 || true)"
+    _smi="\$(/usr/bin/nvidia-smi --query-gpu=index,uuid,memory.used,memory.total --format=csv,noheader,nounits 2>&1 || true)"
     echo "[\$(date +%T)] nvidia-smi (\$_g/13):"
     echo "\$_smi"
-    FREE_CSV="\$(echo "\$_smi" | awk -F',' -v claimed=",\$CLAIMED_CSV," '{gsub(/ /,"",\$1); gsub(/ /,"",\$2); if(\$2+0 < 2048 && index(claimed, ","\$1",") == 0) printf "%s%s", (n++?",":""), \$1}')"
+    FREE_CSV="\$(echo "\$_smi" | awk -F',' '{gsub(/ /,"",\$1); gsub(/ /,"",\$3); if(\$3+0 < 2048) printf "%s%s", (n++?",":""), \$1}')"
     _nfree="\$(echo "\$FREE_CSV" | awk -F',' '{print (\$0==""?0:NF)}')"
-    if (( _nfree >= 6 )); then
-      IFS=',' read -r -a _TMP <<< "\$FREE_CSV"
-      : > "\$CLAIM_FILE"
-      for _i in 0 1 2 3 4 5; do
-        printf '%s\n' "\${_TMP[\$_i]}" >> "\$CLAIM_FILE"
-      done
-      break
-    fi
+    if (( _nfree >= 6 )); then break; fi
     if (( _g < 13 )); then sleep 10; fi
   done
-) 8>/dev/shm/.eval-gpu-claim.lock
+  IFS=',' read -r -a FREE_ARR <<< "\$FREE_CSV"
+  if (( \${#FREE_ARR[@]} < 6 )); then
+    echo "ERROR: Need 6 clean Volcano-assigned GPUs (<2048 MiB used)." >&2
+    exit 1
+  fi
+else
+  echo "=== [Precheck] Privileged atomic 6-GPU selection (<2048 MiB used & unclaimed) ==="
+  mkdir -p /dev/shm
+  (
+    flock -x 8
+    for cf in /dev/shm/eval-gpu-claim-* /dev/shm/colbench-gpu-claim-*; do
+      [[ -f "\$cf" ]] || continue
+      age=\$(( \$(date +%s) - \$(stat -c %Y "\$cf" 2>/dev/null || echo 0) ))
+      if (( age > 900 )); then rm -f "\$cf" || true; fi
+    done
+    CLAIMED_CSV="\$(cat /dev/shm/eval-gpu-claim-* /dev/shm/colbench-gpu-claim-* 2>/dev/null | tr '\n' ',' || true)"
+    ALLOWED_UUIDS="\${NVIDIA_VISIBLE_DEVICES:-}"
+    for _g in \$(seq 1 13); do
+      _smi="\$(/usr/bin/nvidia-smi --query-gpu=index,uuid,memory.used,memory.total --format=csv,noheader,nounits 2>&1 || true)"
+      echo "[\$(date +%T)] nvidia-smi (\$_g/13):"
+      echo "\$_smi"
+      FREE_CSV="\$(echo "\$_smi" | awk -F',' -v claimed=",\$CLAIMED_CSV," -v allowed=",\$ALLOWED_UUIDS," '{gsub(/ /,"",\$1); gsub(/ /,"",\$2); gsub(/ /,"",\$3); ok_uuid=(allowed==",," || allowed==",all," || index(allowed, ","\$2",")>0); if(ok_uuid && \$3+0 < 2048 && index(claimed, ","\$1",") == 0) printf "%s%s", (n++?",":""), \$1}')"
+      _nfree="\$(echo "\$FREE_CSV" | awk -F',' '{print (\$0==""?0:NF)}')"
+      if (( _nfree >= 6 )); then
+        IFS=',' read -r -a _TMP <<< "\$FREE_CSV"
+        : > "\$CLAIM_FILE"
+        for _i in 0 1 2 3 4 5; do
+          printf '%s\n' "\${_TMP[\$_i]}" >> "\$CLAIM_FILE"
+        done
+        break
+      fi
+      if (( _g < 13 )); then sleep 10; fi
+    done
+  ) 8>/dev/shm/.eval-gpu-claim.lock
 
-if [[ ! -s "\$CLAIM_FILE" ]]; then
-  echo "ERROR: Need 6 clean GPUs (<2048 MiB used & unclaimed)." >&2
-  exit 1
+  if [[ ! -s "\$CLAIM_FILE" ]]; then
+    echo "ERROR: Need 6 clean GPUs (<2048 MiB used & unclaimed)." >&2
+    exit 1
+  fi
+  mapfile -t FREE_ARR < "\$CLAIM_FILE"
 fi
-mapfile -t FREE_ARR < "\$CLAIM_FILE"
 export QWEN38_27B_GPU="\${FREE_ARR[0]}"
 export QWEN3_4B_GPU="\${FREE_ARR[1]}"
 export QWEN35_4B_GPU="\${FREE_ARR[1]}"

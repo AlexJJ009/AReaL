@@ -93,13 +93,9 @@ fi
 NUM_POLICY_GPUS=1
 NUM_CPUS="${NUM_CPUS:-$(( NUM_GPUS * 8 ))}"
 MEM_MIB="${MEM_MIB:-$(( NUM_GPUS * 98304 ))}"
-PRIVILEGED="${PRIVILEGED:-auto}"
+PRIVILEGED="${PRIVILEGED:-0}"
 if [[ "${PRIVILEGED}" == "auto" ]]; then
-  if [[ "${NODE_TAG}" == *0111* ]]; then
-    PRIVILEGED=1
-  else
-    PRIVILEGED=0
-  fi
+  PRIVILEGED=0
 fi
 STUDY_NAME="${COLBENCH_STUDY_NAME:-colbench-user-aware-ppo}"
 RUN_ROOT="${RUN_ROOT:-/root/phai-data/lgx/ppo-runs/${STUDY_NAME}/${ARM_NAME}}"
@@ -149,40 +145,61 @@ cleanup_all() {
 }
 trap cleanup_all EXIT INT TERM
 
-echo "=== [Precheck] Atomic ${NUM_GPUS}-GPU selection (<2048 MiB used & unclaimed) ==="
-mkdir -p /dev/shm
-FREE_GPUS_CSV=""
-(
-  flock -x 8
-  for cf in /dev/shm/colbench-gpu-claim-*; do
-    [[ -f "\$cf" ]] || continue
-    age=\$(( \$(date +%s) - \$(stat -c %Y "\$cf" 2>/dev/null || echo 0) ))
-    if (( age > 900 )); then rm -f "\$cf" || true; fi
-  done
-  CLAIMED_CSV="\$(cat /dev/shm/colbench-gpu-claim-* 2>/dev/null | tr '\n' ',' || true)"
+if [[ "${PRIVILEGED}" -eq 0 ]]; then
+  echo "=== [Precheck] Verifying ${NUM_GPUS} Volcano-isolated container GPUs (<2048 MiB used) ==="
+  FREE_GPUS_CSV=""
   for _g in \$(seq 1 13); do
-    _smi="\$(/usr/bin/nvidia-smi --query-gpu=index,memory.used,memory.total --format=csv,noheader,nounits 2>&1 || true)"
+    _smi="\$(/usr/bin/nvidia-smi --query-gpu=index,uuid,memory.used,memory.total --format=csv,noheader,nounits 2>&1 || true)"
     echo "[\$(date +%T)] nvidia-smi (\$_g/13):"
     echo "\$_smi"
-    FREE_GPUS_CSV="\$(echo "\$_smi" | awk -F',' -v claimed=",\$CLAIMED_CSV," '{gsub(/ /,"",\$1); gsub(/ /,"",\$2); if(\$2+0 < 2048 && index(claimed, ","\$1",") == 0) printf "%s%s", (n++?",":""), \$1}')"
+    FREE_GPUS_CSV="\$(echo "\$_smi" | awk -F',' '{gsub(/ /,"",\$1); gsub(/ /,"",\$3); if(\$3+0 < 2048) printf "%s%s", (n++?",":""), \$1}')"
     _nfree="\$(echo "\$FREE_GPUS_CSV" | awk -F',' '{print (\$0==""?0:NF)}')"
-    if (( _nfree >= ${NUM_GPUS} )); then
-      IFS=',' read -r -a _TMP_ARR <<< "\$FREE_GPUS_CSV"
-      : > "\$CLAIM_FILE"
-      for _idx in \$(seq 0 $(( NUM_GPUS - 1 ))); do
-        printf '%s\n' "\${_TMP_ARR[\$_idx]}" >> "\$CLAIM_FILE"
-      done
-      break
-    fi
+    if (( _nfree >= ${NUM_GPUS} )); then break; fi
     if (( _g < 13 )); then sleep 10; fi
   done
-) 8>/dev/shm/.colbench-gpu-claim.lock
+  IFS=',' read -r -a FREE_ARR <<< "\$FREE_GPUS_CSV"
+  if (( \${#FREE_ARR[@]} < ${NUM_GPUS} )); then
+    echo "ERROR: Could not verify ${NUM_GPUS} clean Volcano-assigned GPUs (<2048 MiB used)" >&2
+    exit 1
+  fi
+  FREE_ARR=("\${FREE_ARR[@]:0:${NUM_GPUS}}")
+else
+  echo "=== [Precheck] Privileged atomic ${NUM_GPUS}-GPU selection (<2048 MiB used & unclaimed) ==="
+  mkdir -p /dev/shm
+  FREE_GPUS_CSV=""
+  (
+    flock -x 8
+    for cf in /dev/shm/colbench-gpu-claim-*; do
+      [[ -f "\$cf" ]] || continue
+      age=\$(( \$(date +%s) - \$(stat -c %Y "\$cf" 2>/dev/null || echo 0) ))
+      if (( age > 900 )); then rm -f "\$cf" || true; fi
+    done
+    CLAIMED_CSV="\$(cat /dev/shm/colbench-gpu-claim-* 2>/dev/null | tr '\n' ',' || true)"
+    ALLOWED_UUIDS="\${NVIDIA_VISIBLE_DEVICES:-}"
+    for _g in \$(seq 1 13); do
+      _smi="\$(/usr/bin/nvidia-smi --query-gpu=index,uuid,memory.used,memory.total --format=csv,noheader,nounits 2>&1 || true)"
+      echo "[\$(date +%T)] nvidia-smi (\$_g/13):"
+      echo "\$_smi"
+      FREE_GPUS_CSV="\$(echo "\$_smi" | awk -F',' -v claimed=",\$CLAIMED_CSV," -v allowed=",\$ALLOWED_UUIDS," '{gsub(/ /,"",\$1); gsub(/ /,"",\$2); gsub(/ /,"",\$3); ok_uuid=(allowed==",," || allowed==",all," || index(allowed, ","\$2",")>0); if(ok_uuid && \$3+0 < 2048 && index(claimed, ","\$1",") == 0) printf "%s%s", (n++?",":""), \$1}')"
+      _nfree="\$(echo "\$FREE_GPUS_CSV" | awk -F',' '{print (\$0==""?0:NF)}')"
+      if (( _nfree >= ${NUM_GPUS} )); then
+        IFS=',' read -r -a _TMP_ARR <<< "\$FREE_GPUS_CSV"
+        : > "\$CLAIM_FILE"
+        for _idx in \$(seq 0 $(( NUM_GPUS - 1 ))); do
+          printf '%s\n' "\${_TMP_ARR[\$_idx]}" >> "\$CLAIM_FILE"
+        done
+        break
+      fi
+      if (( _g < 13 )); then sleep 10; fi
+    done
+  ) 8>/dev/shm/.colbench-gpu-claim.lock
 
-if [[ ! -s "\$CLAIM_FILE" ]]; then
-  echo "ERROR: Could not claim ${NUM_GPUS} clean GPUs (<2048 MiB used)" >&2
-  exit 1
+  if [[ ! -s "\$CLAIM_FILE" ]]; then
+    echo "ERROR: Could not claim ${NUM_GPUS} clean GPUs (<2048 MiB used)" >&2
+    exit 1
+  fi
+  mapfile -t FREE_ARR < "\$CLAIM_FILE"
 fi
-mapfile -t FREE_ARR < "\$CLAIM_FILE"
 export COLBENCH_USER_GPU="\${FREE_ARR[0]}"
 POLICY_GPUS=()
 POLICY_PORTS=()

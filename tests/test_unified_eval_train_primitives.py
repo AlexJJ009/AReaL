@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -448,3 +449,84 @@ def test_watch_handoff_rjob_unseen_mode_guard_and_trigger(tmp_path):
     )
     assert p2.returncode == 0
     assert "[DRY-RUN] Would stop old-job and hand off to new-job" in p2.stdout
+
+
+def test_all_unified_launchers_default_non_privileged(tmp_path: Path):
+    """All unified train/eval launchers must default to non-privileged Volcano GPU isolation."""
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    rjob_stub = fake_bin / "rjob"
+    rjob_stub.write_text(
+        "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\"\n", encoding="utf-8"
+    )
+    rjob_stub.chmod(0o755)
+    env = dict(os.environ, PATH=f"{fake_bin}:{os.environ.get('PATH', '')}")
+
+    cases = [
+        [
+            str(REPO_ROOT / "scripts/train/submit_colbench_train.sh"),
+            "--arm",
+            "uacritic_turn_mean_nowarm",
+            "--dry-run",
+        ],
+        [
+            str(REPO_ROOT / "scripts/train/submit_colbench_train.sh"),
+            "--arm",
+            "3user_whiten",
+            "--node-tag",
+            "node/gpu-lg-cmc-h-h200-0111.host.h.pjlab.org.cn",
+            "--dry-run",
+        ],
+        [
+            str(REPO_ROOT / "scripts/train/submit_tau2_train.sh"),
+            "--domain",
+            "mixed",
+            "--arm",
+            "uacritic_bal",
+            "--dry-run",
+        ],
+        [
+            str(REPO_ROOT / "scripts/eval/submit_colbench_eval.sh"),
+            "--gpus",
+            "4",
+            "--node-tag",
+            "node/gpu-lg-cmc-h-h200-0111.host.h.pjlab.org.cn",
+            "--dry-run",
+        ],
+        [
+            str(REPO_ROOT / "scripts/eval/submit_tau2_nb_eval.sh"),
+            "--gpus",
+            "2",
+            "--node-tag",
+            "node/gpu-lg-cmc-h-h200-0111.host.h.pjlab.org.cn",
+            "--dry-run",
+        ],
+    ]
+    for cmd in cases:
+        res = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
+        assert res.returncode == 0, f"{cmd} failed: {res.stderr}\n{res.stdout}"
+        assert "--privileged true" not in res.stdout, (
+            f"Unexpected --privileged true in default launch for {cmd}"
+        )
+        assert (
+            'if [[ "0" -eq 0 ]]; then' in res.stdout
+            or 'if [[ "0" == "0" ]]; then' in res.stdout
+        )
+
+    # Positive control: explicit --privileged 1 must still emit --privileged true.
+    opt_in = subprocess.run(
+        [
+            str(REPO_ROOT / "scripts/train/submit_colbench_train.sh"),
+            "--arm",
+            "3user_whiten",
+            "--privileged",
+            "1",
+            "--dry-run",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert opt_in.returncode == 0, opt_in.stderr
+    assert "--privileged true" in opt_in.stdout

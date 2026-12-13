@@ -32,7 +32,7 @@ EXTRA_OVRS=()
 NODE_TAG="${NODE_TAG:-}"
 PRIORITY="${PRIORITY:-2}"
 JOB_NAME="${JOB_NAME:-}"
-PRIVILEGED="${PRIVILEGED:-auto}"
+PRIVILEGED="${PRIVILEGED:-0}"
 CHECKPOINT_EVERY="${CHECKPOINT_EVERY:-20}"
 TRAIN_STEPS="${TRAIN_STEPS:-160}"
 TRAIN_EPOCHS="${TRAIN_EPOCHS:-}"
@@ -74,7 +74,7 @@ Options:
   --node-tag TAG               Optional RJob node positive-tag
   --priority N                 RJob priority (default: 2)
   --job-name NAME              Optional RJob name override
-  --privileged 0|1|auto        Container privilege mode (default: auto)
+  --privileged 0|1|auto        Container privilege mode (default: 0; Volcano GPU isolation)
   --dry-run                    Print plan / run rjob --dry-run True (default)
   --submit                     Submit RJob to cluster
 EOF
