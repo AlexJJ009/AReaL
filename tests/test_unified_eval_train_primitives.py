@@ -731,3 +731,179 @@ def test_submit_tau2_train_retail_nowarm_6gpu_and_bash_syntax(tmp_path: Path):
     assert eval6.returncode == 0, f"eval 6gpu failed:\n{eval6.stderr}\n{eval6.stdout}"
     assert "--privileged true" not in eval6.stdout
     assert "--user-out-roots" in eval6.stdout
+
+
+def test_colbench_1user_27b_dedicated_gpu0_seen1_selection_and_unseen7(
+    tmp_path: Path,
+):
+    from scripts.benchmark.eval import eval_colbench_backend as cb
+    from scripts.colbench import eval_colbench_arm_ckpts_4gpu as cb_stage1
+
+    # 1. unseen7 pool & multi-wave VRAM safety (no OOM collision with glm-4.7-flash):
+    order7, specs7 = cb.get_user_pool_specs("unseen7")
+    assert order7 == (
+        "qwen3-4b",
+        "qwen35-4b",
+        "ministral-3-3b",
+        "gemma-4-e4b",
+        "glm-4.7-flash",
+        "glm-4.6v-flash",
+        "gemma-4-12b",
+    )
+    assert len({sp["port"] for sp in specs7.values()}) == 7
+
+    waves3 = cb_unseen.plan_unseen_user_gpu_waves(order7, [0, 1, 2])
+    assert len(waves3) == 2
+    assert {u for w in waves3 for items in w.values() for u, _, _ in items} == set(
+        order7
+    )
+    for w in waves3:
+        for g, items in w.items():
+            assert sum(mem for _, mem, _ in items) <= 0.85, f"GPU {g} over budget"
+
+    waves2 = cb_unseen.plan_unseen_user_gpu_waves(order7, [0, 1])
+    assert len(waves2) == 3
+    assert {u for w in waves2 for items in w.values() for u, _, _ in items} == set(
+        order7
+    )
+    for w in waves2:
+        for g, items in w.items():
+            assert sum(mem for _, mem, _ in items) <= 0.85
+
+    # 2. Single-user config auto-detection + Seen-1 selection (zero leakage from unseen 4B users):
+    run_root = tmp_path / "colbench-base-1user-27b-whiten-fmt"
+    log_dir = run_root / "logs"
+    log_dir.mkdir(parents=True)
+    (log_dir / "config.yaml").write_text(
+        "econfig:\n"
+        "  user_llm: openai/Qwen/Qwen3.8-27B-FP8\n"
+        "  user_llm_base_url: http://127.0.0.1:23000/v1\n"
+        "  user_pool: []\n",
+        encoding="utf-8",
+    )
+    settings = cb_stage1.resolve_run_eval_settings(run_root)
+    assert [u["name"] for u in settings["user_pool"]] == ["qwen38-27b"]
+
+    # Step 100 has higher fake 3-user reward_mean (0.75) than Step 140 (0.68),
+    # while Step 140 has higher qwen38-27b pass_frac (0.82 vs 0.71) -> MUST pick Step 140!
+    for gs, step_num, rm_fake, s27_strict, s27_pf in (
+        (99, 100, 0.75, 0.65, 0.71),
+        (139, 140, 0.68, 0.74, 0.82),
+        (159, 160, 0.66, 0.70, 0.79),
+    ):
+        cname = f"epoch1epochstep{gs}globalstep{gs}"
+        cdir = run_root / "checkpoints" / "root" / "exp" / "arm" / "default" / cname
+        cdir.mkdir(parents=True)
+        (cdir / "config.json").write_text("{}")
+        (cdir / "model.safetensors").write_bytes(b"ok")
+        cb_stage1.write_evidence_atomic(
+            run_root,
+            meta={
+                "global_step": gs,
+                "epoch": 1,
+                "epoch_step": gs,
+                "checkpoint_name": cname,
+                "checkpoint_path": str(cdir),
+                "critic_checkpoint_path": None,
+            },
+            metrics={
+                "eval/reward_mean": rm_fake,
+                "eval/strict_pass": s27_strict,
+                "eval/pass_frac": s27_pf,
+                "eval/qwen38-27b/strict_pass": s27_strict,
+                "eval/qwen38-27b/pass_frac": s27_pf,
+            },
+        )
+
+    s1 = cb_stage1.write_curve_summary(
+        run_root,
+        best_metric="eval/qwen38-27b/pass_frac",
+        seen_user_names=["qwen38-27b"],
+    )
+    assert s1["seen_users"] == ["qwen38-27b"]
+    assert s1["best_checkpoint"]["step_num"] == 140
+    assert s1["latest_checkpoint"]["step_num"] == 160
+    cb_stage1.prune_non_best_latest_checkpoints(run_root, s1)
+
+    # 3. Stage-2 unseen7 summary computes Unseen-7 + Qwen-3 + Cross-Family Unseen-5 + All-8:
+    targets = cb_unseen.select_best_and_latest_targets(run_root)
+    assert [t["step_num"] for t in targets] == [140, 160]
+    unseen_dir = run_root / "evidence" / "unseen-eval"
+    unseen_dir.mkdir(parents=True)
+    for tgt in targets:
+        for idx, u in enumerate(order7):
+            sc = 0.40 + 0.05 * idx
+            (unseen_dir / f"{tgt['checkpoint_name']}__{u}.jsonl").write_text(
+                json.dumps(
+                    {
+                        "task_idx": 0,
+                        "strict_pass": sc,
+                        "pass_frac": sc + 0.05,
+                        "steps": 5,
+                        "asst_tokens": 250,
+                        "user_chars": 300,
+                        "hit_max_steps": False,
+                        "empty_asst": False,
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+    s2 = cb_unseen.write_unseen_summary(
+        run_root,
+        targets=targets,
+        user_order=order7,
+        num_tasks=1,
+        user_pool="unseen7",
+        settings=settings,
+    )
+    assert s2["complete"] is True
+    best_row = s2["checkpoints"][0]
+    assert best_row["completed_users"] == 7
+    assert "qwen3_macro" in best_row
+    assert "unseen5_crossfamily_macro" in best_row
+    assert "all8_macro" in best_row
+    # Step 140 qwen38-27b strict=0.74, qwen3-4b=0.40, qwen35-4b=0.45 -> mean = 1.59/3 = 0.53:
+    assert best_row["qwen3_macro"]["strict_pass"] == pytest.approx(1.59 / 3)
+
+    # 4. Unified CLI dry-run + POD_CMD bash -n syntax check for 1user_whiten + fmt:
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    rjob_stub = fake_bin / "rjob"
+    rjob_stub.write_text(
+        '#!/usr/bin/env bash\nset -euo pipefail\nprintf \'%s\\n\' "$*"\nbash -n <<< "${@: -1}"\n',
+        encoding="utf-8",
+    )
+    rjob_stub.chmod(0o755)
+    env = dict(os.environ, PATH=f"{fake_bin}:{os.environ.get('PATH', '')}")
+    sub = subprocess.run(
+        [
+            "bash",
+            str(REPO_ROOT / "scripts/train/submit_colbench_train.sh"),
+            "--arm",
+            "1user_whiten",
+            "--require-answer-format",
+            "1",
+            "--checkpoint-every",
+            "20",
+            "--dry-run",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert sub.returncode == 0, (
+        f"1user_whiten dry-run failed:\n{sub.stderr}\n{sub.stdout}"
+    )
+    assert "--privileged true" not in sub.stdout
+    assert "users=1user" in sub.stdout
+    assert "best_metric=eval/qwen38-27b/pass_frac" in sub.stdout
+    assert "(unseen7)" in sub.stdout
+    assert "colbench-base-1user-27b-whiten-fmt" in sub.stdout
+    assert 'ensure_seen_users_running "1user"' in sub.stdout
+    assert "QWEN38_27B_MEM_FRACTION=0.85" in sub.stdout
+    assert (
+        'eval_and_prune_arm "$STUDY_ROOT/colbench-base-1user-27b-whiten-fmt" "1user"'
+        in sub.stdout
+    )

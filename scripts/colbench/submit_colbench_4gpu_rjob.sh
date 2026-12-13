@@ -121,8 +121,8 @@ CHECKPOINT_KEEP="${CHECKPOINT_KEEP:-2}"
 ONLINE_EVAL_ENABLED="${ONLINE_EVAL_ENABLED:-0}"
 POST_TRAIN_EVAL_PRUNE="${POST_TRAIN_EVAL_PRUNE:-1}"
 POST_TRAIN_UNSEEN_EVAL="${POST_TRAIN_UNSEEN_EVAL:-1}"
-POST_TRAIN_UNSEEN_POOL="${POST_TRAIN_UNSEEN_POOL:-unseen5}"
-EVAL_BEST_METRIC="${EVAL_BEST_METRIC:-eval/reward_mean}"
+POST_TRAIN_UNSEEN_POOL="${POST_TRAIN_UNSEEN_POOL:-auto}"
+EVAL_BEST_METRIC="${EVAL_BEST_METRIC:-auto}"
 PER_GPU_EVAL_CONCURRENCY="${PER_GPU_EVAL_CONCURRENCY:-160}"
 STAGE2_EVAL_CONCURRENCY="${STAGE2_EVAL_CONCURRENCY:-192}"
 MIN_FREE_GIB="${MIN_FREE_GIB:-45}"
@@ -475,29 +475,59 @@ if [[ "\$_avail_gib" =~ ^[0-9]+$ ]] && (( _avail_gib < $MIN_FREE_GIB )); then
 fi
 
 SEEN_USERS_RUNNING=0
+SEEN_USERS_MODE=""
 ensure_seen_users_running() {
-  if [[ "\$SEEN_USERS_RUNNING" -eq 1 ]]; then
+  local req_mode="\${1:-3user}"
+  if [[ "\$SEEN_USERS_RUNNING" -eq 1 && "\$SEEN_USERS_MODE" == "\$req_mode" ]]; then
     return 0
   fi
-  if [[ "$ONLINE_EVAL_ENABLED" -eq 1 ]]; then
-    echo "=== [Seen Users] Booting 3 Qwen users + Dedicated Async Eval Policy Server on GPU \$COLBENCH_USER_GPU ==="
-    COLBENCH_WITH_ASYNC_EVAL=1 bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" start all
-    COLBENCH_WITH_ASYNC_EVAL=1 bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" smoke all
+  if [[ "\$SEEN_USERS_RUNNING" -eq 1 ]]; then
+    stop_seen_users
+  fi
+  if [[ "\$req_mode" == "1user" ]]; then
+    if [[ "$ONLINE_EVAL_ENABLED" -eq 1 ]]; then
+      echo "=== [Seen-1 User] Booting dedicated Qwen3.8-27B (mem=0.58) + Async Eval Policy on GPU \$COLBENCH_USER_GPU ==="
+      COLBENCH_WITH_ASYNC_EVAL=0 \
+      QWEN38_27B_GPU="\$COLBENCH_USER_GPU" \
+      QWEN38_27B_MEM_FRACTION=0.58 \
+      QWEN38_27B_MAX_RUNNING=128 \
+        bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" start qwen38-27b
+      COLBENCH_WITH_ASYNC_EVAL=1 \
+        bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" start eval-policy
+      COLBENCH_WITH_ASYNC_EVAL=0 bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" smoke qwen38-27b
+      COLBENCH_WITH_ASYNC_EVAL=1 bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" smoke eval-policy
+    else
+      echo "=== [Seen-1 User] Booting dedicated Qwen3.8-27B SOLO (mem=0.85, max_running=192) on GPU \$COLBENCH_USER_GPU ==="
+      COLBENCH_WITH_ASYNC_EVAL=0 \
+      QWEN38_27B_GPU="\$COLBENCH_USER_GPU" \
+      QWEN38_27B_MEM_FRACTION=0.85 \
+      QWEN38_27B_MAX_RUNNING=192 \
+        bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" start qwen38-27b
+      COLBENCH_WITH_ASYNC_EVAL=0 bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" smoke qwen38-27b
+    fi
   else
-    echo "=== [Seen Users] Booting 3 Qwen users ONLY (rebalanced 0.48/0.26/0.14 for Mamba pool) on GPU \$COLBENCH_USER_GPU ==="
-    COLBENCH_WITH_ASYNC_EVAL=0 \
-    COLBENCH_USER_MAX_RUNNING=128 \
-    QWEN38_27B_MEM_FRACTION=0.48 \
-    QWEN35_4B_MEM_FRACTION=0.26 \
-    QWEN3_4B_MEM_FRACTION=0.14 \
-      bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" start all
-    COLBENCH_WITH_ASYNC_EVAL=0 bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" smoke all
+    if [[ "$ONLINE_EVAL_ENABLED" -eq 1 ]]; then
+      echo "=== [Seen Users] Booting 3 Qwen users + Dedicated Async Eval Policy Server on GPU \$COLBENCH_USER_GPU ==="
+      COLBENCH_WITH_ASYNC_EVAL=1 bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" start all
+      COLBENCH_WITH_ASYNC_EVAL=1 bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" smoke all
+    else
+      echo "=== [Seen Users] Booting 3 Qwen users ONLY (rebalanced 0.48/0.26/0.14 for Mamba pool) on GPU \$COLBENCH_USER_GPU ==="
+      COLBENCH_WITH_ASYNC_EVAL=0 \
+      COLBENCH_USER_MAX_RUNNING=128 \
+      QWEN38_27B_MEM_FRACTION=0.48 \
+      QWEN35_4B_MEM_FRACTION=0.26 \
+      QWEN3_4B_MEM_FRACTION=0.14 \
+        bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" start all
+      COLBENCH_WITH_ASYNC_EVAL=0 bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" smoke all
+    fi
   fi
   SEEN_USERS_RUNNING=1
+  SEEN_USERS_MODE="\$req_mode"
 }
 stop_seen_users() {
   COLBENCH_WITH_ASYNC_EVAL="${ONLINE_EVAL_ENABLED}" bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" stop all || true
   SEEN_USERS_RUNNING=0
+  SEEN_USERS_MODE=""
   sleep 5
 }
 
@@ -525,20 +555,40 @@ wait_for_gpfs_headroom() {
 
 eval_and_prune_arm() {
   local arm_root="\$1"
+  local arm_users_mode="\${2:-3user}"
+  local arm_best_metric="$EVAL_BEST_METRIC"
+  local arm_unseen_pool="$POST_TRAIN_UNSEEN_POOL"
+  local -a arm_seen_args=()
+  if [[ "\$arm_users_mode" == "1user" ]]; then
+    arm_seen_args=(--seen-users qwen38-27b)
+    if [[ -z "\$arm_best_metric" || "\$arm_best_metric" == "auto" ]]; then
+      arm_best_metric="eval/qwen38-27b/pass_frac"
+    fi
+    if [[ -z "\$arm_unseen_pool" || "\$arm_unseen_pool" == "auto" ]]; then
+      arm_unseen_pool="unseen7"
+    fi
+  else
+    if [[ -z "\$arm_best_metric" || "\$arm_best_metric" == "auto" ]]; then
+      arm_best_metric="eval/reward_mean"
+    fi
+    if [[ -z "\$arm_unseen_pool" || "\$arm_unseen_pool" == "auto" ]]; then
+      arm_unseen_pool="unseen5"
+    fi
+  fi
   if [[ "$POST_TRAIN_EVAL_PRUNE" -ne 1 ]]; then
     return 0
   fi
   if [[ -f "\${arm_root}/eval_curve_summary.json" ]] && python3 -c "import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if (d.get('latest_checkpoint') or {}).get('global_step', -1) >= int(sys.argv[2]) else 1)" "\${arm_root}/eval_curve_summary.json" "$FINAL_GLOBALSTEP" 2>/dev/null; then
     if [[ "$POST_TRAIN_UNSEEN_EVAL" -eq 0 ]]; then
-      echo "=== [Post-Train Eval] SKIP \${arm_root} (Seen-3 summary already complete) ==="
+      echo "=== [Post-Train Eval] SKIP \${arm_root} (Stage-1 Seen summary already complete) ==="
       return 0
     fi
     if [[ -f "\${arm_root}/unseen_eval_summary.json" ]] && python3 -c "import json,sys; sys.exit(0 if json.load(open(sys.argv[1])).get('complete') else 1)" "\${arm_root}/unseen_eval_summary.json" 2>/dev/null; then
-      echo "=== [Post-Train Eval] SKIP \${arm_root} (Seen-3 + Stage-2 Unseen already complete) ==="
+      echo "=== [Post-Train Eval] SKIP \${arm_root} (Stage-1 Seen + Stage-2 Unseen already complete) ==="
       return 0
     fi
   fi
-  echo "=== [Post-Train 3+1 Fast Eval: 3 Dedicated User GPUs + 1 Policy GPU] \${arm_root} ==="
+  echo "=== [Post-Train Fast Eval (mode=\${arm_users_mode}, best_metric=\${arm_best_metric}, unseen_pool=\${arm_unseen_pool})] \${arm_root} ==="
   stop_seen_users
   mkdir -p "\$EVAL_STATE_DIR/cuda-lib" "\$D/sglang-qwen38-serve/workspace" "\${arm_root}/launch"
   ln -sfn "\$STACK/venv/lib/python3.12/site-packages/nvidia/cu13/lib/libcudart.so.13" "\$EVAL_STATE_DIR/cuda-lib/libcudart.so"
@@ -547,7 +597,7 @@ eval_and_prune_arm() {
   local _port=30091
 
   # Boot 1 dedicated full-GPU Policy server on FREE_ARR[3] (:30091, mem=0.82, bs=192)
-  # AND 3 dedicated full-GPU Seen user servers on FREE_ARR[0..2] (mem=0.82 each) in parallel.
+  # AND Seen user server(s) (1user -> dedicated Qwen3.8-27B on FREE_ARR[0]; 3user -> 3 dedicated GPUs FREE_ARR[0..2]).
   (
     unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy || true
     export LD_LIBRARY_PATH="/usr/lib/x86_64-linux-gnu\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
@@ -575,28 +625,44 @@ eval_and_prune_arm() {
       --cuda-graph-max-bs-decode 192 \
       > "\$EVAL_STATE_DIR/policy-\${_port}.log" 2>&1 < /dev/null
   ) &
-  COLBENCH_WITH_ASYNC_EVAL=0 QWEN38_27B_GPU="\${FREE_ARR[0]}" QWEN38_27B_MEM_FRACTION=0.82 QWEN38_27B_MAX_RUNNING=128 \
-    bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" start qwen38-27b &
-  local pid_u0=\$!
-  COLBENCH_WITH_ASYNC_EVAL=0 QWEN35_4B_GPU="\${FREE_ARR[1]}" QWEN35_4B_MEM_FRACTION=0.82 QWEN35_4B_MAX_RUNNING=128 \
-    bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" start qwen35-4b &
-  local pid_u1=\$!
-  COLBENCH_WITH_ASYNC_EVAL=0 QWEN3_4B_GPU="\${FREE_ARR[2]}" QWEN3_4B_MEM_FRACTION=0.82 QWEN3_4B_MAX_RUNNING=128 \
-    bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" start qwen3-4b &
-  local pid_u2=\$!
-
   local boot_ok=1
-  wait "\$pid_u0" || boot_ok=0
-  wait "\$pid_u1" || boot_ok=0
-  wait "\$pid_u2" || boot_ok=0
-  if (( boot_ok == 0 )); then
-    echo "ERROR: One or more dedicated Seen user servers failed to boot on FREE_ARR[0..2]" >&2
-    stop_seen_users
-    stop_post_eval_servers
-    return 1
+  if [[ "\$arm_users_mode" == "1user" ]]; then
+    COLBENCH_WITH_ASYNC_EVAL=0 QWEN38_27B_GPU="\${FREE_ARR[0]}" QWEN38_27B_MEM_FRACTION=0.85 QWEN38_27B_MAX_RUNNING=192 \
+      bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" start qwen38-27b &
+    local pid_u0=\$!
+    wait "\$pid_u0" || boot_ok=0
+    if (( boot_ok == 0 )); then
+      echo "ERROR: Dedicated Seen-1 Qwen3.8-27B user server failed to boot on FREE_ARR[0]" >&2
+      stop_seen_users
+      stop_post_eval_servers
+      return 1
+    fi
+    SEEN_USERS_RUNNING=1
+    SEEN_USERS_MODE="1user"
+    COLBENCH_WITH_ASYNC_EVAL=0 bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" smoke qwen38-27b
+  else
+    COLBENCH_WITH_ASYNC_EVAL=0 QWEN38_27B_GPU="\${FREE_ARR[0]}" QWEN38_27B_MEM_FRACTION=0.82 QWEN38_27B_MAX_RUNNING=128 \
+      bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" start qwen38-27b &
+    local pid_u0=\$!
+    COLBENCH_WITH_ASYNC_EVAL=0 QWEN35_4B_GPU="\${FREE_ARR[1]}" QWEN35_4B_MEM_FRACTION=0.82 QWEN35_4B_MAX_RUNNING=128 \
+      bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" start qwen35-4b &
+    local pid_u1=\$!
+    COLBENCH_WITH_ASYNC_EVAL=0 QWEN3_4B_GPU="\${FREE_ARR[2]}" QWEN3_4B_MEM_FRACTION=0.82 QWEN3_4B_MAX_RUNNING=128 \
+      bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" start qwen3-4b &
+    local pid_u2=\$!
+    wait "\$pid_u0" || boot_ok=0
+    wait "\$pid_u1" || boot_ok=0
+    wait "\$pid_u2" || boot_ok=0
+    if (( boot_ok == 0 )); then
+      echo "ERROR: One or more dedicated Seen user servers failed to boot on FREE_ARR[0..2]" >&2
+      stop_seen_users
+      stop_post_eval_servers
+      return 1
+    fi
+    SEEN_USERS_RUNNING=1
+    SEEN_USERS_MODE="3user"
+    COLBENCH_WITH_ASYNC_EVAL=0 bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" smoke all
   fi
-  SEEN_USERS_RUNNING=1
-  COLBENCH_WITH_ASYNC_EVAL=0 bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" smoke all
 
   local deadline=\$(( SECONDS + 360 ))
   local ready=0
@@ -622,19 +688,20 @@ eval_and_prune_arm() {
     --policy-urls "http://127.0.0.1:30091" \
     --per-gpu-concurrency "$PER_GPU_EVAL_CONCURRENCY" \
     --wait-final-globalstep "$FINAL_GLOBALSTEP" \
-    --best-metric "$EVAL_BEST_METRIC" \
+    --best-metric "\${arm_best_metric}" \
+    \${arm_seen_args[@]+"\${arm_seen_args[@]}"} \
     --prune-non-best-latest \
     --finalize-staging \
     --prune-recover \
     2>&1 | tee -a "\${arm_root}/launch/post_train_eval_3gpu.log" || eval_rc=\$?
   stop_seen_users
   if [[ "\$eval_rc" -eq 0 && "$POST_TRAIN_UNSEEN_EVAL" -eq 1 ]]; then
-    echo "=== [Post-Train Stage-2 Unseen Eval (3-User-GPU Parallel, ${POST_TRAIN_UNSEEN_POOL}) on best+latest] \${arm_root} ==="
+    echo "=== [Post-Train Stage-2 Unseen Eval (3-User-GPU Parallel, \${arm_unseen_pool}) on best+latest] \${arm_root} ==="
     \$REPO/.venv/bin/python -u \$REPO/scripts/colbench/eval_colbench_arm_unseen.py \
       --run-root "\${arm_root}" \
       --user-gpus "\${FREE_ARR[0]},\${FREE_ARR[1]},\${FREE_ARR[2]}" \
       --policy-urls "http://127.0.0.1:30091" \
-      --user-pool "$POST_TRAIN_UNSEEN_POOL" \
+      --user-pool "\${arm_unseen_pool}" \
       --per-gpu-concurrency "$STAGE2_EVAL_CONCURRENCY" \
       2>&1 | tee -a "\${arm_root}/launch/post_train_unseen_eval.log" || eval_rc=\$?
   fi
@@ -731,11 +798,11 @@ if [[ "$RUN_1USER_WHITEN" -eq 1 ]]; then
       echo "=== SKIP training $ARM_1USER (globalstep${FINAL_GLOBALSTEP} already complete) ==="
     else
       wait_for_gpfs_headroom "$BETWEEN_ARM_MIN_FREE_GIB"
-      ensure_seen_users_running
-      echo "=== Arm 1 (1user_whiten): $ARM_1USER (${TRAIN_STEPS} steps, online_eval=$ONLINE_EVAL_ENABLED) ==="
+      ensure_seen_users_running "1user"
+      echo "=== Arm 1 (1user_whiten): $ARM_1USER (${TRAIN_STEPS} steps, dedicated 27B user GPU, online_eval=$ONLINE_EVAL_ENABLED) ==="
       env "\${COMMON_ENV[@]}" bash "\$REPO/scripts/colbench/run_colbench_ppo.sh" 1user_whiten formal
     fi
-    eval_and_prune_arm "\$STUDY_ROOT/$ARM_1USER"
+    eval_and_prune_arm "\$STUDY_ROOT/$ARM_1USER" "1user"
   ) 9>"\$STUDY_ROOT/.lock-${ARM_1USER}"
 fi
 
@@ -902,12 +969,12 @@ if [[ "$RUN_CUSTOM" -eq 1 ]]; then
       echo "=== SKIP training ${ARM_CUSTOM} (globalstep${FINAL_GLOBALSTEP} already complete) ==="
     else
       wait_for_gpfs_headroom "$BETWEEN_ARM_MIN_FREE_GIB"
-      ensure_seen_users_running
+      ensure_seen_users_running "${COLBENCH_USERS}"
       echo "=== Arm (custom): ${ARM_CUSTOM} (${TRAIN_STEPS} steps, users=${COLBENCH_USERS}, cmem=${COLBENCH_CRITIC_MEM}, adv=${COLBENCH_ADV_NORM}, agg=${COLBENCH_LOSS_AGG}, warmup=${WARMUP_KIND}) ==="
       env "\${COMMON_ENV[@]}" COLBENCH_ARM_NAME="${ARM_CUSTOM}" \
         bash "\$REPO/scripts/colbench/run_colbench_ppo.sh" custom formal "\${CUSTOM_OVRS[@]}"
     fi
-    eval_and_prune_arm "\$STUDY_ROOT/${ARM_CUSTOM}"
+    eval_and_prune_arm "\$STUDY_ROOT/${ARM_CUSTOM}" "${COLBENCH_USERS}"
   ) 9>"\$STUDY_ROOT/.lock-${ARM_CUSTOM}"
 fi
 

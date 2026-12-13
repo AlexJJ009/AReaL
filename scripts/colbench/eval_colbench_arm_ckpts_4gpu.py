@@ -155,6 +155,32 @@ def write_evidence_atomic(
     return target
 
 
+def _infer_single_user_pool_entry(ecfg: dict[str, Any]) -> dict[str, Any] | None:
+    """Infer a 1-entry user_pool when a single-user run has `econfig.user_pool: []`."""
+    user_llm = str(ecfg.get("user_llm") or "").strip()
+    base_url = str(ecfg.get("user_llm_base_url") or "").strip()
+    if not user_llm or not base_url:
+        return None
+    by_name = {u["name"]: dict(u) for u in DEFAULT_SEEN_EVAL_USER_POOL}
+    low = user_llm.lower()
+    if "27b" in low or ":23000" in base_url:
+        entry = by_name["qwen38-27b"]
+    elif "3.5-4b" in low or "35-4b" in low or ":23002" in base_url:
+        entry = by_name["qwen35-4b"]
+    elif "3-4b" in low or ":23001" in base_url:
+        entry = by_name["qwen3-4b"]
+    else:
+        name_slug = user_llm.rsplit("/", 1)[-1].lower().replace(".", "-")
+        entry = {"name": name_slug}
+    entry["user_llm"] = user_llm
+    entry["user_llm_base_url"] = base_url
+    if ecfg.get("user_llm_api_key_env"):
+        entry["user_llm_api_key_env"] = str(ecfg["user_llm_api_key_env"])
+    if isinstance(ecfg.get("user_llm_args"), dict):
+        entry["user_llm_args"] = dict(ecfg["user_llm_args"])
+    return entry
+
+
 def resolve_run_eval_settings(run_root: Path) -> dict[str, Any]:
     defaults: dict[str, Any] = {
         "test_file": ColBenchEnvConfig().test_file,
@@ -201,6 +227,10 @@ def resolve_run_eval_settings(run_root: Path) -> dict[str, Any]:
             defaults["request_timeout"] = float(ecfg["user_llm_request_timeout"])
         if ecfg.get("user_pool"):
             defaults["user_pool"] = list(ecfg["user_pool"])
+        elif "user_pool" in ecfg:
+            single_entry = _infer_single_user_pool_entry(ecfg)
+            if single_entry is not None:
+                defaults["user_pool"] = [single_entry]
     if isinstance(egcfg, dict):
         if egcfg.get("max_new_tokens") is not None:
             defaults["max_completion_tokens"] = int(egcfg["max_new_tokens"])
@@ -214,7 +244,10 @@ def resolve_run_eval_settings(run_root: Path) -> dict[str, Any]:
 
 
 def write_curve_summary(
-    run_root: Path, *, best_metric: str = "eval/reward_mean"
+    run_root: Path,
+    *,
+    best_metric: str = "eval/reward_mean",
+    seen_user_names: list[str] | None = None,
 ) -> dict[str, Any]:
     ev_dir = run_root / "evidence" / "online-eval"
     records: list[dict[str, Any]] = []
@@ -228,53 +261,65 @@ def write_curve_summary(
                 records.append(rec)
     records.sort(key=lambda r: int(r.get("global_step", -1)))
 
+    if seen_user_names:
+        resolved_seen = list(seen_user_names)
+    else:
+        discovered_users: list[str] = []
+        for rec in records:
+            for mk in rec.get("metrics") or {}:
+                m_u = re.match(r"^eval/([^/]+)/strict_pass$", mk)
+                if m_u and m_u.group(1) not in discovered_users:
+                    discovered_users.append(m_u.group(1))
+        resolved_seen = discovered_users or [
+            u["name"] for u in DEFAULT_SEEN_EVAL_USER_POOL
+        ]
+
     best_rec: dict[str, Any] | None = None
     best_score = -1.0
     for rec in records:
-        score = float((rec.get("metrics") or {}).get(best_metric, -1.0))
+        metrics_map = rec.get("metrics") or {}
+        raw_val = metrics_map.get(best_metric)
+        if raw_val is None:
+            raw_val = metrics_map.get("eval/reward_mean", -1.0)
+        score = float(raw_val)
         if best_rec is None or score >= best_score:
             best_score = score
             best_rec = rec
     latest_rec = records[-1] if records else None
 
+    def _pack_ckpt_info(rec: dict[str, Any] | None) -> dict[str, Any] | None:
+        if not rec:
+            return None
+        mm = rec.get("metrics") or {}
+        per_u: dict[str, dict[str, float]] = {}
+        for uname in resolved_seen:
+            sp_v = mm.get(f"eval/{uname}/strict_pass")
+            pf_v = mm.get(f"eval/{uname}/pass_frac")
+            if isinstance(sp_v, int | float) or isinstance(pf_v, int | float):
+                per_u[uname] = {
+                    "strict_pass": float(sp_v or 0.0),
+                    "pass_frac": float(pf_v or 0.0),
+                }
+        return {
+            "step_num": rec["step_num"],
+            "global_step": rec["global_step"],
+            "checkpoint_name": rec["checkpoint_name"],
+            "best_metric": best_metric,
+            "best_metric_value": mm.get(best_metric, mm.get("eval/reward_mean")),
+            "eval/reward_mean": mm.get("eval/reward_mean"),
+            "eval/strict_pass": mm.get("eval/strict_pass"),
+            "eval/pass_frac": mm.get("eval/pass_frac"),
+            "per_user": per_u,
+        }
+
     summary = {
         "run_root": str(run_root),
         "arm": run_root.name,
+        "best_metric": best_metric,
+        "seen_users": resolved_seen,
         "num_evaluated_checkpoints": len(records),
-        "best_checkpoint": (
-            {
-                "step_num": best_rec["step_num"],
-                "global_step": best_rec["global_step"],
-                "checkpoint_name": best_rec["checkpoint_name"],
-                "eval/reward_mean": (best_rec.get("metrics") or {}).get(
-                    "eval/reward_mean"
-                ),
-                "eval/strict_pass": (best_rec.get("metrics") or {}).get(
-                    "eval/strict_pass"
-                ),
-                "eval/pass_frac": (best_rec.get("metrics") or {}).get("eval/pass_frac"),
-            }
-            if best_rec
-            else None
-        ),
-        "latest_checkpoint": (
-            {
-                "step_num": latest_rec["step_num"],
-                "global_step": latest_rec["global_step"],
-                "checkpoint_name": latest_rec["checkpoint_name"],
-                "eval/reward_mean": (latest_rec.get("metrics") or {}).get(
-                    "eval/reward_mean"
-                ),
-                "eval/strict_pass": (latest_rec.get("metrics") or {}).get(
-                    "eval/strict_pass"
-                ),
-                "eval/pass_frac": (latest_rec.get("metrics") or {}).get(
-                    "eval/pass_frac"
-                ),
-            }
-            if latest_rec
-            else None
-        ),
+        "best_checkpoint": _pack_ckpt_info(best_rec),
+        "latest_checkpoint": _pack_ckpt_info(latest_rec),
         "curve": [
             {
                 "step_num": r["step_num"],
@@ -290,9 +335,11 @@ def write_curve_summary(
         json.dumps(summary, indent=2) + "\n", encoding="utf-8"
     )
 
+    seen_label = f"Seen-{len(resolved_seen)}"
     lines = [
-        f"# ColBench Online Seen-3 Checkpoint Curve: `{run_root.name}`",
+        f"# ColBench Online {seen_label} Checkpoint Curve: `{run_root.name}`",
         "",
+        f"- Seen users: `{', '.join(resolved_seen)}` (selection metric: `{best_metric}`)",
         f"- Evaluated checkpoints: **{len(records)}**",
     ]
     if best_rec:
@@ -307,11 +354,13 @@ def write_curve_summary(
             f"- **Latest checkpoint**: Step `{latest_rec['step_num']}` (`{latest_rec['checkpoint_name']}`) "
             f"— `strict_pass={lm.get('eval/strict_pass', 0.0):.4f}`, `pass_frac={lm.get('eval/pass_frac', 0.0):.4f}`"
         )
+    u_hdr = " | ".join(f"`{u}` strict" for u in resolved_seen)
+    u_sep = " | ".join("---:" for _ in resolved_seen)
     lines.extend(
         [
             "",
-            "| Step | Checkpoint | Macro `strict_pass` | Macro `pass_frac` | `qwen3-4b` strict | `qwen35-4b` strict | `qwen38-27b` strict | Tags |",
-            "| ---: | :--- | ---: | ---: | ---: | ---: | ---: | :--- |",
+            f"| Step | Checkpoint | {seen_label} `strict_pass` | {seen_label} `pass_frac` | {u_hdr} | Tags |",
+            f"| ---: | :--- | ---: | ---: | {u_sep} | :--- |",
         ]
     )
     for r in records:
@@ -321,13 +370,14 @@ def write_curve_summary(
             tags.append("BEST")
         if latest_rec and r["global_step"] == latest_rec["global_step"]:
             tags.append("LATEST")
+        u_vals = " | ".join(
+            f"{m.get(f'eval/{u}/strict_pass', 0.0):.4f}" for u in resolved_seen
+        )
         lines.append(
             f"| {r['step_num']} | `{r['checkpoint_name']}` "
             f"| {m.get('eval/strict_pass', 0.0):.4f} "
             f"| {m.get('eval/pass_frac', 0.0):.4f} "
-            f"| {m.get('eval/qwen3-4b/strict_pass', 0.0):.4f} "
-            f"| {m.get('eval/qwen35-4b/strict_pass', 0.0):.4f} "
-            f"| {m.get('eval/qwen38-27b/strict_pass', 0.0):.4f} "
+            f"| {u_vals} "
             f"| {', '.join(tags)} |"
         )
     (run_root / "eval_curve_summary.md").write_text(
@@ -378,6 +428,7 @@ def evaluate_all_checkpoints(
     poll_interval_sec: float = 15.0,
     test_file_override: str | None = None,
     num_eval_tasks_override: int | None = None,
+    seen_users_override: list[str] | None = None,
     best_metric: str = "eval/reward_mean",
     sweeper_script: Path | None = None,
     finalize_staging: bool = False,
@@ -396,7 +447,20 @@ def evaluate_all_checkpoints(
         split_name="test",
         allow_placeholder=False,
     )
-    eval_users: list[UserPoolEntry] = normalize_user_pool(settings["user_pool"])
+    raw_pool = list(settings["user_pool"])
+    if seen_users_override:
+        by_name = {u["name"]: dict(u) for u in DEFAULT_SEEN_EVAL_USER_POOL}
+        for u in raw_pool:
+            if isinstance(u, dict) and u.get("name"):
+                by_name[str(u["name"])] = dict(u)
+        missing_u = [u for u in seen_users_override if u not in by_name]
+        if missing_u:
+            raise ValueError(
+                f"Unknown --seen-users {missing_u}; available: {sorted(by_name)}"
+            )
+        raw_pool = [by_name[u] for u in seen_users_override]
+    eval_users: list[UserPoolEntry] = normalize_user_pool(raw_pool)
+    seen_user_names = [u.name for u in eval_users]
     (run_root / "evidence" / "online-eval").mkdir(parents=True, exist_ok=True)
 
     url_pool: queue.Queue[str] = queue.Queue()
@@ -507,7 +571,9 @@ def evaluate_all_checkpoints(
                 )
                 time.sleep(poll_interval_sec)
 
-    summary = write_curve_summary(run_root, best_metric=best_metric)
+    summary = write_curve_summary(
+        run_root, best_metric=best_metric, seen_user_names=seen_user_names
+    )
 
     if prune_non_best_latest:
         prune_non_best_latest_checkpoints(run_root, summary)
@@ -560,9 +626,14 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--test-file", default=None)
     parser.add_argument("--num-eval-tasks", type=int, default=None)
     parser.add_argument(
+        "--seen-users",
+        default=None,
+        help="Optional comma-separated Seen user names override (e.g. `qwen38-27b` for 1-user runs).",
+    )
+    parser.add_argument(
         "--best-metric",
         default="eval/reward_mean",
-        help="3-Seen-user macro metric used to pick best checkpoint (default: eval/reward_mean).",
+        help="Seen-user metric used to pick best checkpoint (default: eval/reward_mean).",
     )
     parser.add_argument("--finalize-staging", action="store_true")
     parser.add_argument(
@@ -577,6 +648,12 @@ def main(argv: list[str] | None = None) -> None:
     sweeper = repo_root / "scripts" / "ailab" / "checkpoint_stage_sweeper.sh"
     urls = [u.strip() for u in args.policy_urls.split(",") if u.strip()]
 
+    seen_override = (
+        [u.strip() for u in args.seen_users.split(",") if u.strip()]
+        if args.seen_users
+        else None
+    )
+
     summary = evaluate_all_checkpoints(
         run_root=Path(args.run_root).resolve(),
         policy_urls=urls,
@@ -586,6 +663,7 @@ def main(argv: list[str] | None = None) -> None:
         poll_interval_sec=args.poll_interval_sec,
         test_file_override=args.test_file,
         num_eval_tasks_override=args.num_eval_tasks,
+        seen_users_override=seen_override,
         best_metric=args.best_metric,
         sweeper_script=sweeper,
         finalize_staging=args.finalize_staging,

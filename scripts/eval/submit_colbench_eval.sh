@@ -48,8 +48,8 @@ Options:
   --stage both|seen|unseen         For arm eval (2-4 GPUs): both | seen | unseen (default: both)
   --arm ARM_DIR                    ColBench training arm dir under colbench-user-aware-ppo/
   --ckpts CSV                      Standalone checkpoint names/specs (1-GPU or standalone mode)
-  --user-pool POOL                 Standalone user pool: qwen|unseen|unseen5|all|all_clean (default: all)
-  --unseen-pool POOL               Stage-2 unseen pool for arm eval (default: unseen5)
+  --user-pool POOL                 Standalone user pool: qwen|unseen|unseen5|unseen7|all|all_clean (default: all)
+  --unseen-pool POOL               Stage-2 unseen pool for arm eval: unseen5|unseen7 (default: unseen5)
   --out-root PATH                  Output root for standalone (--ckpts / 1-GPU) mode
   --prune-non-best-latest 0|1      Prune non-best/latest ckpts after Stage-1 Seen-3 (default: 1)
   --best-metric KEY                Selection metric on Seen-3 macro (default: eval/reward_mean)

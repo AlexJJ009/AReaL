@@ -66,15 +66,10 @@ def plan_unseen_user_gpu_slots(
         "gemma-4-e4b": (g2, 0.45, 96),
         "ministral-3-3b": (g2, 0.35, 96),
     }
-    fallback_idx = 0
     for uname in user_order:
         if uname in explicit:
             g, mem, bs = explicit[uname]
             slots[g].append((uname, mem, bs))
-        else:
-            g = user_gpus[fallback_idx % len(user_gpus)]
-            fallback_idx += 1
-            slots[g].append((uname, 0.40, 64))
     for g, items in list(slots.items()):
         if len(items) == 1:
             uname, _, bs = items[0]
@@ -96,9 +91,25 @@ def plan_unseen_user_gpu_waves(
     """
     if not user_gpus:
         raise ValueError("user_gpus must be non-empty")
+    known_5 = {
+        "glm-4.7-flash",
+        "gemma-4-12b",
+        "glm-4.6v-flash",
+        "gemma-4-e4b",
+        "ministral-3-3b",
+    }
+    extra_users = [u for u in user_order if u not in known_5]
     if len(user_gpus) >= 3:
+        waves_3g: list[dict[int, list[tuple[str, float, int]]]] = []
         slot = plan_unseen_user_gpu_slots(user_order, user_gpus)
-        return [slot] if slot else []
+        if slot:
+            waves_3g.append(slot)
+        for start in range(0, len(extra_users), 3):
+            chunk = extra_users[start : start + 3]
+            waves_3g.append(
+                {user_gpus[idx]: [(u, 0.82, 128)] for idx, u in enumerate(chunk)}
+            )
+        return waves_3g
     if len(user_gpus) < 2:
         return []
 
@@ -114,7 +125,6 @@ def plan_unseen_user_gpu_waves(
     }
     w1: dict[int, list[tuple[str, float, int]]] = {g0: [], g1: []}
     w2: dict[int, list[tuple[str, float, int]]] = {g0: [], g1: []}
-    extra_idx = 0
     for uname in user_order:
         if uname in wave1_map:
             g, mem, bs = wave1_map[uname]
@@ -122,10 +132,6 @@ def plan_unseen_user_gpu_waves(
         elif uname in wave2_map:
             g, mem, bs = wave2_map[uname]
             w2[g].append((uname, mem, bs))
-        else:
-            g = user_gpus[extra_idx % 2]
-            extra_idx += 1
-            w2[g].append((uname, 0.40, 64))
 
     waves: list[dict[int, list[tuple[str, float, int]]]] = []
     for raw in (w1, w2):
@@ -140,6 +146,9 @@ def plan_unseen_user_gpu_waves(
                 cleaned[g] = items
         if cleaned:
             waves.append(cleaned)
+    for start in range(0, len(extra_users), 2):
+        chunk = extra_users[start : start + 2]
+        waves.append({user_gpus[idx]: [(u, 0.82, 128)] for idx, u in enumerate(chunk)})
     return waves
 
 
@@ -181,6 +190,8 @@ def select_best_and_latest_targets(run_root: Path) -> list[dict[str, Any]]:
                     "eval/strict_pass": item.get("eval/strict_pass"),
                     "eval/pass_frac": item.get("eval/pass_frac"),
                 },
+                "seen_users": list(summary.get("seen_users") or []),
+                "seen_per_user": dict(item.get("per_user") or {}),
             }
         )
     if not targets:
@@ -260,12 +271,42 @@ def write_unseen_summary(
                 "global_step": tgt["global_step"],
                 "tags": list(tgt["tags"]),
                 "seen3_metrics": tgt.get("seen3_metrics") or {},
+                "seen_users": tgt.get("seen_users") or [],
+                "seen_per_user": tgt.get("seen_per_user") or {},
                 "completed_users": len(valid_users),
                 "total_users": len(user_order),
                 "unseen_macro": macro,
                 "per_user": per_user,
             }
         )
+        # Attach comparable Qwen-3 / Cross-Family Unseen-5 / All-8 slices when available
+        combined_u: dict[str, dict[str, float]] = {}
+        for su, sm in (tgt.get("seen_per_user") or {}).items():
+            if isinstance(sm, dict) and "strict_pass" in sm and "pass_frac" in sm:
+                combined_u[su] = {
+                    "strict_pass": float(sm["strict_pass"]),
+                    "pass_frac": float(sm["pass_frac"]),
+                }
+        for uu in valid_users:
+            combined_u[uu] = {
+                "strict_pass": float(per_user[uu]["strict_pass"]),
+                "pass_frac": float(per_user[uu]["pass_frac"]),
+            }
+        qwen3_names = ("qwen3-4b", "qwen35-4b", "qwen38-27b")
+        cf5_names = tuple(cb.UNSEEN5_USER_ORDER)
+        all8_names = (*qwen3_names, *cf5_names)
+        for slice_key, names in (
+            ("qwen3_macro", qwen3_names),
+            ("unseen5_crossfamily_macro", cf5_names),
+            ("all8_macro", all8_names),
+        ):
+            if all(n in combined_u for n in names):
+                results_by_ckpt[-1][slice_key] = {
+                    "strict_pass": sum(combined_u[n]["strict_pass"] for n in names)
+                    / len(names),
+                    "pass_frac": sum(combined_u[n]["pass_frac"] for n in names)
+                    / len(names),
+                }
 
     summary = {
         "run_root": str(run_root),
@@ -319,6 +360,16 @@ def write_unseen_summary(
                 f"| {num_tasks}/{num_tasks} | **{m['strict_pass']:.4f}** | **{m['pass_frac']:.4f}** "
                 f"| {m['avg_steps']:.2f} | {m['asst_tok_mean']:.0f} | {m['hit_max_steps_pct']:.1f}% |"
             )
+        for slice_key, slice_title in (
+            ("qwen3_macro", "Qwen-3 Macro (3-4B + 3.5-4B + 27B)"),
+            ("unseen5_crossfamily_macro", "Cross-Family Unseen-5 Macro"),
+            ("all8_macro", "All-8 Users Macro"),
+        ):
+            sm = item.get(slice_key)
+            if isinstance(sm, dict):
+                lines.append(
+                    f"| **{label}** | **{slice_title}** | - | **{sm['strict_pass']:.4f}** | **{sm['pass_frac']:.4f}** | - | - | - |"
+                )
     (run_root / "unseen_eval_summary.md").write_text(
         "\n".join(lines) + "\n", encoding="utf-8"
     )

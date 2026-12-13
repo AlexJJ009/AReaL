@@ -40,8 +40,8 @@ REQUIRE_ANSWER_FORMAT="${REQUIRE_ANSWER_FORMAT:-0}"
 ONLINE_EVAL_ENABLED="${ONLINE_EVAL_ENABLED:-0}"
 POST_TRAIN_EVAL_PRUNE="${POST_TRAIN_EVAL_PRUNE:-1}"
 POST_TRAIN_UNSEEN_EVAL="${POST_TRAIN_UNSEEN_EVAL:-1}"
-POST_TRAIN_UNSEEN_POOL="${POST_TRAIN_UNSEEN_POOL:-unseen5}"
-EVAL_BEST_METRIC="${EVAL_BEST_METRIC:-eval/reward_mean}"
+POST_TRAIN_UNSEEN_POOL="${POST_TRAIN_UNSEEN_POOL:-auto}"
+EVAL_BEST_METRIC="${EVAL_BEST_METRIC:-auto}"
 PER_GPU_EVAL_CONCURRENCY="${PER_GPU_EVAL_CONCURRENCY:-160}"
 STAGE2_EVAL_CONCURRENCY="${STAGE2_EVAL_CONCURRENCY:-192}"
 
@@ -71,8 +71,8 @@ Options:
   --online-eval 0|1            Enable in-training online eval (default: 0)
   --post-train-eval 0|1        Run fast 3+1 Seen-3 eval + prune best+latest (default: 1)
   --unseen-eval 0|1            Run Stage-2 Unseen eval on best+latest (default: 1)
-  --unseen-pool POOL           Unseen pool for Stage-2 (default: unseen5)
-  --best-metric KEY            Metric for Seen-3 best selection (default: eval/reward_mean)
+  --unseen-pool POOL           Unseen pool for Stage-2 (default: auto -> unseen7 for 1user, unseen5 for 3user)
+  --best-metric KEY            Metric for Stage-1 best selection (default: auto -> eval/qwen38-27b/pass_frac for 1user, eval/reward_mean for 3user)
   --node-tag TAG               Optional RJob node positive-tag
   --priority N                 RJob priority (default: 2)
   --job-name NAME              Optional RJob name override
@@ -163,6 +163,25 @@ if [[ "${REQUIRE_ANSWER_FORMAT}" != "0" && "${REQUIRE_ANSWER_FORMAT}" != "1" ]];
   exit 2
 fi
 
+EFF_USERS="${COLBENCH_USERS}"
+if [[ "${BASE_ARM}" == "1user_whiten" ]]; then
+  EFF_USERS="1user"
+fi
+if [[ "${POST_TRAIN_UNSEEN_POOL}" == "auto" ]]; then
+  if [[ "${EFF_USERS}" == "1user" ]]; then
+    POST_TRAIN_UNSEEN_POOL="unseen7"
+  else
+    POST_TRAIN_UNSEEN_POOL="unseen5"
+  fi
+fi
+if [[ "${EVAL_BEST_METRIC}" == "auto" ]]; then
+  if [[ "${EFF_USERS}" == "1user" ]]; then
+    EVAL_BEST_METRIC="eval/qwen38-27b/pass_frac"
+  else
+    EVAL_BEST_METRIC="eval/reward_mean"
+  fi
+fi
+
 EXTRA_OVRS_B64=""
 if [[ "${#EXTRA_OVRS[@]}" -gt 0 ]]; then
   EXTRA_OVRS_B64="$(printf '%s\n' "${EXTRA_OVRS[@]}" | base64 -w0)"
@@ -173,7 +192,7 @@ if [[ "${DO_SUBMIT}" -eq 1 ]]; then
   SUB_FLAG="--submit"
 fi
 
-echo "[PLAN] colbench train: arm=${ARM} (users=${COLBENCH_USERS} cmem=${COLBENCH_CRITIC_MEM} adv=${COLBENCH_ADV_NORM} agg=${COLBENCH_LOSS_AGG} warmup=${WARMUP_KIND} fmt_gate=${REQUIRE_ANSWER_FORMAT} name=${COLBENCH_ARM_NAME:-<auto>}) epochs=${TRAIN_EPOCHS} steps=${TRAIN_STEPS} ckpt_every=${CHECKPOINT_EVERY} online_eval=${ONLINE_EVAL_ENABLED} post_eval_prune=${POST_TRAIN_EVAL_PRUNE} unseen_eval=${POST_TRAIN_UNSEEN_EVAL} (${POST_TRAIN_UNSEEN_POOL}) priority=${PRIORITY} node_tag=${NODE_TAG:-<any>}"
+echo "[PLAN] colbench train: arm=${ARM} (users=${EFF_USERS} cmem=${COLBENCH_CRITIC_MEM} adv=${COLBENCH_ADV_NORM} agg=${COLBENCH_LOSS_AGG} warmup=${WARMUP_KIND} fmt_gate=${REQUIRE_ANSWER_FORMAT} name=${COLBENCH_ARM_NAME:-<auto>}) epochs=${TRAIN_EPOCHS} steps=${TRAIN_STEPS} ckpt_every=${CHECKPOINT_EVERY} online_eval=${ONLINE_EVAL_ENABLED} post_eval_prune=${POST_TRAIN_EVAL_PRUNE} best_metric=${EVAL_BEST_METRIC} unseen_eval=${POST_TRAIN_UNSEEN_EVAL} (${POST_TRAIN_UNSEEN_POOL}) priority=${PRIORITY} node_tag=${NODE_TAG:-<any>}"
 if [[ "${DO_SUBMIT}" -eq 0 ]] && ! command -v rjob >/dev/null 2>&1; then
   echo "[DRY-RUN] Would invoke scripts/colbench/submit_colbench_4gpu_rjob.sh --arm ${ARM} ${SUB_FLAG}"
   echo "[DRY-RUN] (rjob CLI not installed locally; plan validated successfully)"

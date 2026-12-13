@@ -59,6 +59,11 @@ UNSEEN5_USER_ORDER = (
     "glm-4.6v-flash",
     "gemma-4-12b",
 )
+UNSEEN7_USER_ORDER = (
+    "qwen3-4b",
+    "qwen35-4b",
+    *UNSEEN5_USER_ORDER,
+)
 __all__ = [
     "AGENT_LEGACY_PROMPT",
     "AGENT_PROMPT",
@@ -66,6 +71,7 @@ __all__ = [
     "HUMAN_RESPONSE_CHAR_LIMIT",
     "HUMAN_SIMULATOR_PROMPT",
     "UNSEEN5_USER_ORDER",
+    "UNSEEN7_USER_ORDER",
     "VALID_PROMPT_FORMATS",
     "build_agent_messages",
     "deduplicate_checkpoints",
@@ -92,6 +98,16 @@ def get_user_pool_specs(pool_name: str) -> tuple[tuple[str, ...], dict[str, dict
             sp["port"] = 31021 + idx
             merged[uname] = sp
         return UNSEEN5_USER_ORDER, merged
+    if pool_name == "unseen7":
+        _, q_sp = get_user_pool_specs("qwen")
+        _, u_sp = get_user_pool_specs("unseen5")
+        merged7: dict[str, dict] = {}
+        for idx, uname in enumerate(UNSEEN7_USER_ORDER):
+            src = q_sp[uname] if uname in q_sp else u_sp[uname]
+            sp = dict(src)
+            sp["port"] = 31021 + idx
+            merged7[uname] = sp
+        return UNSEEN7_USER_ORDER, merged7
     if pool_name == "qwen":
         order = ("qwen3-4b", "qwen35-4b", "qwen38-27b")
         specs = {
