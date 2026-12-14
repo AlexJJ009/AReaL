@@ -733,6 +733,72 @@ def test_submit_tau2_train_retail_nowarm_6gpu_and_bash_syntax(tmp_path: Path):
     assert "--user-out-roots" in eval6.stdout
 
 
+def test_run_user_aware_ppo_set_u_no_unbound_artifact_root(tmp_path: Path):
+    import shutil
+
+    # Copy scripts/tau2/run_user_aware_ppo.sh into an isolated repo tree with
+    # stubbed scripts/tau2/run.sh and scripts/ailab/checkpoint_stage_sweeper.sh so
+    # both main execution AND run_checkpoint_sweep execute under `set -euo pipefail`
+    # without ARTIFACT_ROOT in env (regression for RJob 82440358 line 108/215 bug).
+    fake_repo = tmp_path / "repo"
+    (fake_repo / "scripts" / "tau2").mkdir(parents=True)
+    (fake_repo / "scripts" / "ailab").mkdir(parents=True)
+    shutil.copy2(
+        REPO_ROOT / "scripts/tau2/run_user_aware_ppo.sh",
+        fake_repo / "scripts/tau2/run_user_aware_ppo.sh",
+    )
+    run_stub = fake_repo / "scripts/tau2/run.sh"
+    run_stub.write_text(
+        '#!/usr/bin/env bash\nset -euo pipefail\nprintf "RUN_OK %s\\n" "$TAU2_TRIAL_NAME"\n',
+        encoding="utf-8",
+    )
+    run_stub.chmod(0o755)
+    sweeper_stub = fake_repo / "scripts/ailab/checkpoint_stage_sweeper.sh"
+    sweeper_stub.write_text(
+        '#!/usr/bin/env bash\nset -euo pipefail\n: "${PPO_RUNS_ROOT:?}" "${STAGING_ROOT:?}"\n'
+        'printf "SWEEP_OK %s %s %s\\n" "$1" "$PPO_RUNS_ROOT" "$STAGING_ROOT"\n',
+        encoding="utf-8",
+    )
+    sweeper_stub.chmod(0o755)
+
+    clean_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("ARTIFACT_ROOT", "TAU2_GDRIVE_STAGING_ROOT")
+    }
+    art_root = tmp_path / "ppo-runs"
+    clean_env.update(
+        {
+            "TAU2_PPO_ARTIFACT_ROOT": str(art_root),
+            "TAU2_AREAL_PACK": str(tmp_path / "areal-retail-563"),
+            "TAU2_STAGE_TO_GDRIVE": "1",
+        }
+    )
+    res = subprocess.run(
+        [
+            "bash",
+            str(fake_repo / "scripts/tau2/run_user_aware_ppo.sh"),
+            "retail-m1-uacritic-turnsqrt64-nowarm",
+            "formal",
+        ],
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, (
+        f"run_user_aware_ppo.sh failed:\n{res.stderr}\n{res.stdout}"
+    )
+    assert "RUN_OK retail-m1-uacritic-turnsqrt64-nowarm" in res.stdout
+    run_log = next(
+        (art_root / "user-aware-ppo/retail-m1-uacritic-turnsqrt64-nowarm/launch").glob(
+            "*.log"
+        )
+    )
+    log_txt = run_log.read_text(encoding="utf-8")
+    assert f"SWEEP_OK finalize {art_root} {art_root}/_gdrive_staging" in log_txt
+
+
 def test_colbench_1user_27b_dedicated_gpu0_seen1_selection_and_unseen7(
     tmp_path: Path,
 ):

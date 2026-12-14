@@ -105,7 +105,7 @@ CHECKPOINT_KEEP_MODE="${TAU2_CHECKPOINT_KEEP_MODE:-best_latest}"
 BEST_METRIC="${TAU2_BEST_METRIC:-eval/reward_mean}"
 STAGE_TO_GDRIVE="${TAU2_STAGE_TO_GDRIVE:-1}"
 GDRIVE_SWEEPER_SCRIPT="${REPO_ROOT}/scripts/ailab/checkpoint_stage_sweeper.sh"
-GDRIVE_STAGING_ROOT="${TAU2_GDRIVE_STAGING_ROOT:-${ARTIFACT_ROOT%/}/_gdrive_staging}"
+GDRIVE_STAGING_ROOT="${TAU2_GDRIVE_STAGING_ROOT:-${TAU2_PPO_ARTIFACT_ROOT%/}/_gdrive_staging}"
 
 # Resolve the best checkpoint directory basename (e.g. epoch5epochstep4globalstep59)
 # from completed async-eval JSONs under run_root/evidence/async-eval/*.json.
@@ -212,7 +212,7 @@ run_checkpoint_sweep() {
   local action="$1"
   local run_root="$2"
   if [[ "${STAGE_TO_GDRIVE}" -eq 1 && -x "${GDRIVE_SWEEPER_SCRIPT}" ]]; then
-    PPO_RUNS_ROOT="${ARTIFACT_ROOT}" \
+    PPO_RUNS_ROOT="${TAU2_PPO_ARTIFACT_ROOT}" \
     STAGING_ROOT="${GDRIVE_STAGING_ROOT}" \
     CHECKPOINT_KEEP="${CHECKPOINT_KEEP}" \
     ACTOR_CHECKPOINT_KEEP="${CHECKPOINT_KEEP}" \
