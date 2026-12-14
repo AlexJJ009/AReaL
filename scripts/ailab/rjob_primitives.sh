@@ -296,7 +296,17 @@ rjob_build_submit_args() {
     RJOB_ARGS+=(--privileged true)
   fi
   if [[ -n "$node_tag" ]]; then
-    RJOB_ARGS+=(--positive-tags "$node_tag")
+    local _norm_tags=() _seg
+    IFS=',' read -r -a _raw_segs <<< "$node_tag"
+    for _seg in "${_raw_segs[@]}"; do
+      if [[ "$_seg" == gpu-* ]]; then
+        _norm_tags+=("node/$_seg")
+      elif [[ -n "$_seg" ]]; then
+        _norm_tags+=("$_seg")
+      fi
+    done
+    local IFS=','
+    RJOB_ARGS+=(--positive-tags "${_norm_tags[*]}")
   fi
   RJOB_ARGS+=(
     --enable-sshd

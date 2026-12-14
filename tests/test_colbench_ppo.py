@@ -1463,6 +1463,7 @@ def test_critic_user_scenario_privileged_reference_prefix_and_isolation(
 def test_colbench_grpo_3user_groupmixed_recipe_and_launchers(tmp_path: Path) -> None:
     """Verify 4-GPU ColBench 3-user group-mixed GRPO config, contracts, and CLI dry-runs."""
     import copy
+    import os
     import subprocess
 
     from examples.colbench.trainer import ColBenchPPOTrainer
@@ -1569,3 +1570,27 @@ def test_colbench_grpo_3user_groupmixed_recipe_and_launchers(tmp_path: Path) -> 
     assert "arm=grpo_3user_groupmixed" in sub.stdout
     assert "epochs=1 steps=160 ckpt_every=20" in sub.stdout
     assert "--privileged" not in sub.stdout
+
+    rjob_dry = subprocess.run(
+        [
+            "bash",
+            str(repo_root / "scripts" / "colbench" / "submit_colbench_4gpu_rjob.sh"),
+            "--arm",
+            "grpo_3user_groupmixed",
+            "--dry-run",
+        ],
+        cwd=str(repo_root),
+        env={
+            **os.environ,
+            "NODE_TAG": "gpu-lg-cmc-h-h200-0111.host.h.pjlab.org.cn",
+            "PRIORITY": "4",
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert (
+        "--positive-tags node/gpu-lg-cmc-h-h200-0111.host.h.pjlab.org.cn"
+        in rjob_dry.stdout
+    )
+    assert "--privileged" not in rjob_dry.stdout
