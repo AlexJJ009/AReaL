@@ -18,6 +18,8 @@ API_KEY_FILE="${SGLANG_API_KEY_FILE:-/root/phai-dev/home/.config/phai-keys/sglan
 STATE_ROOT="${SGLANG_LOCAL_USERS_STATE_ROOT:-/root/phai-data/lgx/sglang-local-users}"
 FLASHINFER_WORKSPACE_BASE="${FLASHINFER_WORKSPACE_BASE:-/root/phai-data/lgx/sglang-qwen38-serve/workspace}"
 DRIVER_LIB_DIR="${DRIVER_LIB_DIR:-/usr/lib/x86_64-linux-gnu}"
+NVIDIA_DEV_GLOB="${NVIDIA_DEV_GLOB:-/dev/nvidia[0-9]*}"
+NVIDIA_SMI_BIN="${NVIDIA_SMI_BIN:-/usr/bin/nvidia-smi}"
 GATEWAY_HOST="${GATEWAY_HOST:-0.0.0.0}"
 GATEWAY_MAX_BODY_MB="${GATEWAY_MAX_BODY_MB:-256}"
 STARTUP_TIMEOUT_SECS="${STARTUP_TIMEOUT_SECS:-420}"
@@ -170,10 +172,20 @@ wait_healthy() {
   return 1
 }
 
+has_gpu() {
+  if compgen -G "$NVIDIA_DEV_GLOB" >/dev/null 2>&1; then
+    return 0
+  fi
+  if [[ -x "$NVIDIA_SMI_BIN" ]] && LD_LIBRARY_PATH="$DRIVER_LIB_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" "$NVIDIA_SMI_BIN" -L >/dev/null 2>&1; then
+    return 0
+  fi
+  return 1
+}
+
 start_one() {
   local p="$1"
   load_profile "$p"
-  compgen -G '/dev/nvidia[0-9]*' >/dev/null || { echo "serve-local-users.sh: no GPU here; run on a GPU worker" >&2; exit 2; }
+  has_gpu || { echo "serve-local-users.sh: no GPU here; run on a GPU worker" >&2; exit 2; }
   [[ -d "$MODEL_PATH" ]] || { echo "[$p] missing model path: $MODEL_PATH" >&2; exit 1; }
   [[ -s "$API_KEY_FILE" ]] || { echo "[$p] missing API key file: $API_KEY_FILE" >&2; exit 1; }
   [[ -r "$GATEWAY_PY" ]] || { echo "[$p] missing gateway script: $GATEWAY_PY" >&2; exit 1; }

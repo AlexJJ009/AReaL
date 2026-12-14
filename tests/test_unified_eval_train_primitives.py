@@ -973,3 +973,174 @@ def test_colbench_1user_27b_dedicated_gpu0_seen1_selection_and_unseen7(
         'eval_and_prune_arm "$STUDY_ROOT/colbench-base-1user-27b-whiten-fmt" "1user"'
         in sub.stdout
     )
+
+
+def test_tau2_launchers_use_repo_serve_local_users_and_numeric_gpu_precheck(
+    tmp_path: Path,
+):
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    rjob_stub = fake_bin / "rjob"
+    rjob_stub.write_text(
+        '#!/usr/bin/env bash\nset -euo pipefail\nprintf \'%s\\n\' "$*"\nbash -n <<< "${@: -1}"\n',
+        encoding="utf-8",
+    )
+    rjob_stub.chmod(0o755)
+    env = dict(os.environ, PATH=f"{fake_bin}:{os.environ.get('PATH', '')}")
+
+    cases = [
+        (
+            [
+                "bash",
+                str(REPO_ROOT / "scripts/train/submit_tau2_train.sh"),
+                "--domain",
+                "retail",
+                "--arm",
+                "uacritic_turn_sqrt_nowarm",
+                "--priority",
+                "4",
+                "--node-tag",
+                "node/gpu-lg-cmc-h-h200-0111.host.h.pjlab.org.cn",
+                "--dry-run",
+            ],
+            env,
+        ),
+        (
+            [
+                "bash",
+                str(REPO_ROOT / "scripts/tau2/submit_uacritic_6gpu_0111_rjob.sh"),
+                "--dry-run",
+            ],
+            env,
+        ),
+        (
+            [
+                "bash",
+                str(REPO_ROOT / "scripts/tau2/submit_mixed_6gpu_rjob.sh"),
+                "--dry-run",
+            ],
+            dict(
+                env,
+                NODE_TAG="node/gpu-lg-cmc-h-h200-0111.host.h.pjlab.org.cn",
+            ),
+        ),
+    ]
+    for cmd, run_env in cases:
+        res = subprocess.run(
+            cmd,
+            env=run_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 0, f"FAILED {cmd}:\n{res.stderr}\n{res.stdout}"
+        assert "--privileged true" not in res.stdout
+        assert 'SERVE_LOCAL_USERS_SH="$REPO/scripts/ailab/serve-local-users.sh"' in (
+            res.stdout
+        )
+        assert 'bash "$SERVE_LOCAL_USERS_SH" start all' in res.stdout
+        assert 'bash "$SERVE_LOCAL_USERS_SH" smoke all' in res.stdout
+        assert 'bash "$SERVE_LOCAL_USERS_SH" stop all' in res.stdout
+        assert 'bash "$D/bin/serve-local-users.sh"' not in res.stdout
+        assert "source $REPO/scripts/ailab/lib.sh" in res.stdout
+        assert "$1 ~ /^[0-9]+$/" in res.stdout
+
+    # Verify the awk filter rejects nvidia-smi error strings and accepts valid 6-GPU rows.
+    awk_prog = (
+        '{gsub(/ /,"",$1); gsub(/ /,"",$3); '
+        "if($1 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ && ($3+0) < 2048) "
+        'printf "%s%s", (n++?",":""), $1}'
+    )
+    err_out = subprocess.run(
+        ["awk", "-F,", awk_prog],
+        input="NVIDIA-SMI has failed because it couldn't communicate with the NVIDIA driver.\n",
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert err_out.stdout == ""
+    ok_out = subprocess.run(
+        ["awk", "-F,", awk_prog],
+        input=(
+            "0, GPU-aaa, 0, 143771\n1, GPU-bbb, 4096, 143771\n2, GPU-ccc, 128, 143771\n"
+        ),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert ok_out.stdout == "0,2"
+
+
+def test_serve_local_users_gpu_guard_non_zero_device_and_smi_fallback(
+    tmp_path: Path,
+):
+    script = str(REPO_ROOT / "scripts/ailab/serve-local-users.sh")
+    missing_model = str(tmp_path / "does-not-exist-model")
+    fake_dev = tmp_path / "dev"
+    fake_dev.mkdir()
+    # Non-privileged co-located container: /dev/nvidia0 absent, only /dev/nvidia2..7 exist.
+    for idx in range(2, 8):
+        (fake_dev / f"nvidia{idx}").write_text("", encoding="utf-8")
+
+    smi_fail = tmp_path / "nvidia-smi-fail"
+    smi_fail.write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
+    smi_fail.chmod(0o755)
+    smi_ok = tmp_path / "nvidia-smi-ok"
+    smi_ok.write_text(
+        "#!/usr/bin/env bash\necho 'GPU 0: NVIDIA H200 (UUID: GPU-test)'\n",
+        encoding="utf-8",
+    )
+    smi_ok.chmod(0o755)
+
+    base_env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "QWEN38_27B_MODEL_PATH": missing_model,
+        "SGLANG_LOCAL_USERS_STATE_ROOT": str(tmp_path / "state"),
+    }
+
+    # Case A: /dev/nvidia2..7 present (no /dev/nvidia0) -> passes GPU guard, fails later at missing model (rc=1).
+    r_nonzero = subprocess.run(
+        ["bash", script, "start", "qwen38-27b"],
+        env={
+            **base_env,
+            "NVIDIA_DEV_GLOB": str(fake_dev / "nvidia[0-9]*"),
+            "NVIDIA_SMI_BIN": str(smi_fail),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_nonzero.returncode == 1, r_nonzero.stderr
+    assert "missing model path" in r_nonzero.stderr
+    assert "no GPU here" not in r_nonzero.stderr
+
+    # Case B: no /dev/nvidia* glob match, but nvidia-smi -L succeeds -> passes GPU guard.
+    r_smi_fallback = subprocess.run(
+        ["bash", script, "start", "qwen38-27b"],
+        env={
+            **base_env,
+            "NVIDIA_DEV_GLOB": str(tmp_path / "empty/nvidia[0-9]*"),
+            "NVIDIA_SMI_BIN": str(smi_ok),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_smi_fallback.returncode == 1, r_smi_fallback.stderr
+    assert "missing model path" in r_smi_fallback.stderr
+    assert "no GPU here" not in r_smi_fallback.stderr
+
+    # Case C: neither /dev/nvidia* nor nvidia-smi -L works (CPU-only dev host) -> fails with rc=2.
+    r_nogpu = subprocess.run(
+        ["bash", script, "start", "qwen38-27b"],
+        env={
+            **base_env,
+            "NVIDIA_DEV_GLOB": str(tmp_path / "empty/nvidia[0-9]*"),
+            "NVIDIA_SMI_BIN": str(smi_fail),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_nogpu.returncode == 2, r_nogpu.stderr
+    assert "no GPU here; run on a GPU worker" in r_nogpu.stderr

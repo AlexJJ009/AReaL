@@ -114,7 +114,15 @@ mkdir -p /root/.local/share/uv
 ln -sfn /root/phai-data/lgx/.uv-python /root/.local/share/uv/python
 D=/root/phai-data/lgx
 REPO=\$D/Areal
-if [[ -f \$D/bin/lib.sh ]]; then source \$D/bin/lib.sh; fi
+if [[ -f \$REPO/scripts/ailab/lib.sh ]]; then
+  source \$REPO/scripts/ailab/lib.sh
+elif [[ -f \$D/bin/lib.sh ]]; then
+  source \$D/bin/lib.sh
+fi
+SERVE_LOCAL_USERS_SH="\$REPO/scripts/ailab/serve-local-users.sh"
+if [[ ! -r "\$SERVE_LOCAL_USERS_SH" && -r "\$D/bin/serve-local-users.sh" ]]; then
+  SERVE_LOCAL_USERS_SH="\$D/bin/serve-local-users.sh"
+fi
 unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy || true
 export LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu:\${LD_LIBRARY_PATH:-}
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
@@ -125,7 +133,7 @@ export SGLANG_API_KEY_FILE=/root/phai-dev/home/.config/phai-keys/sglang-gateway.
 cd \$REPO
 
 cleanup_users() {
-  bash "\$D/bin/serve-local-users.sh" stop all || true
+  bash "\$SERVE_LOCAL_USERS_SH" stop all || true
 }
 trap cleanup_users EXIT INT TERM
 
@@ -140,12 +148,13 @@ if [[ "\$_avail_gib" =~ ^[0-9]+$ ]] && (( _avail_gib < $MIN_FREE_GIB )); then
 fi
 
 echo "=== [Precheck] Selecting 6 clean physical GPUs (<2048 MiB used; avoids privileged resident GPUs) ==="
+ls -la /dev/nvidia* 2>/dev/null || true
 FREE_GPUS_CSV=""
 for _g in \$(seq 1 13); do
   _smi="\$(/usr/bin/nvidia-smi --query-gpu=index,memory.used,memory.total --format=csv,noheader,nounits 2>&1 || true)"
   echo "[\$(date +%T)] nvidia-smi (\$_g/13):"
   echo "\$_smi"
-  FREE_GPUS_CSV="\$(echo "\$_smi" | awk -F',' '{gsub(/ /,"",\$1); gsub(/ /,"",\$2); if(\$2+0 < 2048) printf "%s%s", (n++?",":""), \$1}')"
+  FREE_GPUS_CSV="\$(echo "\$_smi" | awk -F',' '{gsub(/ /,"",\$1); gsub(/ /,"",\$2); if(\$1 ~ /^[0-9]+\$/ && \$2 ~ /^[0-9]+\$/ && (\$2+0) < 2048) printf "%s%s", (n++?",":""), \$1}')"
   _nfree="\$(echo "\$FREE_GPUS_CSV" | awk -F',' '{print (\$0==""?0:NF)}')"
   if (( _nfree >= 6 )); then
     break
@@ -165,9 +174,9 @@ export QWEN35_4B_GPU="\${FREE_ARR[1]}"
 export TAU2_TRAIN_GPUS="\${FREE_ARR[2]},\${FREE_ARR[3]},\${FREE_ARR[4]},\${FREE_ARR[5]}"
 echo "=== Selected 6 clean GPUs: user_27b=\$QWEN38_27B_GPU user_4b=\$QWEN3_4B_GPU train=\$TAU2_TRAIN_GPUS ==="
 
-echo "=== [0/2] Starting 3 local Qwen user simulators on GPUs \$QWEN38_27B_GPU & \$QWEN3_4B_GPU ==="
-bash "\$D/bin/serve-local-users.sh" start all
-bash "\$D/bin/serve-local-users.sh" smoke all
+echo "=== [0/2] Starting 3 local Qwen user simulators on GPUs \$QWEN38_27B_GPU & \$QWEN3_4B_GPU (via \$SERVE_LOCAL_USERS_SH) ==="
+bash "\$SERVE_LOCAL_USERS_SH" start all
+bash "\$SERVE_LOCAL_USERS_SH" smoke all
 
 export TAU2_PPO_ARTIFACT_ROOT="\$D/ppo-runs"
 export TAU2_AREAL_PACK="\$D/datasets/tau2-packs/areal-all-1982"

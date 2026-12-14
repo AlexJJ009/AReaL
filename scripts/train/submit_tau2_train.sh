@@ -354,7 +354,15 @@ mkdir -p /root/.local/share/uv
 ln -sfn /root/phai-data/lgx/.uv-python /root/.local/share/uv/python
 D=/root/phai-data/lgx
 REPO=\$D/Areal
-if [[ -f \$D/bin/lib.sh ]]; then source \$D/bin/lib.sh; fi
+if [[ -f \$REPO/scripts/ailab/lib.sh ]]; then
+  source \$REPO/scripts/ailab/lib.sh
+elif [[ -f \$D/bin/lib.sh ]]; then
+  source \$D/bin/lib.sh
+fi
+SERVE_LOCAL_USERS_SH="\$REPO/scripts/ailab/serve-local-users.sh"
+if [[ ! -r "\$SERVE_LOCAL_USERS_SH" && -r "\$D/bin/serve-local-users.sh" ]]; then
+  SERVE_LOCAL_USERS_SH="\$D/bin/serve-local-users.sh"
+fi
 unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy || true
 export LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu:\${LD_LIBRARY_PATH:-}
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
@@ -367,7 +375,7 @@ cd \$REPO
 CLAIM_FILE="/dev/shm/eval-gpu-claim-\$(hostname -s)-\$\$"
 cleanup_all() {
   rm -f "\$CLAIM_FILE" || true
-  bash "\$D/bin/serve-local-users.sh" stop all || true
+  bash "\$SERVE_LOCAL_USERS_SH" stop all || true
 }
 trap cleanup_all EXIT INT TERM
 
@@ -399,12 +407,13 @@ wait_for_gpfs_headroom "${MIN_FREE_GIB}"
 
 if [[ "${PRIVILEGED}" -eq 0 ]]; then
   echo "=== [Precheck] Verifying 6 Volcano-isolated container GPUs (<2048 MiB used) ==="
+  ls -la /dev/nvidia* 2>/dev/null || true
   FREE_CSV=""
   for _g in \$(seq 1 13); do
     _smi="\$(/usr/bin/nvidia-smi --query-gpu=index,uuid,memory.used,memory.total --format=csv,noheader,nounits 2>&1 || true)"
     echo "[\$(date +%T)] nvidia-smi (\$_g/13):"
     echo "\$_smi"
-    FREE_CSV="\$(echo "\$_smi" | awk -F',' '{gsub(/ /,"",\$1); gsub(/ /,"",\$3); if(\$3+0 < 2048) printf "%s%s", (n++?",":""), \$1}')"
+    FREE_CSV="\$(echo "\$_smi" | awk -F',' '{gsub(/ /,"",\$1); gsub(/ /,"",\$3); if(\$1 ~ /^[0-9]+\$/ && \$3 ~ /^[0-9]+\$/ && (\$3+0) < 2048) printf "%s%s", (n++?",":""), \$1}')"
     _nfree="\$(echo "\$FREE_CSV" | awk -F',' '{print (\$0==""?0:NF)}')"
     if (( _nfree >= 6 )); then break; fi
     if (( _g < 13 )); then sleep 10; fi
@@ -430,7 +439,7 @@ else
       _smi="\$(/usr/bin/nvidia-smi --query-gpu=index,uuid,memory.used,memory.total --format=csv,noheader,nounits 2>&1 || true)"
       echo "[\$(date +%T)] nvidia-smi (\$_g/13):"
       echo "\$_smi"
-      FREE_CSV="\$(echo "\$_smi" | awk -F',' -v claimed=",\$CLAIMED_CSV," -v allowed=",\$ALLOWED_UUIDS," '{gsub(/ /,"",\$1); gsub(/ /,"",\$2); gsub(/ /,"",\$3); ok_uuid=(allowed==",," || allowed==",all," || index(allowed, ","\$2",")>0); if(ok_uuid && \$3+0 < 2048 && index(claimed, ","\$1",") == 0) printf "%s%s", (n++?",":""), \$1}')"
+      FREE_CSV="\$(echo "\$_smi" | awk -F',' -v claimed=",\$CLAIMED_CSV," -v allowed=",\$ALLOWED_UUIDS," '{gsub(/ /,"",\$1); gsub(/ /,"",\$2); gsub(/ /,"",\$3); ok_uuid=(allowed==",," || allowed==",all," || index(allowed, ","\$2",")>0); if(\$1 ~ /^[0-9]+\$/ && \$3 ~ /^[0-9]+\$/ && ok_uuid && (\$3+0) < 2048 && index(claimed, ","\$1",") == 0) printf "%s%s", (n++?",":""), \$1}')"
       _nfree="\$(echo "\$FREE_CSV" | awk -F',' '{print (\$0==""?0:NF)}')"
       if (( _nfree >= 6 )); then
         IFS=',' read -r -a _TMP <<< "\$FREE_CSV"
@@ -457,9 +466,9 @@ export TAU2_TRAIN_GPUS="\${FREE_ARR[2]},\${FREE_ARR[3]},\${FREE_ARR[4]},\${FREE_
 EVAL_6_GPUS="\${FREE_ARR[0]},\${FREE_ARR[1]},\${FREE_ARR[2]},\${FREE_ARR[3]},\${FREE_ARR[4]},\${FREE_ARR[5]}"
 echo "=== Selected 6 GPUs: user_27b=\$QWEN38_27B_GPU user_4b=\$QWEN3_4B_GPU train=\$TAU2_TRAIN_GPUS eval_all6=\$EVAL_6_GPUS ==="
 
-echo "=== [Phase 1/3] Booting 3 Seen Qwen user simulators for training ==="
-bash "\$D/bin/serve-local-users.sh" start all
-bash "\$D/bin/serve-local-users.sh" smoke all
+echo "=== [Phase 1/3] Booting 3 Seen Qwen user simulators for training (via \$SERVE_LOCAL_USERS_SH) ==="
+bash "\$SERVE_LOCAL_USERS_SH" start all
+bash "\$SERVE_LOCAL_USERS_SH" smoke all
 
 export TAU2_PPO_ARTIFACT_ROOT="\$D/ppo-runs"
 export TAU2_AREAL_PACK="${AREAL_PACK}"
@@ -645,7 +654,7 @@ if [[ "${POST_TRAIN_EVAL}" -eq 0 ]]; then
 fi
 
 echo "=== [Phase 2/3] Stopping training user servers before 6-GPU offline Seen-3 eval & prune ==="
-bash "\$D/bin/serve-local-users.sh" stop all || true
+bash "\$SERVE_LOCAL_USERS_SH" stop all || true
 sleep 5
 
 EVAL_JUDGE_ARGS=()
