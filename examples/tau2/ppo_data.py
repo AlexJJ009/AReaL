@@ -159,10 +159,12 @@ def ppo_config_summary(config: Tau2PPOConfig, train: Dataset, valid: Dataset) ->
             else "checkpoint unchanged"
         ),
         "parser": config.rollout.agent.tool_call_parser,
+        "seed": config.seed,
         "algorithm": config.algorithm,
         "loss": "clipped PPO (decoupled async correction)",
         "gamma": config.actor.discount,
         "actor_lambda": config.actor.gae_lambda,
+        "actor_lambda_kwargs": dict(config.actor.gae_lambda_kwargs or {}),
         "critic_lambda": config.actor.critic_gae_lambda,
         "advantage_whitening": config.actor.adv_norm is not None,
         "actor_clip": config.actor.eps_clip,

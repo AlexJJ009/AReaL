@@ -624,6 +624,22 @@ ACTIVE_LAUNCHERS = [
     ),
     ("scripts/colbench/submit_colbench_ckpt_eval_4gpu_rjob.sh", ["--dry-run"]),
     ("scripts/benchmark/eval/submit_eval_2gpu_rjob.sh", ["--dry-run"]),
+    (
+        "scripts/colbench/submit_colbench_vapo_4gpu_rjob.sh",
+        ["--arm", "3user_ensemble", "--node-tag", "0111", "--dry-run"],
+    ),
+    (
+        "scripts/tau2/submit_tau2_vapo_6gpu_rjob.sh",
+        [
+            "--domain",
+            "retail",
+            "--arm",
+            "3user_ensemble",
+            "--node-tag",
+            "0111",
+            "--dry-run",
+        ],
+    ),
 ]
 
 
@@ -1003,3 +1019,254 @@ def test_launcher_gpu_selection_segment_executes_under_set_u(
     assert any(card in summary[-1] for card in selected), (
         f"{launcher} summary names no selected GPU: {summary[-1]!r}"
     )
+
+
+def test_tau2_vapo_contract_argv_replay_and_seed_isolation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    """Verify standalone τ² VAPO config stack, contract guards, Stage-A/Stage-B
+    argv replay, and Retail schedule seed isolation without requiring GPU/tau2 install."""
+    import copy
+    import sys
+    import types
+
+    from datasets import Dataset
+    from pydantic import BaseModel
+
+    from examples.tau2 import contracts
+
+    assert contracts.rollouts_per_prompt("vapo") == 1
+    assert contracts.keep_rollout_group("vapo", [1.0]) is True
+
+    # Scoped minimal tau2 package stub when external tau2 wheel is absent on CPU host:
+    if "tau2" not in sys.modules:
+        tau2_mod = types.ModuleType("tau2")
+        reg_mod = types.ModuleType("tau2.registry")
+        reg_mod.registry = types.SimpleNamespace(get_task_splits_loader=lambda d: None)
+        ut_mod = types.ModuleType("tau2.utils")
+        llm_mod = types.ModuleType("tau2.utils.llm_utils")
+        llm_mod._parse_ft_model_name = lambda m: m
+        llm_mod.get_response_cost = lambda r: 0.0
+        dm_mod = types.ModuleType("tau2.data_model")
+        msg_mod = types.ModuleType("tau2.data_model.message")
+        sim_mod = types.ModuleType("tau2.data_model.simulation")
+        tsk_mod = types.ModuleType("tau2.data_model.tasks")
+
+        class _StubModel(BaseModel):
+            pass
+
+        msg_mod.Message = _StubModel
+        sim_mod.RewardInfo = _StubModel
+        sim_mod.TerminationReason = types.SimpleNamespace(
+            INFRASTRUCTURE_ERROR=types.SimpleNamespace(value="infrastructure_error")
+        )
+        tsk_mod.Task = _StubModel
+        met_mod = types.ModuleType("tau2.metrics")
+        am_mod = types.ModuleType("tau2.metrics.agent_metrics")
+        am_mod.is_successful = lambda r: bool(r)
+        am_mod.pass_hat_k = lambda *a, **kw: 0.0
+        tau2_mod.utils = types.SimpleNamespace(llm_utils=llm_mod)
+        for mname, mod in (
+            ("tau2", tau2_mod),
+            ("tau2.registry", reg_mod),
+            ("tau2.utils", ut_mod),
+            ("tau2.utils.llm_utils", llm_mod),
+            ("tau2.data_model", dm_mod),
+            ("tau2.data_model.message", msg_mod),
+            ("tau2.data_model.simulation", sim_mod),
+            ("tau2.data_model.tasks", tsk_mod),
+            ("tau2.metrics", met_mod),
+            ("tau2.metrics.agent_metrics", am_mod),
+        ):
+            monkeypatch.setitem(sys.modules, mname, mod)
+    if "loguru" not in sys.modules:
+        loguru_mod = types.ModuleType("loguru")
+        loguru_mod.logger = types.SimpleNamespace(
+            remove=lambda *a, **kw: None,
+            add=lambda *a, **kw: None,
+            info=lambda *a, **kw: None,
+            warning=lambda *a, **kw: None,
+            error=lambda *a, **kw: None,
+        )
+        monkeypatch.setitem(sys.modules, "loguru", loguru_mod)
+
+    from examples.tau2 import ppo_data, task_pack, train
+    from examples.tau2.utils import Tau2PPOConfig
+
+    from areal.api.cli_args import load_expr_config
+
+    monkeypatch.setenv("TAU2_RUN_ROOT", str(tmp_path / "tau2-vapo"))
+    monkeypatch.setenv("TAU2_TRIAL_NAME", "retail-vapo-3user-w30")
+    monkeypatch.delenv("TAU2_ACTOR_PATH", raising=False)
+    monkeypatch.delenv("TAU2_CRITIC_PATH", raising=False)
+
+    cfg, _ = load_expr_config(
+        [
+            "--config",
+            str(REPO_ROOT / "examples/tau2/config_tau2_vapo.yaml"),
+            "domains=[retail]",
+            "eval_domains=[airline,retail]",
+            "econfig.domain=mixed",
+            "offline_eval_only=true",
+            "cluster.n_gpus_per_node=4",
+            "rollout.backend=sglang:d1p1t1",
+            "actor.backend=fsdp:d3p1t1",
+        ],
+        Tau2PPOConfig,
+    )
+    assert train.validate_tau2_recipe(cfg) == ("retail",)
+    assert cfg.algorithm == "vapo"
+    assert (
+        cfg.actor.gae_lambda == "areal.trainer.ppo.lambda_fn.vapo_length_adaptive_gae"
+    )
+    assert dict(cfg.actor.gae_lambda_kwargs) == {"alpha": 0.05}
+    assert cfg.actor.critic_gae_lambda == 1.0
+    assert (cfg.actor.eps_clip, cfg.actor.eps_clip_higher) == (0.2, 0.28)
+    assert (cfg.actor.adv_norm.mean_level, cfg.actor.adv_norm.std_level) == (
+        "batch",
+        "batch",
+    )
+
+    # Negative guards: verify checks actually fail when VAPO invariants are broken.
+    for bad_ovr, err_pat in (
+        ("critic_user_memory=true", "require PPO"),
+        ("critic_user_scenario=true", "requires PPO"),
+        ("user_loss_agg_mode=turn_sqrt", "require PPO"),
+        ("actor.user_adv_norm=true", "require PPO"),
+    ):
+        with pytest.raises(ValueError, match=err_pat):
+            load_expr_config(
+                [
+                    "--config",
+                    str(REPO_ROOT / "examples/tau2/config_tau2_vapo.yaml"),
+                    bad_ovr,
+                ],
+                Tau2PPOConfig,
+            )
+
+    broken = copy.deepcopy(cfg)
+    broken.actor.eps_clip_higher = 0.2
+    with pytest.raises(ValueError, match="VAPO requires"):
+        train.validate_tau2_recipe(broken)
+
+    # Seed alignment check (Stage B seed=42 matches multi-user PPO seed=42; Stage A seed=10042 differs):
+    fake_pack = tmp_path / "retail-pack"
+    fake_pack.mkdir()
+    monkeypatch.setattr(task_pack, "domains", lambda p: ["retail"])
+    monkeypatch.setattr(
+        task_pack,
+        "_task_pack_rows",
+        lambda pack, domains, provenance, seed: [
+            {"domain": "retail", "task_id": f"p-{i}", "task_pack": pack}
+            for i in range(40)
+        ],
+    )
+    monkeypatch.setattr(
+        train,
+        "get_tau2_dataset",
+        lambda **kw: Dataset.from_list(
+            [
+                {
+                    "domain": "retail",
+                    "task_id": f"off-{i}",
+                    "split": "train",
+                    "source_id": f"tau2:retail:off-{i}",
+                }
+                for i in range(10)
+            ]
+        ),
+    )
+    ppo_cfg, _ = load_expr_config(
+        [
+            "--config",
+            str(REPO_ROOT / "examples/tau2/config_multi_user_ppo.yaml"),
+            "domains=[retail]",
+            "eval_domains=[airline,retail]",
+            "econfig.domain=mixed",
+        ],
+        Tau2PPOConfig,
+    )
+    ppo_cfg.train_task_packs = [str(fake_pack)]
+    cfg.train_task_packs = [str(fake_pack)]
+    warm_cfg = copy.deepcopy(cfg)
+    warm_cfg.seed = 10042
+
+    ids_ppo = [
+        r["source_id"]
+        for r in ppo_data.build_ppo_train_dataset(
+            ppo_cfg,
+            {"domain": ("retail",), "provenance": {}, "variant": "fixed", "seed": 42},
+        )
+    ]
+    ids_vapo_b = [
+        r["source_id"]
+        for r in ppo_data.build_ppo_train_dataset(
+            cfg,
+            {"domain": ("retail",), "provenance": {}, "variant": "fixed", "seed": 42},
+        )
+    ]
+    ids_vapo_a = [
+        r["source_id"]
+        for r in ppo_data.build_ppo_train_dataset(
+            warm_cfg,
+            {
+                "domain": ("retail",),
+                "provenance": {},
+                "variant": "fixed",
+                "seed": 10042,
+            },
+        )
+    ]
+    assert ids_vapo_b == ids_ppo
+    assert ids_vapo_a != ids_vapo_b
+
+    # Replay Stage-A and Stage-B argv emitted by `run_tau2_vapo.sh`:
+    printer = _argv_printer(tmp_path)
+    argv_dump = tmp_path / "vapo_argv.jsonl"
+    art_root = tmp_path / "ppo-runs"
+    fake_warm_critic = (
+        art_root
+        / "user-aware-ppo"
+        / "warmup-vapo-3user-retail-s30"
+        / "checkpoints/root/tau2-multi-user-ppo/w/critic/epoch5epochstep4globalstep29"
+    )
+    fake_warm_critic.mkdir(parents=True)
+
+    for preset in ("warmup_3user", "3user_ensemble"):
+        subprocess.run(
+            [
+                "bash",
+                str(REPO_ROOT / "scripts/tau2/run_tau2_vapo.sh"),
+                preset,
+                "retail",
+                "formal",
+                "--check-config",
+            ],
+            cwd=REPO_ROOT,
+            env={
+                **os.environ,
+                "AREAL_PYTHON": str(printer),
+                "ARGV_DUMP": str(argv_dump),
+                "TAU2_PPO_ARTIFACT_ROOT": str(art_root),
+                "TAU2_AREAL_PACK": str(fake_pack),
+            },
+            check=True,
+        )
+
+    calls = [
+        json.loads(ln) for ln in argv_dump.read_text(encoding="utf-8").splitlines()
+    ]
+    assert len(calls) == 2
+    stage_a_argv, stage_b_argv = calls
+    assert "seed=10042" in stage_a_argv
+    assert "total_train_epochs=6" in stage_a_argv
+    assert "total_train_steps=30" in stage_a_argv
+    assert "num_critic_only_steps=30" in stage_a_argv
+    assert "critic_head_bias_init=0.39" in stage_a_argv
+    assert "domains=[retail]" in stage_a_argv
+
+    assert "seed=42" in stage_b_argv
+    assert "total_train_epochs=24" in stage_b_argv
+    assert "num_critic_only_steps=0" in stage_b_argv
+    assert f"critic.path={fake_warm_critic}" in stage_b_argv
+    assert "saver.freq_steps=20" in stage_b_argv

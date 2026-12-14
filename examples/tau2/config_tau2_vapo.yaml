@@ -1,0 +1,51 @@
+# τ²-Bench 6-GPU H200 VAPO + Ensemble Users Baseline Configuration (arXiv:2504.05118).
+#
+# Standalone VAPO baseline kept strictly isolated from UA-PPO / PPO presets.
+# Inherits the 3-user heterogeneous local simulator pool (qwen3-4b, qwen35-4b, qwen38-27b),
+# 32K context / 4K response budget, 128 episodes/step (n_samples=1), FFD packing,
+# lr=1e-6/1e-5, and W&B/logging layout from config_multi_user_ppo.yaml.
+#
+# Core VAPO RL mechanisms enabled (matching AReaL's official VAPO recipe & ColBench VAPO):
+#   1. Value-Pretraining (Stage A): 30 pure blind-Critic steps (`num_critic_only_steps=30`,
+#      6 complete epochs on Retail) using distinct randomized `WARMUP_SEED=10042` before
+#      Stage B (`MAIN_SEED=42`, 24 complete epochs = 120 steps on Retail).
+#   2. Decoupled-GAE: `actor.critic_gae_lambda=1.0` for unbiased Critic targets,
+#      decoupled from Actor's Length-Adaptive GAE.
+#   3. Length-Adaptive GAE: `actor.gae_lambda=areal.trainer.ppo.lambda_fn.vapo_length_adaptive_gae`
+#      with `alpha=0.05` (`lambda_actor(L_i) = max(0, 1 - 1 / (0.05 * L_i))`).
+#   4. Clip-Higher & Token-Mean Loss: `eps_clip=0.2, eps_clip_higher=0.28`,
+#      `loss_reduction=token_mean`, batch-whitened `adv_norm`, `kl_ctl=0.0`.
+defaults:
+  - config_multi_user_ppo
+  - _self_
+
+algorithm: vapo
+experiment_name: tau2-multi-user-ppo
+
+critic_user_memory: false
+critic_user_scenario: false
+user_loss_agg_mode: none
+user_seq_min_tokens: 0
+user_memory_init_path: null
+
+actor:
+  user_adv_norm: false
+  eps_clip: 0.2
+  eps_clip_higher: 0.28
+  loss_reduction: token_mean
+  discount: 1.0
+  gae_timestep_unit: token
+  gae_lambda: areal.trainer.ppo.lambda_fn.vapo_length_adaptive_gae
+  gae_lambda_kwargs:
+    alpha: 0.05
+  critic_gae_lambda: 1.0
+  adv_norm:
+    mean_level: batch
+    std_level: batch
+    mean_leave1out: false
+    std_unbiased: true
+    eps: 1.0e-8
+
+stats_logger:
+  wandb:
+    tags: [tau2, vapo, qwen3-4b-instruct, multi-user-vapo]

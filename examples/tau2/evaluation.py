@@ -147,7 +147,7 @@ class Tau2AsyncEvalTrainer(Tau2ApiStatsMixin, AsyncEvalPPOTrainer):
     # The PPO recipe evaluates every global step interval, including warmup.
     @property
     def _evaluate_during_critic_warmup(self):
-        return self.config.algorithm == "ppo"
+        return self.config.algorithm in ("ppo", "vapo")
 
     @classmethod
     def validate_config(cls, config):

@@ -550,3 +550,206 @@ def test_ppo_user_memory_missing_weight_raises():
     )
     with pytest.raises(RuntimeError, match="requires user_aware_weight"):
         Tau2PPOTrainer._process_rollout_batch(trainer, [{"input_ids": None}])
+
+
+def test_tau2_vapo_standalone_contract_seed_isolation_and_6gpu_rjob_dryrun(
+    monkeypatch, tmp_path
+):
+    """Verify standalone τ² VAPO config, negative contract guards, Stage-A (seed=10042)
+    vs Stage-B (seed=42) Retail schedule alignment, and 6-GPU non-privileged RJob dry-run."""
+    import os
+    import subprocess
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parents[1]
+    monkeypatch.setenv("TAU2_RUN_ROOT", str(tmp_path / "vapo-run"))
+    monkeypatch.setenv("TAU2_TRIAL_NAME", "retail-vapo-3user-w30")
+    monkeypatch.delenv("TAU2_ACTOR_PATH", raising=False)
+    monkeypatch.delenv("TAU2_CRITIC_PATH", raising=False)
+
+    cfg, _ = load_expr_config(
+        [
+            "--config",
+            str(repo_root / "examples/tau2/config_tau2_vapo.yaml"),
+            "domains=[retail]",
+            "eval_domains=[airline,retail]",
+            "econfig.domain=mixed",
+            "offline_eval_only=true",
+            "cluster.n_gpus_per_node=4",
+            "rollout.backend=sglang:d1p1t1",
+            "actor.backend=fsdp:d3p1t1",
+        ],
+        Tau2PPOConfig,
+    )
+    assert train.validate_tau2_recipe(cfg) == ("retail",)
+    Tau2AsyncEvalTrainer.validate_config(cfg)
+    assert cfg.algorithm == "vapo"
+    assert cfg.critic is not None and cfg.critic.is_critic
+    assert (
+        cfg.actor.gae_lambda == "areal.trainer.ppo.lambda_fn.vapo_length_adaptive_gae"
+    )
+    assert dict(cfg.actor.gae_lambda_kwargs) == {"alpha": 0.05}
+    assert cfg.actor.critic_gae_lambda == 1.0
+    assert cfg.actor.eps_clip == 0.2
+    assert cfg.actor.eps_clip_higher == 0.28
+    assert cfg.actor.loss_reduction == "token_mean"
+    assert cfg.actor.adv_norm is not None
+    assert (cfg.actor.adv_norm.mean_level, cfg.actor.adv_norm.std_level) == (
+        "batch",
+        "batch",
+    )
+    assert len(cfg.econfig.user_pool) == 3
+    assert cfg.critic_user_memory is False
+    assert cfg.critic_user_scenario is False
+    assert cfg.user_loss_agg_mode == "none"
+    assert cfg.actor.user_adv_norm is False
+    assert cfg.enable_offload is False
+    assert cfg.actor.per_episode_microbatching is False
+    assert cfg.critic.per_episode_microbatching is False
+
+    # Negative guards: UA-PPO privileges and non-VAPO GAE/clip/adv_norm MUST fail.
+    for bad_ovr, err_pat in (
+        ("critic_user_memory=true", "require PPO"),
+        ("critic_user_scenario=true", "requires PPO"),
+        ("user_loss_agg_mode=turn_sqrt", "require PPO"),
+        ("actor.user_adv_norm=true", "require PPO"),
+        ("user_reliability_weight=true", "requires PPO"),
+        ("train_user_boundary_values=true", "require ppo or sao"),
+    ):
+        with pytest.raises(ValueError, match=err_pat):
+            load_expr_config(
+                [
+                    "--config",
+                    str(repo_root / "examples/tau2/config_tau2_vapo.yaml"),
+                    bad_ovr,
+                ],
+                Tau2PPOConfig,
+            )
+
+    for field_path, bad_val in (
+        ("actor.eps_clip_higher", 0.2),
+        ("actor.gae_lambda", 1.0),
+        ("actor.critic_gae_lambda", 0.95),
+        ("actor.adv_norm.mean_level", None),
+    ):
+        broken = deepcopy(cfg)
+        obj = broken
+        *parents, name = field_path.split(".")
+        for part in parents:
+            obj = getattr(obj, part)
+        setattr(obj, name, bad_val)
+        with pytest.raises(ValueError):
+            train.validate_tau2_recipe(broken)
+
+    # Verify Stage-B VAPO (seed=42) Retail schedule matches multi-user PPO (seed=42) 1-to-1,
+    # while Stage-A warmup (seed=10042) produces a distinct shuffled task order:
+    fake_pack = tmp_path / "retail-pack"
+    fake_pack.mkdir()
+    monkeypatch.setattr(task_pack, "domains", lambda p: ["retail"])
+    monkeypatch.setattr(
+        task_pack,
+        "_task_pack_rows",
+        lambda pack, domains, provenance, seed: [
+            {"domain": "retail", "task_id": f"p-{i}", "task_pack": pack}
+            for i in range(40)
+        ],
+    )
+    monkeypatch.setattr(
+        train,
+        "get_tau2_dataset",
+        lambda **kw: Dataset.from_list(
+            [
+                {
+                    "domain": "retail",
+                    "task_id": f"off-{i}",
+                    "split": "train",
+                    "source_id": f"tau2:retail:off-{i}",
+                }
+                for i in range(10)
+            ]
+        ),
+    )
+
+    ppo_cfg, _ = load_expr_config(
+        [
+            "--config",
+            str(repo_root / "examples/tau2/config_multi_user_ppo.yaml"),
+            "domains=[retail]",
+            "eval_domains=[airline,retail]",
+            "econfig.domain=mixed",
+        ],
+        Tau2PPOConfig,
+    )
+    ppo_cfg.train_task_packs = [str(fake_pack)]
+    cfg.train_task_packs = [str(fake_pack)]
+    warm_cfg = deepcopy(cfg)
+    warm_cfg.seed = 10042
+
+    ds_ppo = ppo_data.build_ppo_train_dataset(
+        ppo_cfg,
+        {"domain": ("retail",), "provenance": {}, "variant": "fixed", "seed": 42},
+    )
+    ds_vapo_b = ppo_data.build_ppo_train_dataset(
+        cfg, {"domain": ("retail",), "provenance": {}, "variant": "fixed", "seed": 42}
+    )
+    ds_vapo_a = ppo_data.build_ppo_train_dataset(
+        warm_cfg,
+        {"domain": ("retail",), "provenance": {}, "variant": "fixed", "seed": 10042},
+    )
+    ids_ppo = [r["source_id"] for r in ds_ppo]
+    ids_vapo_b = [r["source_id"] for r in ds_vapo_b]
+    ids_vapo_a = [r["source_id"] for r in ds_vapo_a]
+    assert ids_vapo_b == ids_ppo
+    assert ids_vapo_a != ids_vapo_b
+
+    # Same-seed rejection in standalone launcher & submitter:
+    same_seed = subprocess.run(
+        [
+            "bash",
+            str(repo_root / "scripts/tau2/submit_tau2_vapo_6gpu_rjob.sh"),
+            "--domain",
+            "retail",
+            "--warmup-seed",
+            "42",
+            "--seed",
+            "42",
+            "--dry-run",
+        ],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+    )
+    assert same_seed.returncode == 2
+    assert "must differ from --seed" in same_seed.stderr
+
+    # End-to-end 6-GPU non-privileged RJob dry-run pinned to 0111 at P=2:
+    dry = subprocess.run(
+        [
+            "bash",
+            str(repo_root / "scripts/tau2/submit_tau2_vapo_6gpu_rjob.sh"),
+            "--domain",
+            "retail",
+            "--arm",
+            "3user_ensemble",
+            "--node-tag",
+            "0111",
+            "--priority",
+            "2",
+            "--dry-run",
+        ],
+        cwd=str(repo_root),
+        env={**os.environ},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "warmup-vapo-3user-retail-s30" in dry.stdout
+    assert "retail-vapo-3user-w30" in dry.stdout
+    assert "steps=30, warmup_seed=10042, bias_init=0.39" in dry.stdout
+    assert "epochs=24, steps=120, main_seed=42, ckpt_every=20" in dry.stdout
+    assert "--gpu 6" in dry.stdout
+    assert "--priority 2" in dry.stdout
+    assert (
+        "--positive-tags node/gpu-lg-cmc-h-h200-0111.host.h.pjlab.org.cn" in dry.stdout
+    )
+    assert "--privileged" not in dry.stdout

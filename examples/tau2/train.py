@@ -298,6 +298,8 @@ def validate_tau2_recipe(
             )
     elif config.algorithm == "ppo":
         validate_ppo_contract(config, evaluation=evaluation)
+    elif config.algorithm == "vapo":
+        validate_vapo_contract(config, evaluation=evaluation)
     elif config.critic is not None or actor.use_direct_dis_loss:
         raise ValueError("Non-SAO paths must not silently enable the SAO critic/DIS")
     if config.algorithm == "grpo":
@@ -341,6 +343,7 @@ def validate_tau2_recipe(
 
 
 SAO_ACTOR_LAMBDA = "areal.trainer.ppo.lambda_fn.sao_length_adaptive_gae"
+VAPO_ACTOR_LAMBDA = "areal.trainer.ppo.lambda_fn.vapo_length_adaptive_gae"
 
 
 def _ppo_actor_lambda_allowed(actor) -> bool:
@@ -476,6 +479,137 @@ def validate_ppo_contract(config: Tau2PPOConfig, *, evaluation: bool = False) ->
         )
 
 
+def validate_vapo_contract(config: Tau2PPOConfig, *, evaluation: bool = False) -> None:
+    """Standalone VAPO baseline contract (arXiv:2504.05118) isolated from UA-PPO."""
+    actor, critic = config.actor, config.critic
+    if not evaluation and (
+        actor.path
+        != "Qwen/Qwen3-4B-Instruct-2507@cdbee75f17c01a7cc42f958dc650907174af0554"
+    ):
+        raise ValueError(
+            "This VAPO recipe requires the pinned Qwen3-4B-Instruct-2507 actor"
+        )
+    if critic is None or not critic.is_critic:
+        raise ValueError("VAPO requires a learned scalar critic")
+    gae_kwargs = dict(actor.gae_lambda_kwargs or {})
+    alpha_val = gae_kwargs.get("alpha")
+    has_valid_alpha = (
+        set(gae_kwargs.keys()) == {"alpha"}
+        and not isinstance(alpha_val, bool)
+        and isinstance(alpha_val, int | float)
+        and math.isclose(float(alpha_val), 0.05, rel_tol=0.0, abs_tol=1e-9)
+    )
+    if not (
+        not actor.use_direct_dis_loss
+        and not actor.use_sapo_loss
+        and not actor.use_cispo_loss
+        and actor.eps_clip == 0.2
+        and actor.eps_clip_higher == 0.28
+        and actor.loss_reduction == "token_mean"
+        and actor.c_clip is None
+        and actor.m2_threshold is None
+        and actor.discount == 1.0
+        and actor.gae_timestep_unit == "token"
+        and actor.gae_lambda == VAPO_ACTOR_LAMBDA
+        and has_valid_alpha
+        and actor.critic_gae_lambda == 1.0
+        and actor.reward_scaling == 1.0
+        and actor.reward_bias == 0.0
+        and actor.reward_norm is None
+        and not actor.overlong_reward_penalty
+        and not config.gconfig.reward_normalization
+        and config.critic_updates_before_actor == 0
+        and not config.critic_user_memory
+        and not config.critic_user_scenario
+        and config.user_loss_agg_mode == "none"
+        and not actor.user_adv_norm
+        and config.user_memory_init_path is None
+        and not critic.freeze_critic_attention
+        and not critic.use_lora
+        and not critic.init_from_scratch
+        and critic.eps_clip == 0.5
+        and not critic.mask_no_eos_with_zero
+        and config.ref is None
+        and config.teacher is None
+        and actor.kl_ctl == 0
+    ):
+        raise ValueError(
+            "VAPO requires eps_clip=0.2, eps_clip_higher=0.28, token_mean loss, "
+            "gamma=1.0, vapo_length_adaptive_gae(alpha=0.05), critic_gae_lambda=1.0, "
+            "critic value clip=0.5, and zero UA-PPO extensions/KL/ref"
+        )
+    normalization = actor.adv_norm
+    if normalization is None or (
+        normalization.mean_level,
+        normalization.std_level,
+        normalization.mean_leave1out,
+        normalization.std_unbiased,
+        normalization.eps,
+    ) != ("batch", "batch", False, True, 1e-8):
+        raise ValueError(
+            "VAPO requires batch-whitened action-token advantage normalization "
+            "(mean_level='batch', std_level='batch')"
+        )
+    if critic.path == actor.path:
+        from scripts.tau2.train_critic_head import validate_head_config
+
+        validate_head_config(config)
+    if config.critic_head_lr is not None:
+        raise ValueError(
+            "VAPO uses the same learning rate for critic head and backbone"
+        )
+    rejection = actor.rejection_sampling
+    if not (
+        actor.use_decoupled_loss
+        and actor.recompute_logprob
+        and actor.prox_logp_method == "recompute"
+        and actor.importance_sampling_level == "token"
+        and config.rollout.max_head_offpolicyness == 2
+        and rejection is not None
+        and (
+            rejection.level,
+            rejection.action,
+            rejection.metric,
+            rejection.upper,
+            rejection.lower,
+        )
+        == ("token", "mask", "ratio", 5.0, None)
+    ):
+        raise ValueError(
+            "Async VAPO requires recomputed decoupled loss, token ratio mask >5 and staleness=2"
+        )
+    if config.rollout.agent.tool_call_parser not in (
+        "qwen",
+        "qwen25",
+    ) or config.evaluation_rollout.agent.tool_call_parser not in ("qwen", "qwen25"):
+        raise ValueError(
+            "Qwen3 Instruct VAPO requires qwen (or legacy qwen25) tool parser"
+        )
+    if not (
+        config.econfig.benchmark_variant == "fixed"
+        and config.experiment_mode in ("formal", "qualification")
+        and config.valid_dataset is not None
+        and config.eval_gconfig.n_samples == 4
+        and config.eval_gconfig.temperature == 0
+        and (
+            config.offline_eval_only
+            or (
+                (
+                    not config.evaluator.eval_before_train
+                    or config.experiment_mode == "formal"
+                )
+                and config.evaluator.freq_steps is not None
+                and config.evaluator.freq_steps > 0
+                and config.evaluator.freq_epochs is None
+                and config.evaluator.freq_secs is None
+            )
+        )
+    ):
+        raise ValueError(
+            "VAPO requires fixed test, 4 repeats at temperature 0, positive step cadence, and eval_before_train only in formal"
+        )
+
+
 def resolve_actor_snapshot(config: Tau2PPOConfig) -> str:
     """Bind every actor/tokenizer consumer to one immutable HF snapshot."""
 
@@ -490,7 +624,7 @@ def resolve_actor_snapshot(config: Tau2PPOConfig) -> str:
     if config.ref is not None and config.ref.path == source:
         config.ref.path = snapshot
     if config.critic is not None and (
-        config.algorithm == "ppo" or bool(config.train_task_packs)
+        config.algorithm in ("ppo", "vapo") or bool(config.train_task_packs)
     ):
         config.critic.path = (
             snapshot
@@ -599,7 +733,7 @@ def main(
     )
     if _dataset_split(config.train_dataset, "train") != "train":
         raise ValueError("Gradient training must use official train tasks")
-    matched_pool = config.algorithm == "ppo" or bool(config.train_task_packs)
+    matched_pool = config.algorithm in ("ppo", "vapo") or bool(config.train_task_packs)
     if matched_pool:
         from examples.tau2.ppo_data import build_ppo_train_dataset
 
@@ -703,21 +837,22 @@ def main(
         Tau2SyncTrainer,
     )
 
-    use_native_async_eval = config.algorithm in ("grpo", "ppo") or (
+    use_native_async_eval = config.algorithm in ("grpo", "ppo", "vapo") or (
         config.algorithm == "sao"
         and config.experiment_mode != "qualification"
         and valid_dataset is not None
     )
     trainer_cls = (
         Tau2PPOTrainer
-        if config.algorithm == "ppo" or (matched_pool and config.algorithm == "sao")
+        if config.algorithm in ("ppo", "vapo")
+        or (matched_pool and config.algorithm == "sao")
         else Tau2AsyncEvalTrainer
         if use_native_async_eval
         else Tau2SyncTrainer
     )
     trainer_cls.validate_config(config)
     if options.check_config:
-        if config.algorithm == "ppo":
+        if config.algorithm in ("ppo", "vapo"):
             from examples.tau2.ppo_data import ppo_config_summary
 
             logger.info(

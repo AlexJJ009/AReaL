@@ -371,8 +371,10 @@ class Tau2PPOConfig(AsyncEvalPPOConfig):
     def __post_init__(self) -> None:
         super().__post_init__()
         self.validate_user_td_split()
-        if self.algorithm not in ("grpo", "sao", "critic", "ppo"):
+        if self.algorithm not in ("grpo", "sao", "critic", "ppo", "vapo"):
             raise ValueError(f"Unsupported τ² algorithm: {self.algorithm}")
+        if self.algorithm == "vapo" and self.critic is None:
+            raise ValueError("VAPO requires a learned scalar critic")
         if (
             isinstance(self.samples_per_task_per_epoch, bool)
             or not isinstance(self.samples_per_task_per_epoch, int)
