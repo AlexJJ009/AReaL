@@ -1005,24 +1005,21 @@ def test_tau2_launchers_use_repo_serve_local_users_and_numeric_gpu_precheck(
             ],
             env,
         ),
+        # Covers the dual-domain arm that the deleted legacy mixed launcher
+        # under scripts/tau2/ used to own.
         (
             [
                 "bash",
-                str(REPO_ROOT / "scripts/tau2/submit_uacritic_6gpu_0111_rjob.sh"),
+                str(REPO_ROOT / "scripts/train/submit_tau2_train.sh"),
+                "--domain",
+                "mixed",
+                "--arm",
+                "uacritic_emalen",
+                "--node-tag",
+                "node/gpu-lg-cmc-h-h200-0111.host.h.pjlab.org.cn",
                 "--dry-run",
             ],
             env,
-        ),
-        (
-            [
-                "bash",
-                str(REPO_ROOT / "scripts/tau2/submit_mixed_6gpu_rjob.sh"),
-                "--dry-run",
-            ],
-            dict(
-                env,
-                NODE_TAG="node/gpu-lg-cmc-h-h200-0111.host.h.pjlab.org.cn",
-            ),
         ),
     ]
     for cmd, run_env in cases:

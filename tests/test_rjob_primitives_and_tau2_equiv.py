@@ -140,17 +140,12 @@ def replay_train_argv(
     warmup_arm: str,
     arm_name: str,
     warm_ready: bool,
-    stop_after_warmup: bool = False,
 ) -> list[list[str]]:
     """Execute the pod program's arm `case` block and return captured train argv.
 
     `warm_ready=True` plants the shared-warmup artifacts so the warmup stage is
     skipped and the RL arm itself runs; `False` leaves them absent so a
     `warmup`-flavoured arm runs its own critic warmup.
-
-    `stop_after_warmup=True` tolerates the non-zero exit a launcher without a
-    warmup-only mode takes when it looks for the critic checkpoint the stubbed
-    trainer never wrote; the warmup argv is still captured.
     """
     workspace = tmp_path / "workspace"
     study_root = workspace / "ppo-runs" / "user-aware-ppo"
@@ -203,10 +198,9 @@ def replay_train_argv(
         text=True,
         check=False,
     )
-    if not stop_after_warmup:
-        assert res.returncode == 0, (
-            f"replay of {arm_name} failed:\n{res.stderr[-2000:]}\n{res.stdout[-2000:]}"
-        )
+    assert res.returncode == 0, (
+        f"replay of {arm_name} failed:\n{res.stderr[-2000:]}\n{res.stdout[-2000:]}"
+    )
     return [
         json.loads(line)
         for line in argv_dump.read_text(encoding="utf-8").splitlines()
@@ -550,28 +544,15 @@ def test_submit_tau2_train_checkpoint_every_flows_into_save_cadence(tmp_path: Pa
 
 
 # --------------------------------------------------------------------------- #
-# Tests: equivalence against the legacy entrypoints they replace
+# The no-op overrides the unified entrypoint states explicitly
 #
-# These comparisons are only meaningful while the legacy scripts exist. They are
-# the evidence for deleting `scripts/tau2/submit_mixed_6gpu_rjob.sh`,
-# `scripts/tau2/submit_uacritic_6gpu_0111_rjob.sh` and
-# `scripts/tau2/run_uacritic_user_seq_suite.sh`; the golden pin above is what
-# survives the deletion.
+# `submit_tau2_train.sh` spells out four settings that the deleted legacy
+# launchers left to the config file. Commit 2 proved, against those launchers
+# while they still existed, that the unified override vector differs from the
+# legacy one by exactly this set. The set is pinned against the merged Hydra
+# defaults below so the argument keeps being checkable after the deletion.
 # --------------------------------------------------------------------------- #
 
-LEGACY_MIXED = REPO_ROOT / "scripts/tau2/submit_mixed_6gpu_rjob.sh"
-LEGACY_SUITE = REPO_ROOT / "scripts/tau2/run_uacritic_user_seq_suite.sh"
-
-legacy_mixed_present = pytest.mark.skipif(
-    not LEGACY_MIXED.is_file(), reason="legacy mixed launcher already deleted"
-)
-legacy_suite_present = pytest.mark.skipif(
-    not LEGACY_SUITE.is_file(), reason="legacy retail arm suite already deleted"
-)
-
-# Overrides the unified entrypoint states explicitly which the legacy launchers
-# left to the config file. Verified equal to the merged YAML defaults of
-# examples/tau2/config_multi_user_ppo.yaml (<- config_user_aware_ppo.yaml).
 YAML_DEFAULT_NOOPS = frozenset(
     {
         "actor.adv_norm.mean_level=null",
@@ -582,211 +563,11 @@ YAML_DEFAULT_NOOPS = frozenset(
 )
 
 
-@legacy_mixed_present
-@pytest.mark.parametrize(
-    ("legacy_arm_kind", "unified_arm"),
-    [
-        ("uacritic_emalen", "uacritic_emalen"),
-        ("uacritic_userseq128", "uacritic_userseq128"),
-        ("uacritic_bal", "uacritic_bal"),
-        ("base_1user_27b_whiten", "base_1user_27b_whiten"),
-        ("base_3user_whiten", "base_3user_whiten"),
-    ],
-)
-def test_unified_mixed_arm_matches_legacy_submit_mixed(
-    tmp_path: Path, legacy_arm_kind: str, unified_arm: str
-):
-    """`--domain mixed` reproduces submit_mixed_6gpu_rjob.sh arm for arm."""
-    legacy_pod = capture_pod_cmd(
-        tmp_path / "legacy",
-        "scripts/tau2/submit_mixed_6gpu_rjob.sh",
-        "--dry-run",
-        ARM_KIND=legacy_arm_kind,
-        NODE_TAG=NODE_TAG,
-    )
-    legacy_argvs = replay_train_argv(
-        tmp_path / "legacy",
-        legacy_pod,
-        warmup_arm="mixed-warmup-uacritic-3user-s30",
-        arm_name=legacy_arm_kind,
-        warm_ready=True,
-    )
-    legacy_config, legacy_overrides = normalize(legacy_argvs[0])
-
-    unified_config, unified_overrides = resolve_tau2_argv(
-        tmp_path / "unified", "mixed", unified_arm
-    )
-
-    assert unified_config == legacy_config
-
-    # The legacy launcher saved every 10 steps; the unified default is 20 and is
-    # reachable with --checkpoint-every. Compare cadence-free, then pin cadence
-    # separately in test_submit_tau2_train_checkpoint_every_flows_into_save_cadence.
-    def _drop_cadence(tokens: tuple[str, ...]) -> set[str]:
-        return {
-            t
-            for t in tokens
-            if not t.startswith(
-                ("saver.freq_steps=", "recover.freq_steps=", "evaluator.freq_steps=")
-            )
-        }
-
-    legacy_set = _drop_cadence(legacy_overrides)
-    unified_set = _drop_cadence(unified_overrides)
-    assert unified_set - legacy_set <= YAML_DEFAULT_NOOPS, (
-        f"{unified_arm}: unified adds overrides beyond the documented YAML-default "
-        f"no-ops: {sorted(unified_set - legacy_set - YAML_DEFAULT_NOOPS)}"
-    )
-    assert legacy_set - unified_set == set(), (
-        f"{unified_arm}: unified drops legacy overrides: "
-        f"{sorted(legacy_set - unified_set)}"
-    )
-
-
-@legacy_mixed_present
-def test_unified_mixed_warmup_matches_legacy_submit_mixed(tmp_path: Path):
-    """The shared dual-domain critic warmup is identical on both entrypoints."""
-    legacy_pod = capture_pod_cmd(
-        tmp_path / "legacy",
-        "scripts/tau2/submit_mixed_6gpu_rjob.sh",
-        "--dry-run",
-        ARM_KIND="uacritic_emalen",
-        NODE_TAG=NODE_TAG,
-    )
-    legacy_argvs = replay_train_argv(
-        tmp_path / "legacy",
-        legacy_pod,
-        warmup_arm="mixed-warmup-uacritic-3user-s30",
-        arm_name="mixed-warmup-uacritic-3user-s30",
-        warm_ready=False,
-        stop_after_warmup=True,
-    )
-    assert len(legacy_argvs) == 1, "expected exactly the warmup invocation"
-    legacy_config, legacy_overrides = normalize(legacy_argvs[0])
-    unified_config, unified_overrides = resolve_tau2_argv(
-        tmp_path / "unified", "mixed", "warmup"
-    )
-    assert (unified_config, unified_overrides) == (legacy_config, legacy_overrides)
-
-
-@legacy_suite_present
-@pytest.mark.parametrize(
-    ("suite_stage", "unified_arm"),
-    [
-        ("warmup", "warmup"),
-        ("user_seq", "uacritic_userseq128"),
-        ("bal", "uacritic_bal"),
-        ("user_ema_len", "uacritic_emalen"),
-        ("turn_mean", "uacritic_turn_mean"),
-        ("turn_sqrt", "uacritic_turn_sqrt"),
-    ],
-)
-def test_unified_retail_arm_matches_legacy_arm_suite(
-    tmp_path: Path, suite_stage: str, unified_arm: str
-):
-    """`--domain retail --checkpoint-every 10` reproduces the legacy arm suite.
-
-    The suite is what `scripts/tau2/submit_uacritic_6gpu_0111_rjob.sh` invoked
-    (lines 168/181/195), so pinning the suite pins that launcher too.
-    """
-    workspace = tmp_path / "suite"
-    workspace.mkdir(parents=True, exist_ok=True)
-    warm_root = workspace / "ppo-runs/user-aware-ppo/warmup-uacritic-3user-retail-s30"
-    (
-        warm_root
-        / "checkpoints"
-        / "default"
-        / "critic"
-        / "epoch2epochstep3globalstep29"
-    ).mkdir(parents=True, exist_ok=True)
-    (warm_root / "user_memory_state.json").write_text("{}", encoding="utf-8")
-    argv_dump = workspace / "train_argv.jsonl"
-    argv_dump.write_text("", encoding="utf-8")
-    printer = _argv_printer(workspace)
-
-    suite_env = dict(
-        os.environ,
-        AREAL_PYTHON=str(printer),
-        ARGV_DUMP=str(argv_dump),
-        TAU2_PPO_ARTIFACT_ROOT=str(workspace / "ppo-runs"),
-        TAU2_AREAL_PACK=str(workspace / "pack"),
-        SAO_ARTIFACT_ROOT=str(workspace / "sao"),
-        HF_HUB_CACHE=str(workspace / "hf"),
-        TAU2_DATA_DIR=str(workspace / "data"),
-        TAU2_USER_ENV_FILE=str(workspace / "user-gateway.env"),
-        # submit_uacritic_6gpu_0111_rjob.sh TRAIN_COMMON_ENV (lines 118-130)
-        CUDA_DEVICE_ORDER="PCI_BUS_ID",
-        TAU2_TRAIN_GPUS="2,3,4,5",
-        TAU2_CHECKPOINT_KEEP="2",
-        TAU2_CHECKPOINT_KEEP_MODE="latest",
-        TAU2_ROLLOUT_DISABLE_RADIX_CACHE="false",
-        WARMUP_STEPS="30",
-    )
-    res = subprocess.run(
-        [
-            "bash",
-            str(LEGACY_SUITE),
-            suite_stage,
-            "formal",
-            # submit_uacritic_6gpu_0111_rjob.sh TRAIN_4GPU_OVRS (lines 131-136)
-            "offline_eval_only=true",
-            "cluster.n_gpus_per_node=4",
-            "rollout.backend=sglang:d1p1t1",
-            "actor.backend=fsdp:d3p1t1",
-            "--check-config",
-        ],
-        env=suite_env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert res.returncode == 0, f"suite {suite_stage} failed:\n{res.stderr[-2000:]}"
-    legacy_lines = [
-        line
-        for line in argv_dump.read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
-    assert len(legacy_lines) == 1
-    legacy_config, legacy_overrides = normalize(json.loads(legacy_lines[0]))
-
-    pod_cmd = capture_pod_cmd(
-        tmp_path / "unified",
-        "scripts/train/submit_tau2_train.sh",
-        "--domain",
-        "retail",
-        "--arm",
-        unified_arm,
-        "--checkpoint-every",
-        "10",
-        "--node-tag",
-        NODE_TAG,
-        "--dry-run",
-    )
-    unified_argvs = replay_train_argv(
-        tmp_path / "unified",
-        pod_cmd,
-        warmup_arm="warmup-uacritic-3user-retail-s30",
-        arm_name=unified_arm,
-        warm_ready=unified_arm != "warmup",
-    )
-    unified_config, unified_overrides = normalize(unified_argvs[0])
-
-    assert unified_config == legacy_config
-    extra = set(unified_overrides) - set(legacy_overrides)
-    missing = set(legacy_overrides) - set(unified_overrides)
-    assert extra <= YAML_DEFAULT_NOOPS, (
-        f"{suite_stage} -> {unified_arm}: unexpected overrides {sorted(extra - YAML_DEFAULT_NOOPS)}"
-    )
-    assert missing == set(), (
-        f"{suite_stage} -> {unified_arm}: dropped overrides {sorted(missing)}"
-    )
-
-
 def test_documented_yaml_default_noops_really_are_config_defaults():
     """The four 'no-op' overrides must equal the merged Hydra config defaults.
 
-    If a config edit changes any of them, the legacy-equivalence argument above
-    stops holding and this fails instead of quietly passing.
+    If a config edit changes any of them, the legacy-equivalence argument
+    recorded above stops holding and this fails instead of quietly passing.
     """
     omegaconf = pytest.importorskip("omegaconf")
     cfg_dir = REPO_ROOT / "examples/tau2"
