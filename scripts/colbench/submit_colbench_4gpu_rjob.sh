@@ -26,6 +26,10 @@
 # Default mode runs `rjob submit --dry-run True`; pass `--submit` only after user approval.
 set -euo pipefail
 
+REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source=../ailab/rjob_primitives.sh
+source "${REPO_ROOT}/scripts/ailab/rjob_primitives.sh"
+
 DO_SUBMIT=0
 TARGET_ARM="all"
 SUBMIT_3JOBS=0
@@ -69,6 +73,7 @@ fi
 
 PRIORITY="${PRIORITY:-2}"
 NODE_TAG="${NODE_TAG:-}"
+NUM_GPUS=4
 NUM_CPUS="${NUM_CPUS:-32}"
 MEM_MIB="${MEM_MIB:-393216}"
 PRIVILEGED="${PRIVILEGED:-0}"
@@ -353,28 +358,11 @@ JOB_NAME="${JOB_NAME:-${DEFAULT_JOB_NAME}}"
 
 POD_CMD=$(cat <<EOF
 set -euo pipefail
-ln -sfn /mnt/shared-storage-gpfs2/gpfs2-agent-sle/phai-labs /root/phai-data
-ln -sfn /root/phai-data/root-config/phai-dev /root/phai-dev
-mkdir -p /root/.local/share/uv
-ln -sfn /root/phai-data/lgx/.uv-python /root/.local/share/uv/python
-D=/root/phai-data/lgx
-REPO=\$D/Areal
-if [[ -f \$D/bin/lib.sh ]]; then source \$D/bin/lib.sh; fi
-unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy || true
-export LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu:\${LD_LIBRARY_PATH:-}
-export CUDA_DEVICE_ORDER=PCI_BUS_ID
-export AREAL_PORT_RANGE=10000:29999
-export PYTHONPATH=\$REPO
-export SGLANG_GATEWAY_PY=/root/phai-dev/bin/sglang-serve/gateway.py
-export SGLANG_API_KEY_FILE=/root/phai-dev/home/.config/phai-keys/sglang-gateway.key
-if [[ -f "\$SGLANG_API_KEY_FILE" ]]; then
-  export TAU2_LOCAL_USER_API_KEY="\$(tr -d '[:space:]' < "\$SGLANG_API_KEY_FILE")"
-fi
-cd \$REPO
+$(rjob_emit_pod_prologue --local-user-key)
 
 STACK="/root/phai-data/zjy/sglang-qwen38"
 EVAL_STATE_DIR="\$D/sglang-local-users/run/\$(hostname -s)/post-train-eval-\$\$"
-CLAIM_FILE="/dev/shm/colbench-gpu-claim-\$(hostname -s)-\$\$"
+$(rjob_emit_claim_file colbench)
 stop_post_eval_servers() {
   local _pids=()
   for port in 30091 30092 30093; do
@@ -402,77 +390,13 @@ cleanup_users() {
 }
 trap cleanup_users EXIT INT TERM
 
-if [[ "${PRIVILEGED}" -eq 0 ]]; then
-  echo "=== [Precheck] Verifying 4 Volcano-isolated container GPUs (<2048 MiB used) ==="
-  FREE_GPUS_CSV=""
-  for _g in \$(seq 1 13); do
-    _smi="\$(/usr/bin/nvidia-smi --query-gpu=index,uuid,memory.used,memory.total --format=csv,noheader,nounits 2>&1 || true)"
-    echo "[\$(date +%T)] nvidia-smi (\$_g/13):"
-    echo "\$_smi"
-    FREE_GPUS_CSV="\$(echo "\$_smi" | awk -F',' '{gsub(/ /,"",\$1); gsub(/ /,"",\$3); if(\$3+0 < 2048) printf "%s%s", (n++?",":""), \$1}')"
-    _nfree="\$(echo "\$FREE_GPUS_CSV" | awk -F',' '{print (\$0==""?0:NF)}')"
-    if (( _nfree >= 4 )); then
-      break
-    fi
-    if (( _g < 13 )); then
-      sleep 10
-    fi
-  done
-  if [[ -z "\$FREE_GPUS_CSV" ]]; then
-    echo "ERROR: Need 4 clean Volcano-assigned GPUs (<2048 MiB used)" >&2
-    exit 1
-  fi
-  IFS=',' read -r -a FREE_ARR <<< "\$FREE_GPUS_CSV"
-  if (( \${#FREE_ARR[@]} < 4 )); then
-    echo "ERROR: Only \${#FREE_ARR[@]} clean Volcano-assigned GPUs found (< 4 required)" >&2
-    exit 1
-  fi
-else
-  echo "=== [Precheck] Privileged atomic 4-GPU selection (<2048 MiB used & unclaimed) ==="
-  mkdir -p /dev/shm
-  FREE_GPUS_CSV=""
-  (
-    flock -x 8
-    for cf in /dev/shm/colbench-gpu-claim-*; do
-      [[ -f "\$cf" ]] || continue
-      age=\$(( \$(date +%s) - \$(stat -c %Y "\$cf" 2>/dev/null || echo 0) ))
-      if (( age > 900 )); then rm -f "\$cf" || true; fi
-    done
-    CLAIMED_CSV="\$(cat /dev/shm/colbench-gpu-claim-* 2>/dev/null | tr '\n' ',' || true)"
-    ALLOWED_UUIDS="\${NVIDIA_VISIBLE_DEVICES:-}"
-    for _g in \$(seq 1 13); do
-      _smi="\$(/usr/bin/nvidia-smi --query-gpu=index,uuid,memory.used,memory.total --format=csv,noheader,nounits 2>&1 || true)"
-      echo "[\$(date +%T)] nvidia-smi (\$_g/13):"
-      echo "\$_smi"
-      FREE_GPUS_CSV="\$(echo "\$_smi" | awk -F',' -v claimed=",\$CLAIMED_CSV," -v allowed=",\$ALLOWED_UUIDS," '{gsub(/ /,"",\$1); gsub(/ /,"",\$2); gsub(/ /,"",\$3); ok_uuid=(allowed==",," || allowed==",all," || index(allowed, ","\$2",")>0); if(ok_uuid && \$3+0 < 2048 && index(claimed, ","\$1",") == 0) printf "%s%s", (n++?",":""), \$1}')"
-      _nfree="\$(echo "\$FREE_GPUS_CSV" | awk -F',' '{print (\$0==""?0:NF)}')"
-      if (( _nfree >= 4 )); then
-        IFS=',' read -r -a _TMP_ARR <<< "\$FREE_GPUS_CSV"
-        printf '%s\n%s\n%s\n%s\n' "\${_TMP_ARR[0]}" "\${_TMP_ARR[1]}" "\${_TMP_ARR[2]}" "\${_TMP_ARR[3]}" > "\$CLAIM_FILE"
-        break
-      fi
-      if (( _g < 13 )); then
-        sleep 10
-      fi
-    done
-  ) 8>/dev/shm/.colbench-gpu-claim.lock
-  if [[ ! -s "\$CLAIM_FILE" ]]; then
-    echo "ERROR: Need 4 clean GPUs (<2048 MiB used & unclaimed)" >&2
-    exit 1
-  fi
-  mapfile -t FREE_ARR < "\$CLAIM_FILE"
-fi
+$(rjob_emit_gpu_select "${NUM_GPUS}" colbench "${PRIVILEGED}")
 export COLBENCH_USER_GPU="\${FREE_ARR[0]}"
 TRAIN_3_GPUS="\${FREE_ARR[1]},\${FREE_ARR[2]},\${FREE_ARR[3]}"
 echo "=== Selected 4 GPUs: gpu0_users_and_async_eval=\$COLBENCH_USER_GPU areal_3gpus=\$TRAIN_3_GPUS ==="
 
 echo "=== [Precheck] GPFS disk space ==="
 df -h /root/phai-data
-_avail_gib="\$(df -BG --output=avail /root/phai-data | tail -n 1 | tr -dc '0-9')"
-if [[ "\$_avail_gib" =~ ^[0-9]+$ ]] && (( _avail_gib < $MIN_FREE_GIB )); then
-  echo "ERROR: GPFS /root/phai-data only has \${_avail_gib} GiB free (< ${MIN_FREE_GIB} GiB required)." >&2
-  exit 1
-fi
 
 SEEN_USERS_RUNNING=0
 SEEN_USERS_MODE=""
@@ -534,24 +458,7 @@ stop_seen_users() {
 STUDY_ROOT="\$D/ppo-runs/colbench-user-aware-ppo"
 mkdir -p "\$STUDY_ROOT"
 
-wait_for_gpfs_headroom() {
-  local need_gib="\$1"
-  local waited=0 max_wait="$GPFS_WAIT_MAX_SEC"
-  while true; do
-    local avail="\$(df -BG --output=avail /root/phai-data | tail -n 1 | tr -dc '0-9')"
-    if [[ "\$avail" =~ ^[0-9]+$ ]] && (( avail >= need_gib )); then
-      echo "=== [GPFS headroom OK] \${avail} GiB free (>= \${need_gib} GiB) ==="
-      return 0
-    fi
-    if (( waited >= max_wait )); then
-      echo "ERROR: GPFS stayed below \${need_gib} GiB (\${avail} GiB) after \${max_wait}s; aborting before next arm to prevent disk full." >&2
-      return 1
-    fi
-    echo "[\$(date +%T)] Waiting for GDrive offload: GPFS \${avail} GiB < \${need_gib} GiB (waited \${waited}s/\${max_wait}s)..."
-    sleep 60
-    waited=\$(( waited + 60 ))
-  done
-}
+$(rjob_emit_gpfs_headroom_fn "$GPFS_WAIT_MAX_SEC" "GDrive offload")
 
 eval_and_prune_arm() {
   local arm_root="\$1"
@@ -982,40 +889,7 @@ echo "=== ColBench 4-GPU RJob ($JOB_NAME) finished cleanly ==="
 EOF
 )
 
-RJOB_ARGS=(
-  submit
-  --name "$JOB_NAME"
-  --namespace ailab-llmagent
-  --charged-group llmagent_sle_gpu
-  --private-machine group
-  --priority "$PRIORITY"
-  --gpu 4
-  --cpu "$NUM_CPUS"
-  --memory "$MEM_MIB"
-  -P 1
-  --enable-sshd
-  --share-host-shm True
-  --mount
-  gpfs://gpfs2/gpfs2-agent-sle/phai-labs:/mnt/shared-storage-gpfs2/gpfs2-agent-sle/phai-labs
-  gpfs://gpfs2/gpfs2-shared-public:/mnt/shared-storage-gpfs2/gpfs2-shared-public
-  --image registry.h.pjlab.org.cn/library/ml-base:22.04-pjlab
-)
-if [[ "$PRIVILEGED" -eq 1 ]]; then
-  RJOB_ARGS+=(--privileged true)
-fi
-if [[ -n "$NODE_TAG" ]]; then
-  RJOB_ARGS+=(--positive-tags "$NODE_TAG")
-fi
+rjob_build_submit_args \
+  "$JOB_NAME" "$NUM_GPUS" "$NUM_CPUS" "$MEM_MIB" "$PRIORITY" "$PRIVILEGED" "$NODE_TAG"
 
-if [[ "$DO_SUBMIT" -eq 0 ]]; then
-  RJOB_ARGS+=(--dry-run True)
-  echo "[DRY-RUN] rjob ${RJOB_ARGS[*]} -- bash -lc <POD_CMD>"
-else
-  echo "[SUBMIT] rjob ${RJOB_ARGS[*]} -- bash -lc <POD_CMD>"
-fi
-
-if [[ -f /etc/profile.d/ssh-init.sh ]]; then
-  # shellcheck disable=SC1091
-  source /etc/profile.d/ssh-init.sh 2>/dev/null || true
-fi
-exec rjob "${RJOB_ARGS[@]}" -- bash -lc "$POD_CMD"
+rjob_exec_pod "$DO_SUBMIT" "$POD_CMD"

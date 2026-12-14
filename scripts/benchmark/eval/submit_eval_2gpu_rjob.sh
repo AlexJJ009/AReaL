@@ -17,6 +17,10 @@
 # Default mode runs `rjob submit --dry-run True`; pass `--submit` to actually submit.
 set -euo pipefail
 
+REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd)"
+# shellcheck source=../../ailab/rjob_primitives.sh
+source "${REPO_ROOT}/scripts/ailab/rjob_primitives.sh"
+
 DO_SUBMIT=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -40,10 +44,14 @@ NODE_TAG="${NODE_TAG:-node/gpu-lg-cmc-h-h200-1745.host.h.pjlab.org.cn}"
 PRIORITY="${PRIORITY:-2}"
 NUM_CPUS="${NUM_CPUS:-24}"
 MEM_MIB="${MEM_MIB:-262144}"
+# USE_PRIVILEGED stays the documented env var for this launcher; PRIVILEGED is
+# the name scripts/ailab/rjob_primitives.sh and the sibling launchers use.
 USE_PRIVILEGED="${USE_PRIVILEGED:-0}"
 if [[ "$USE_PRIVILEGED" == "auto" ]]; then
   USE_PRIVILEGED="0"
 fi
+PRIVILEGED="$USE_PRIVILEGED"
+NUM_GPUS=2
 
 EVAL_MODE="${EVAL_MODE:-pending}"
 CKPTS="${CKPTS:-}"
@@ -67,43 +75,14 @@ JUDGE_API_KEY_FILE="${JUDGE_API_KEY_FILE:-/root/phai-data/root-config/phai-dev/h
 
 POD_CMD=$(cat <<EOF
 set -euo pipefail
-ln -sfn /mnt/shared-storage-gpfs2/gpfs2-agent-sle/phai-labs /root/phai-data
-ln -sfn /root/phai-data/root-config/phai-dev /root/phai-dev
-mkdir -p /root/.local/share/uv
-ln -sfn /root/phai-data/lgx/.uv-python /root/.local/share/uv/python
-D=/root/phai-data/lgx
-REPO=\$D/Areal
-if [[ -f \$D/bin/lib.sh ]]; then source \$D/bin/lib.sh; fi
-unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy || true
-export LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu:\${LD_LIBRARY_PATH:-}
-export CUDA_DEVICE_ORDER=PCI_BUS_ID
-export AREAL_PORT_RANGE=10000:29999
-export PYTHONPATH=\$REPO
+$(rjob_emit_pod_prologue)
 mkdir -p "$SEEN_OUT" "$BATCH1_OUT" "$EXTRA3_OUT" "$GLM_OUT"
-cd \$REPO
 
-echo "=== [Precheck] Selecting 2 clean GPUs (<2048 MiB used; avoids privileged resident GPUs on 0111) ==="
-ls -la /dev/nvidia* 2>/dev/null || true
-FREE_GPUS_CSV=""
-for _g in \$(seq 1 13); do
-  _smi="\$(/usr/bin/nvidia-smi --query-gpu=index,pci.bus_id,memory.used,memory.free,memory.total --format=csv,noheader,nounits 2>&1 || true)"
-  echo "[\$(date +%T)] nvidia-smi (\$_g/13):"
-  echo "\$_smi"
-  FREE_GPUS_CSV="\$(echo "\$_smi" | awk -F',' '{gsub(/ /,"",\$1); gsub(/ /,"",\$3); if(\$3+0 < 2048) printf "%s%s", (n++?",":""), \$1}')"
-  _nfree="\$(echo "\$FREE_GPUS_CSV" | awk -F',' '{print (\$0==""?0:NF)}')"
-  if (( _nfree >= 2 )); then
-    break
-  fi
-  /usr/bin/nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_memory --format=csv 2>&1 || true
-  if (( _g < 13 )); then
-    sleep 10
-  fi
-done
-IFS=',' read -r -a FREE_ARR <<< "\$FREE_GPUS_CSV"
-if (( \${#FREE_ARR[@]} < 2 )); then
-  echo "ERROR: Need 2 clean GPUs (<2048 MiB used), only found \${#FREE_ARR[@]} (\$FREE_GPUS_CSV)." >&2
-  exit 1
-fi
+$(rjob_emit_claim_file eval)
+cleanup_claim() { rm -f "\$CLAIM_FILE" || true; }
+trap cleanup_claim EXIT INT TERM
+
+$(rjob_emit_gpu_select "${NUM_GPUS}" eval "${PRIVILEGED}")
 EVAL_GPUS="\${FREE_ARR[0]},\${FREE_ARR[1]}"
 echo "=== Selected 2 clean GPUs for eval: EVAL_GPUS=\$EVAL_GPUS (from free: \$FREE_GPUS_CSV) ==="
 
@@ -195,40 +174,7 @@ echo "=== ALL 2-GPU EVAL STAGES COMPLETE ==="
 EOF
 )
 
-RJOB_ARGS=(
-  submit
-  --name "$JOB_NAME"
-  --namespace ailab-llmagent
-  --charged-group llmagent_sle_gpu
-  --private-machine group
-  --positive-tags "$NODE_TAG"
-  --priority "$PRIORITY"
-  --gpu 2
-  --cpu "$NUM_CPUS"
-  --memory "$MEM_MIB"
-  -P 1
-)
-if [[ "$USE_PRIVILEGED" == "1" ]]; then
-  RJOB_ARGS+=(--privileged true)
-fi
-RJOB_ARGS+=(
-  --enable-sshd
-  --share-host-shm True
-  --mount
-  gpfs://gpfs2/gpfs2-agent-sle/phai-labs:/mnt/shared-storage-gpfs2/gpfs2-agent-sle/phai-labs
-  gpfs://gpfs2/gpfs2-shared-public:/mnt/shared-storage-gpfs2/gpfs2-shared-public
-  --image registry.h.pjlab.org.cn/library/ml-base:22.04-pjlab
-)
+rjob_build_submit_args \
+  "$JOB_NAME" "$NUM_GPUS" "$NUM_CPUS" "$MEM_MIB" "$PRIORITY" "$PRIVILEGED" "$NODE_TAG"
 
-if [[ "$DO_SUBMIT" -eq 0 ]]; then
-  RJOB_ARGS+=(--dry-run True)
-  echo "[DRY-RUN] rjob ${RJOB_ARGS[*]} -- bash -lc <POD_CMD>"
-else
-  echo "[SUBMIT] rjob ${RJOB_ARGS[*]} -- bash -lc <POD_CMD>"
-fi
-
-if [[ -f /etc/profile.d/ssh-init.sh ]]; then
-  # shellcheck disable=SC1091
-  source /etc/profile.d/ssh-init.sh
-fi
-exec rjob "${RJOB_ARGS[@]}" -- bash -lc "$POD_CMD"
+rjob_exec_pod "$DO_SUBMIT" "$POD_CMD"

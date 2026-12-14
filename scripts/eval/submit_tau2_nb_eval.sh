@@ -28,6 +28,10 @@
 # Default mode is `--dry-run`; pass `--submit` only after approval.
 set -euo pipefail
 
+REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source=../../scripts/ailab/rjob_primitives.sh
+source "${REPO_ROOT}/scripts/ailab/rjob_primitives.sh"
+
 DO_SUBMIT=0
 NUM_GPUS="${NUM_GPUS:-2}"
 JUDGE_MODE="${JUDGE_MODE:-external}"
@@ -209,80 +213,15 @@ EXTRA_FLAGS_STR="${EXTRA_FLAGS[*]:-}"
 
 POD_CMD=$(cat <<EOF
 set -euo pipefail
-ln -sfn /mnt/shared-storage-gpfs2/gpfs2-agent-sle/phai-labs /root/phai-data
-ln -sfn /root/phai-data/root-config/phai-dev /root/phai-dev
-mkdir -p /root/.local/share/uv
-ln -sfn /root/phai-data/lgx/.uv-python /root/.local/share/uv/python
-D=/root/phai-data/lgx
-REPO=\$D/Areal
-if [[ -f \$D/bin/lib.sh ]]; then source \$D/bin/lib.sh; fi
-unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy || true
-export LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu:\${LD_LIBRARY_PATH:-}
-export CUDA_DEVICE_ORDER=PCI_BUS_ID
-export AREAL_PORT_RANGE=10000:29999
-export PYTHONPATH=\$REPO
+$(rjob_emit_pod_prologue)
 mkdir -p "$SEEN_OUT" "$BATCH1_OUT" "$EXTRA3_OUT" "$GLM_OUT"
 if [[ -n "$OUT_ROOT" ]]; then mkdir -p "$OUT_ROOT"; fi
-cd \$REPO
 
-CLAIM_FILE="/dev/shm/eval-gpu-claim-\$(hostname -s)-\$\$"
+$(rjob_emit_claim_file eval)
 cleanup_claim() { rm -f "\$CLAIM_FILE" || true; }
 trap cleanup_claim EXIT INT TERM
 
-if [[ "${PRIVILEGED}" == "0" ]]; then
-  echo "=== [Precheck] Verifying ${NUM_GPUS} Volcano-isolated container GPUs (<2048 MiB used) ==="
-  FREE_CSV=""
-  for _g in \$(seq 1 13); do
-    _smi="\$(/usr/bin/nvidia-smi --query-gpu=index,uuid,memory.used,memory.total --format=csv,noheader,nounits 2>&1 || true)"
-    echo "[\$(date +%T)] nvidia-smi (\$_g/13):"
-    echo "\$_smi"
-    FREE_CSV="\$(echo "\$_smi" | awk -F',' '{gsub(/ /,"",\$1); gsub(/ /,"",\$3); if(\$3+0 < 2048) printf "%s%s", (n++?",":""), \$1}')"
-    _nfree="\$(echo "\$FREE_CSV" | awk -F',' '{print (\$0==""?0:NF)}')"
-    if (( _nfree >= ${NUM_GPUS} )); then break; fi
-    if (( _g < 13 )); then sleep 10; fi
-  done
-  IFS=',' read -r -a FREE_ARR <<< "\$FREE_CSV"
-  if (( \${#FREE_ARR[@]} < ${NUM_GPUS} )); then
-    echo "ERROR: Need ${NUM_GPUS} clean Volcano-assigned GPUs (<2048 MiB used)." >&2
-    exit 1
-  fi
-  FREE_ARR=("\${FREE_ARR[@]:0:${NUM_GPUS}}")
-else
-  echo "=== [Precheck] Privileged atomic ${NUM_GPUS}-GPU selection (<2048 MiB used & unclaimed) ==="
-  mkdir -p /dev/shm
-  (
-    flock -x 8
-    for cf in /dev/shm/eval-gpu-claim-* /dev/shm/colbench-gpu-claim-*; do
-      [[ -f "\$cf" ]] || continue
-      age=\$(( \$(date +%s) - \$(stat -c %Y "\$cf" 2>/dev/null || echo 0) ))
-      if (( age > 900 )); then rm -f "\$cf" || true; fi
-    done
-    CLAIMED_CSV="\$(cat /dev/shm/eval-gpu-claim-* /dev/shm/colbench-gpu-claim-* 2>/dev/null | tr '\n' ',' || true)"
-    ALLOWED_UUIDS="\${NVIDIA_VISIBLE_DEVICES:-}"
-    for _g in \$(seq 1 13); do
-      _smi="\$(/usr/bin/nvidia-smi --query-gpu=index,uuid,memory.used,memory.total --format=csv,noheader,nounits 2>&1 || true)"
-      echo "[\$(date +%T)] nvidia-smi (\$_g/13):"
-      echo "\$_smi"
-      FREE_CSV="\$(echo "\$_smi" | awk -F',' -v claimed=",\$CLAIMED_CSV," -v allowed=",\$ALLOWED_UUIDS," '{gsub(/ /,"",\$1); gsub(/ /,"",\$2); gsub(/ /,"",\$3); ok_uuid=(allowed==",," || allowed==",all," || index(allowed, ","\$2",")>0); if(ok_uuid && \$3+0 < 2048 && index(claimed, ","\$1",") == 0) printf "%s%s", (n++?",":""), \$1}')"
-      _nfree="\$(echo "\$FREE_CSV" | awk -F',' '{print (\$0==""?0:NF)}')"
-      if (( _nfree >= ${NUM_GPUS} )); then
-        IFS=',' read -r -a _TMP <<< "\$FREE_CSV"
-        : > "\$CLAIM_FILE"
-        for _i in \$(seq 0 $(( NUM_GPUS - 1 ))); do
-          printf '%s\n' "\${_TMP[\$_i]}" >> "\$CLAIM_FILE"
-        done
-        break
-      fi
-      if (( _g < 13 )); then sleep 10; fi
-    done
-  ) 8>/dev/shm/.eval-gpu-claim.lock
-
-  if [[ ! -s "\$CLAIM_FILE" ]]; then
-    echo "ERROR: Need ${NUM_GPUS} clean GPUs (<2048 MiB used & unclaimed)." >&2
-    exit 1
-  fi
-  mapfile -t FREE_ARR < "\$CLAIM_FILE"
-fi
+$(rjob_emit_gpu_select "${NUM_GPUS}" eval "${PRIVILEGED}")
 EVAL_GPUS="\$(IFS=','; echo "\${FREE_ARR[*]}")"
 echo "=== Selected ${NUM_GPUS} GPUs: \$EVAL_GPUS (judge_mode=${JUDGE_MODE}, model=${JUDGE_MODEL}) ==="
 
@@ -428,47 +367,8 @@ echo "=== ALL ${NUM_GPUS}-GPU τ² / AGENTNOISEBENCH EVAL STAGES COMPLETE ==="
 EOF
 )
 
-RJOB_ARGS=(
-  submit
-  --name "$JOB_NAME"
-  --namespace ailab-llmagent
-  --charged-group llmagent_sle_gpu
-  --private-machine group
-  --priority "$PRIORITY"
-  --gpu "$NUM_GPUS"
-  --cpu "$NUM_CPUS"
-  --memory "$MEM_MIB"
-  -P 1
-)
-if [[ "$PRIVILEGED" == "1" ]]; then
-  RJOB_ARGS+=(--privileged true)
-fi
-if [[ -n "$NODE_TAG" ]]; then
-  RJOB_ARGS+=(--positive-tags "$NODE_TAG")
-fi
-RJOB_ARGS+=(
-  --enable-sshd
-  --share-host-shm True
-  --mount
-  gpfs://gpfs2/gpfs2-agent-sle/phai-labs:/mnt/shared-storage-gpfs2/gpfs2-agent-sle/phai-labs
-  gpfs://gpfs2/gpfs2-shared-public:/mnt/shared-storage-gpfs2/gpfs2-shared-public
-  --image registry.h.pjlab.org.cn/library/ml-base:22.04-pjlab
-)
+rjob_build_submit_args \
+  "$JOB_NAME" "$NUM_GPUS" "$NUM_CPUS" "$MEM_MIB" "$PRIORITY" "$PRIVILEGED" "$NODE_TAG"
 
 echo "[PLAN] tau2/nb eval: gpus=${NUM_GPUS} judge_mode=${JUDGE_MODE} judge_model=${JUDGE_MODEL} mode=${EVAL_MODE} nb_parallel=${NB_PARALLEL} nb_conc=${NB_CONC}"
-if [[ "$DO_SUBMIT" -eq 0 ]]; then
-  RJOB_ARGS+=(--dry-run True)
-  echo "[DRY-RUN] rjob ${RJOB_ARGS[*]} -- bash -lc <POD_CMD>"
-  if ! command -v rjob >/dev/null 2>&1; then
-    echo "[DRY-RUN] (rjob CLI not installed locally; plan validated successfully)"
-    exit 0
-  fi
-else
-  echo "[SUBMIT] rjob ${RJOB_ARGS[*]} -- bash -lc <POD_CMD>"
-fi
-
-if [[ -f /etc/profile.d/ssh-init.sh ]]; then
-  # shellcheck disable=SC1091
-  source /etc/profile.d/ssh-init.sh 2>/dev/null || true
-fi
-exec rjob "${RJOB_ARGS[@]}" -- bash -lc "$POD_CMD"
+rjob_exec_pod "$DO_SUBMIT" "$POD_CMD"

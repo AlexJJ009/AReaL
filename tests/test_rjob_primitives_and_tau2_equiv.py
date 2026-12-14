@@ -807,3 +807,317 @@ def test_documented_yaml_default_noops_really_are_config_defaults():
     for key, want in expected.items():
         got = omegaconf.OmegaConf.select(merged, key)
         assert got == want, f"{key}: config default is {got!r}, expected {want!r}"
+
+
+# --------------------------------------------------------------------------- #
+# Tests: the shared RJob/GPU/GPFS primitives
+# --------------------------------------------------------------------------- #
+
+PRIMITIVES = REPO_ROOT / "scripts/ailab/rjob_primitives.sh"
+
+# Every launcher that builds a POD_CMD, with arguments that reach `rjob submit`.
+ACTIVE_LAUNCHERS = [
+    (
+        "scripts/train/submit_tau2_train.sh",
+        [
+            "--domain",
+            "mixed",
+            "--arm",
+            "uacritic_bal",
+            "--node-tag",
+            NODE_TAG,
+            "--dry-run",
+        ],
+    ),
+    (
+        "scripts/colbench/submit_colbench_4gpu_rjob.sh",
+        ["--arm", "3user_whiten", "--dry-run"],
+    ),
+    (
+        "scripts/eval/submit_tau2_nb_eval.sh",
+        ["--gpus", "2", "--node-tag", NODE_TAG, "--dry-run"],
+    ),
+    (
+        "scripts/eval/submit_colbench_eval.sh",
+        ["--gpus", "4", "--node-tag", NODE_TAG, "--dry-run"],
+    ),
+    ("scripts/colbench/submit_colbench_ckpt_eval_4gpu_rjob.sh", ["--dry-run"]),
+    ("scripts/benchmark/eval/submit_eval_2gpu_rjob.sh", ["--dry-run"]),
+]
+
+
+@pytest.mark.parametrize(
+    ("launcher", "args"),
+    ACTIVE_LAUNCHERS,
+    ids=[Path(p).stem for p, _ in ACTIVE_LAUNCHERS],
+)
+def test_launcher_pod_program_is_valid_and_hardened(
+    tmp_path: Path, launcher: str, args: list[str]
+):
+    """Each launcher emits a parseable pod program with the hardened primitives.
+
+    Before the extraction only the tau2 launchers carried the numeric guard on
+    the `nvidia-smi` parse and the repo-first `lib.sh` resolution; the ColBench
+    and eval launchers silently ran whatever `$D/bin` happened to hold and would
+    accept an `nvidia-smi` error line as a GPU index.
+    """
+    pod_cmd = capture_pod_cmd(tmp_path, launcher, *args)
+
+    syntax = subprocess.run(
+        ["bash", "-n"],
+        input=pod_cmd,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert syntax.returncode == 0, (
+        f"{launcher} pod program is not valid bash:\n{syntax.stderr}"
+    )
+
+    assert "source $REPO/scripts/ailab/lib.sh" in pod_cmd
+    assert "elif [[ -f $D/bin/lib.sh ]]; then" in pod_cmd
+    # Both the non-privileged and the privileged parse need the guard; counting
+    # stops a half-fix from passing.
+    assert pod_cmd.count("$1 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/") == 2, (
+        "numeric nvidia-smi guard missing from one of the two selection paths"
+    )
+    # Non-privileged by default: Volcano's device plugin does the isolation.
+    assert 'if [[ "0" == "0" ]]; then' in pod_cmd
+    # Both claim namespaces are scanned by every caller, under one lock.
+    assert "/dev/shm/eval-gpu-claim-* /dev/shm/colbench-gpu-claim-*" in pod_cmd
+    assert "POD_CLAIM_LOCK=/dev/shm/.areal-gpu-claim.lock" in pod_cmd
+    assert "POD_CLAIM_STALE_SEC=900" in pod_cmd
+    assert 'if (( age > POD_CLAIM_STALE_SEC )); then rm -f "$cf" || true; fi' in pod_cmd
+
+
+def _emit_gpu_select(
+    tmp_path: Path,
+    num_gpus: int,
+    namespace: str,
+    privileged: str,
+    smi: Path,
+    **overrides: str,
+) -> str:
+    """Render `rjob_emit_gpu_select` with a stand-in nvidia-smi and no back-off."""
+    env_assignments = " ".join(
+        f"{k}={shlex.quote(v)}"
+        for k, v in {
+            "RJOB_GPU_RETRIES": "2",
+            "RJOB_GPU_RETRY_SLEEP": "0",
+            "RJOB_NVIDIA_SMI": str(smi),
+            "RJOB_CLAIM_LOCK": str(tmp_path / "claim.lock"),
+            **overrides,
+        }.items()
+    )
+    res = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f"source {shlex.quote(str(PRIMITIVES))}\n"
+            f"{env_assignments} rjob_emit_gpu_select {num_gpus} {namespace} {privileged}",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+        cwd=REPO_ROOT,
+    )
+    return res.stdout
+
+
+def _run_gpu_select(
+    tmp_path: Path, snippet: str, *, claim_file: str | None = None
+) -> subprocess.CompletedProcess:
+    prelude = "set -euo pipefail\n"
+    if claim_file is not None:
+        prelude += f"CLAIM_FILE={shlex.quote(claim_file)}\n"
+    script = tmp_path / "gpu_select.sh"
+    script.write_text(
+        f'{prelude}{snippet}\nprintf "SELECTED=%s\\n" "${{FREE_ARR[*]}}"\n',
+        encoding="utf-8",
+    )
+    return subprocess.run(
+        ["bash", str(script)], capture_output=True, text=True, check=False
+    )
+
+
+def _fake_smi(tmp_path: Path, name: str, body: str) -> Path:
+    return _write_exec(tmp_path / "smi" / name, body)
+
+
+SMI_FAILED = (
+    "#!/usr/bin/env bash\n"
+    "echo \"NVIDIA-SMI has failed because it couldn't communicate with the "
+    'NVIDIA driver." >&2\nexit 9\n'
+)
+
+# index, uuid, memory.used, memory.total -- GPU 3 is busy, the rest are idle.
+SMI_EIGHT_CARDS = """#!/usr/bin/env bash
+cat <<'ROWS'
+0, GPU-aaa, 12, 143771
+1, GPU-bbb, 7, 143771
+2, GPU-ccc, 0, 143771
+3, GPU-ddd, 90000, 143771
+4, GPU-eee, 3, 143771
+5, GPU-fff, 1, 143771
+6, GPU-ggg, 4, 143771
+7, GPU-hhh, 2, 143771
+ROWS
+"""
+
+
+def test_gpu_select_rejects_an_nvidia_smi_error_instead_of_parsing_it(tmp_path: Path):
+    """An nvidia-smi failure must abort, never become a GPU index.
+
+    This is the bug the duplicated copies carried: without the numeric guard the
+    error sentence itself passes the `< 2048 MiB` test and is handed to the
+    trainer as a device id.
+    """
+    smi = _fake_smi(tmp_path, "nvidia-smi-failed", SMI_FAILED)
+    res = _run_gpu_select(tmp_path, _emit_gpu_select(tmp_path, 2, "eval", "0", smi))
+    assert res.returncode != 0, "a failing nvidia-smi must not yield a GPU selection"
+    assert "SELECTED=" not in res.stdout
+    # "found 0 ()" is the parsed candidate list: empty, not the error sentence.
+    assert "ERROR: Need 2 clean Volcano-assigned GPU(s)" in res.stderr
+    assert "found 0 ()" in res.stderr
+
+
+@pytest.mark.parametrize("num_gpus", [2, 4, 6])
+def test_gpu_select_picks_exactly_num_gpus_skipping_busy_cards(
+    tmp_path: Path, num_gpus: int
+):
+    """Selection returns exactly N idle indices and never the busy card."""
+    smi = _fake_smi(tmp_path, "nvidia-smi-8", SMI_EIGHT_CARDS)
+    res = _run_gpu_select(
+        tmp_path, _emit_gpu_select(tmp_path, num_gpus, "eval", "0", smi)
+    )
+    assert res.returncode == 0, f"{res.stderr}\n{res.stdout}"
+    selected = res.stdout.rsplit("SELECTED=", 1)[1].split()
+    assert selected == ["0", "1", "2", "4", "5", "6", "7"][:num_gpus]
+    assert "3" not in selected, "the 90 GiB-resident card must be skipped"
+
+
+def test_gpu_select_privileged_claim_is_symmetric_across_namespaces(tmp_path: Path):
+    """A ColBench job must honour an eval job's claim, and the reverse.
+
+    The per-launcher copies scanned asymmetrically: the eval/tau2 launchers read
+    both claim lists while the ColBench ones read only their own, so a ColBench
+    pod could hand out a card an eval pod had already taken.
+    """
+    smi = _fake_smi(tmp_path, "nvidia-smi-8", SMI_EIGHT_CARDS)
+    claim_dir = tmp_path / "claims"
+    claim_dir.mkdir()
+    globs = f"{claim_dir}/eval-gpu-claim-* {claim_dir}/colbench-gpu-claim-*"
+
+    def select(namespace: str, num_gpus: int) -> subprocess.CompletedProcess:
+        snippet = _emit_gpu_select(
+            tmp_path,
+            num_gpus,
+            namespace,
+            "1",
+            smi,
+            RJOB_CLAIM_NAMESPACES="eval colbench",
+        )
+        # Point the emitted globs at the test's own claim directory.
+        snippet = snippet.replace(
+            "POD_CLAIM_GLOBS='/dev/shm/eval-gpu-claim-* /dev/shm/colbench-gpu-claim-*'",
+            f"POD_CLAIM_GLOBS='{globs}'",
+        )
+        return _run_gpu_select(
+            tmp_path, snippet, claim_file=str(claim_dir / f"{namespace}-gpu-claim-self")
+        )
+
+    # An eval pod holds 0,1,2 -> a ColBench pod must take the remaining idle cards.
+    (claim_dir / "eval-gpu-claim-other").write_text("0\n1\n2\n", encoding="utf-8")
+    res = select("colbench", 4)
+    assert res.returncode == 0, res.stderr
+    assert res.stdout.rsplit("SELECTED=", 1)[1].split() == ["4", "5", "6", "7"]
+    (claim_dir / "eval-gpu-claim-other").unlink()
+
+    # A ColBench pod holds 4..7 -> only 0,1,2 are idle, so a 4-GPU eval pod fails.
+    (claim_dir / "colbench-gpu-claim-other").write_text(
+        "4\n5\n6\n7\n", encoding="utf-8"
+    )
+    res = select("eval", 4)
+    assert res.returncode != 0
+    assert "Could not claim 4 clean GPU(s)" in res.stderr
+    (claim_dir / "colbench-gpu-claim-other").unlink()
+
+
+def test_gpu_select_privileged_reaps_a_stale_claim(tmp_path: Path):
+    """A claim left behind by a dead pod must not block the next one forever."""
+    smi = _fake_smi(tmp_path, "nvidia-smi-8", SMI_EIGHT_CARDS)
+    claim_dir = tmp_path / "claims"
+    claim_dir.mkdir()
+    stale = claim_dir / "eval-gpu-claim-dead-pod"
+    stale.write_text("0\n1\n2\n4\n5\n6\n7\n", encoding="utf-8")
+    os.utime(stale, (0, 0))  # epoch 0 -> far older than RJOB_CLAIM_STALE_SEC
+
+    snippet = _emit_gpu_select(tmp_path, 4, "eval", "1", smi).replace(
+        "POD_CLAIM_GLOBS='/dev/shm/eval-gpu-claim-* /dev/shm/colbench-gpu-claim-*'",
+        f"POD_CLAIM_GLOBS='{claim_dir}/eval-gpu-claim-* {claim_dir}/colbench-gpu-claim-*'",
+    )
+    res = _run_gpu_select(
+        tmp_path, snippet, claim_file=str(claim_dir / "eval-gpu-claim-self")
+    )
+    assert res.returncode == 0, res.stderr
+    assert res.stdout.rsplit("SELECTED=", 1)[1].split() == ["0", "1", "2", "4"]
+    assert not stale.exists(), "stale claim should have been reaped"
+
+
+def test_gpu_select_privileged_requires_a_claim_file(tmp_path: Path):
+    """Privileged mode without a CLAIM_FILE must fail loudly, not claim nothing."""
+    smi = _fake_smi(tmp_path, "nvidia-smi-8", SMI_EIGHT_CARDS)
+    res = _run_gpu_select(tmp_path, _emit_gpu_select(tmp_path, 2, "eval", "1", smi))
+    assert res.returncode != 0
+    assert "CLAIM_FILE" in res.stderr
+
+
+def test_pod_prologue_options_are_additive():
+    """The optional gateway / user-key / serve-local-users blocks are opt-in."""
+
+    def emit(*opts: str) -> str:
+        res = subprocess.run(
+            [
+                "bash",
+                "-c",
+                f"source {shlex.quote(str(PRIMITIVES))}\n"
+                f"rjob_emit_pod_prologue {' '.join(opts)}",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+            cwd=REPO_ROOT,
+        )
+        return res.stdout
+
+    bare = emit()
+    assert "SGLANG_GATEWAY_PY" not in bare
+    assert "SERVE_LOCAL_USERS_SH" not in bare
+    assert "TAU2_LOCAL_USER_API_KEY" not in bare
+    assert bare.rstrip().endswith("cd $REPO")
+
+    assert "SGLANG_GATEWAY_PY" in emit("--gateway")
+    assert "TAU2_LOCAL_USER_API_KEY" not in emit("--gateway")
+
+    with_key = emit("--local-user-key")
+    assert "SGLANG_API_KEY_FILE" in with_key, "--local-user-key implies --gateway"
+    assert "TAU2_LOCAL_USER_API_KEY" in with_key
+
+    with_users = emit("--serve-local-users")
+    assert (
+        'SERVE_LOCAL_USERS_SH="$REPO/scripts/ailab/serve-local-users.sh"' in with_users
+    )
+    assert 'bash "$D/bin/serve-local-users.sh"' not in with_users
+
+    bad = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f"source {shlex.quote(str(PRIMITIVES))}\nrjob_emit_pod_prologue --nope",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        cwd=REPO_ROOT,
+    )
+    assert bad.returncode == 2
