@@ -257,8 +257,10 @@ def validate_colbench_recipe(config: ColBenchPPOConfig) -> None:
         )
 
     samples = int(config.gconfig.n_samples)
-    if config.algorithm == "ppo" and samples != 1:
-        raise ValueError(f"ColBench PPO requires gconfig.n_samples=1, got {samples}")
+    if config.algorithm in ("ppo", "vapo") and samples != 1:
+        raise ValueError(
+            f"ColBench {config.algorithm.upper()} requires gconfig.n_samples=1, got {samples}"
+        )
     if config.train_batch_episodes % samples != 0:
         raise ValueError("train_batch_episodes must be divisible by gconfig.n_samples")
     prompt_groups = config.train_batch_episodes // samples
@@ -442,6 +444,95 @@ def validate_colbench_recipe(config: ColBenchPPOConfig) -> None:
                 "ColBench async GRPO requires decoupled loss, recompute_logprob, "
                 "token ratio mask > 5.0, and max_head_offpolicyness=2"
             )
+    elif config.algorithm == "vapo":
+        actor_is_local = _safe_is_dir(Path(actor.path))
+        if not actor_is_local and actor.path != PINNED_ACTOR_MODEL:
+            raise ValueError(
+                f"ColBench VAPO requires pinned actor {PINNED_ACTOR_MODEL!r} "
+                f"(or an existing local snapshot dir), got {actor.path!r}"
+            )
+        if critic is None or not critic.is_critic:
+            raise ValueError("ColBench VAPO requires a learned scalar critic")
+        gae_kwargs = dict(actor.gae_lambda_kwargs or {})
+        alpha_val = gae_kwargs.get("alpha")
+        has_valid_alpha = (
+            set(gae_kwargs.keys()) == {"alpha"}
+            and not isinstance(alpha_val, bool)
+            and isinstance(alpha_val, int | float)
+            and math.isclose(float(alpha_val), 0.05, rel_tol=0.0, abs_tol=1e-9)
+        )
+        if not (
+            not actor.use_direct_dis_loss
+            and not actor.use_sapo_loss
+            and not actor.use_cispo_loss
+            and actor.eps_clip == 0.2
+            and actor.eps_clip_higher == 0.28
+            and actor.loss_reduction == "token_mean"
+            and actor.discount == 1.0
+            and actor.gae_timestep_unit == "token"
+            and actor.gae_lambda
+            == "areal.trainer.ppo.lambda_fn.vapo_length_adaptive_gae"
+            and has_valid_alpha
+            and actor.critic_gae_lambda == 1.0
+            and actor.reward_scaling == 1.0
+            and actor.reward_bias == 0.0
+            and actor.reward_norm is None
+            and not actor.overlong_reward_penalty
+            and not config.gconfig.reward_normalization
+            and config.critic_updates_before_actor == 0
+            and not config.critic_user_memory
+            and not config.critic_user_scenario
+            and config.user_loss_agg_mode == "none"
+            and not actor.user_adv_norm
+            and config.user_memory_init_path is None
+            and not critic.freeze_critic_attention
+            and not critic.use_lora
+            and not critic.init_from_scratch
+            and critic.eps_clip == 0.5
+            and not critic.mask_no_eos_with_zero
+            and config.ref is None
+            and config.teacher is None
+            and actor.kl_ctl == 0.0
+        ):
+            raise ValueError(
+                "ColBench VAPO contract violated: expected eps_clip=0.2, "
+                "eps_clip_higher=0.28, token_mean loss, gamma=1.0, "
+                "vapo_length_adaptive_gae(alpha=0.05), critic_gae_lambda=1.0, "
+                "critic value clip=0.5, and zero UA-PPO extensions/KL/ref"
+            )
+        adv_norm = actor.adv_norm
+        if adv_norm is None or (
+            adv_norm.mean_level,
+            adv_norm.std_level,
+            adv_norm.mean_leave1out,
+            adv_norm.std_unbiased,
+            adv_norm.eps,
+        ) != ("batch", "batch", False, True, 1e-8):
+            raise ValueError(
+                "ColBench VAPO requires batch-whitened actor.adv_norm "
+                "(mean_level='batch', std_level='batch')"
+            )
+        rejection = actor.rejection_sampling
+        if not (
+            actor.use_decoupled_loss
+            and actor.recompute_logprob
+            and actor.prox_logp_method == "recompute"
+            and actor.importance_sampling_level == "token"
+            and config.rollout.max_head_offpolicyness == 2
+            and rejection is not None
+            and (
+                rejection.level,
+                rejection.action,
+                rejection.metric,
+                rejection.upper,
+                rejection.lower,
+            )
+            == ("token", "mask", "ratio", 5.0, None)
+        ):
+            raise ValueError(
+                "ColBench async VAPO requires decoupled loss, recompute_logprob, "
+                "token ratio mask > 5.0, and max_head_offpolicyness=2"
+            )
 
     if config.online_eval_enabled:
         if config.eval_gconfig is None or config.eval_gconfig.temperature != 0.0:
@@ -526,6 +617,7 @@ def colbench_config_summary(
     pool = normalize_user_pool(config.econfig.user_pool)
     return {
         "trial_name": config.trial_name,
+        "seed": config.seed,
         "algorithm": config.algorithm,
         "experiment_mode": config.experiment_mode,
         "actor_path": config.actor.path,
@@ -553,6 +645,9 @@ def colbench_config_summary(
         "critic_lr": config.critic.optimizer.lr if config.critic else None,
         "eps_clip": config.actor.eps_clip,
         "eps_clip_higher": config.actor.eps_clip_higher,
+        "gae_lambda": config.actor.gae_lambda,
+        "gae_lambda_kwargs": dict(config.actor.gae_lambda_kwargs or {}),
+        "critic_gae_lambda": config.actor.critic_gae_lambda,
         "critic_head_bias_init": config.critic_head_bias_init,
         "reward_norm_mean_level": (
             config.actor.reward_norm.mean_level if config.actor.reward_norm else None

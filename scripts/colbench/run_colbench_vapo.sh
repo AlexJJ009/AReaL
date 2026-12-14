@@ -1,0 +1,448 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Standalone ColBench-Backend 4-GPU VAPO baseline launcher (arXiv:2504.05118).
+#
+# Kept strictly separate from scripts/colbench/run_colbench_ppo.sh so VAPO's
+# Value-Pretraining + Length-Adaptive GAE + Decoupled-GAE + Clip-Higher pipeline
+# never touches UA-PPO / PPO presets.
+#
+# Two-stage execution per arm:
+#   Stage A (Value-Pretraining):
+#     - warmup_3user     : 30 pure blind-Critic steps on 3 Qwen users (seed=WARMUP_SEED=10042)
+#     - warmup_1user_27b : 30 pure blind-Critic steps on Qwen3.8-27B  (seed=WARMUP_SEED=10042)
+#   Stage B (Main VAPO Actor+Critic RL, 160 steps on canonical seed=MAIN_SEED=42):
+#     - 3user_ensemble   : VAPO + Ensemble Users (loads warmup_3user Critic weights)
+#     - 1user_27b        : VAPO + Single User    (loads warmup_1user_27b Critic weights)
+#
+# Usage:
+#   run_colbench_vapo.sh <warmup_3user|warmup_1user_27b|3user_ensemble|1user_27b> [formal|smoke] [--check-config] [overrides...]
+set -euo pipefail
+
+REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
+
+usage() {
+  cat <<'EOF'
+Usage:
+  run_colbench_vapo.sh <warmup_3user|warmup_1user_27b|3user_ensemble|1user_27b> [formal|smoke] [--check-config] [overrides...]
+
+Presets:
+  warmup_3user       Stage A: 30-step pure blind-Critic Value-Pretraining on 3 Qwen users (randomized WARMUP_SEED=10042)
+  warmup_1user_27b   Stage A: 30-step pure blind-Critic Value-Pretraining on single 27B user (randomized WARMUP_SEED=10042)
+  3user_ensemble     Stage B: 160-step VAPO + Ensemble Users (MAIN_SEED=42, initialized from warmup_3user Critic)
+  1user_27b          Stage B: 160-step VAPO + Single User (MAIN_SEED=42, initialized from warmup_1user_27b Critic)
+
+Key environment toggles:
+  COLBENCH_PPO_ARTIFACT_ROOT   [default: /root/phai-data/lgx/ppo-runs]
+  COLBENCH_STUDY_NAME          [default: colbench-user-aware-ppo]
+  COLBENCH_TRAIN_GPUS          [default: 1,2,3]
+  WARMUP_STEPS                 [default: 30]
+  WARMUP_SEED                  [default: 10042] (distinct shuffle seed for Stage A Value-Pretraining)
+  MAIN_SEED                    [default: 42]    (canonical task order aligned with PPO / UA-PPO)
+  TRAIN_STEPS                  [default: 160]
+  TRAIN_EPOCHS                 [default: 3]
+  CHECKPOINT_EVERY             [default: 20]
+  ONLINE_EVAL_ENABLED          [default: 0]
+  REWARD_MODE                  [default: pass_frac]
+  REQUIRE_ANSWER_FORMAT        [default: 0]
+EOF
+}
+
+if [[ $# -lt 1 ]]; then
+  usage >&2
+  exit 2
+fi
+
+RAW_PRESET="$1"
+shift
+case "${RAW_PRESET}" in
+  -h|--help|help)
+    usage
+    exit 0
+    ;;
+  warmup_3user|warmup-3user)
+    PRESET="warmup_3user"
+    ;;
+  warmup_1user_27b|warmup-1user-27b|warmup_1user|warmup-1user)
+    PRESET="warmup_1user_27b"
+    ;;
+  3user_ensemble|3user-ensemble|vapo_3user|vapo-3user)
+    PRESET="3user_ensemble"
+    ;;
+  1user_27b|1user-27b|vapo_1user|vapo-1user|vapo_1user_27b)
+    PRESET="1user_27b"
+    ;;
+  *)
+    echo "ERROR: Unknown VAPO preset '${RAW_PRESET}'" >&2
+    usage >&2
+    exit 2
+    ;;
+esac
+
+MODE="formal"
+if [[ $# -gt 0 ]]; then
+  case "$1" in
+    formal|smoke)
+      MODE="$1"
+      shift
+      ;;
+  esac
+fi
+
+IS_CHECK_CONFIG=0
+for arg in "$@"; do
+  if [[ "${arg}" == "--check-config" ]]; then
+    IS_CHECK_CONFIG=1
+  fi
+done
+PASSTHROUGH=("$@")
+
+ARTIFACT_ROOT="${COLBENCH_PPO_ARTIFACT_ROOT:-/root/phai-data/lgx/ppo-runs}"
+STUDY_NAME="${COLBENCH_STUDY_NAME:-colbench-user-aware-ppo}"
+if [[ "${IS_CHECK_CONFIG}" -eq 1 ]] && ! mkdir -p "${ARTIFACT_ROOT}" 2>/dev/null; then
+  ARTIFACT_ROOT="${TMPDIR:-/tmp}/colbench-vapo-check"
+fi
+STUDY_ROOT="${ARTIFACT_ROOT%/}/${STUDY_NAME}"
+mkdir -p "${STUDY_ROOT}"
+
+WARMUP_STEPS="${WARMUP_STEPS:-30}"
+WARMUP_SEED="${WARMUP_SEED:-10042}"
+MAIN_SEED="${MAIN_SEED:-42}"
+if [[ "${WARMUP_SEED}" == "${MAIN_SEED}" && "${ALLOW_SAME_WARMUP_SEED:-0}" != "1" ]]; then
+  echo "ERROR: WARMUP_SEED (${WARMUP_SEED}) must differ from MAIN_SEED (${MAIN_SEED}) so Stage A Value-Pretraining does not memorize Stage B's Epoch-0 prefix." >&2
+  exit 2
+fi
+
+TRAIN_STEPS="${TRAIN_STEPS:-160}"
+if [[ -z "${TRAIN_EPOCHS:-}" ]]; then
+  if (( TRAIN_STEPS <= 234 )); then
+    TRAIN_EPOCHS=3
+  else
+    TRAIN_EPOCHS=$(( (TRAIN_STEPS + 77) / 78 ))
+  fi
+fi
+WARMUP_EPOCHS=$(( (WARMUP_STEPS + 77) / 78 ))
+if (( WARMUP_EPOCHS < 1 )); then
+  WARMUP_EPOCHS=1
+fi
+
+STEP_TAG=""
+if [[ "${TRAIN_STEPS}" -ne 160 ]]; then
+  STEP_TAG="-s${TRAIN_STEPS}"
+fi
+REWARD_MODE="${REWARD_MODE:-pass_frac}"
+REQUIRE_ANSWER_FORMAT="${REQUIRE_ANSWER_FORMAT:-0}"
+case "${REQUIRE_ANSWER_FORMAT}" in
+  1|true|True) REQUIRE_ANSWER_FORMAT=1; REQUIRE_FMT_BOOL="true"; FMT_TAG="-fmt" ;;
+  0|false|False) REQUIRE_ANSWER_FORMAT=0; REQUIRE_FMT_BOOL="false"; FMT_TAG="" ;;
+  *) echo "ERROR: REQUIRE_ANSWER_FORMAT must be 0|1 (got ${REQUIRE_ANSWER_FORMAT})" >&2; exit 2 ;;
+esac
+SUFFIX_TAG="${FMT_TAG}${STEP_TAG}"
+
+GRAD_COS_FREQ="${GRAD_COS_FREQ:-10}"
+CHECKPOINT_EVERY="${CHECKPOINT_EVERY:-20}"
+EVAL_EVERY="${EVAL_EVERY:-20}"
+ONLINE_EVAL_ENABLED="${ONLINE_EVAL_ENABLED:-0}"
+PRUNE_CRITIC_DURING_TRAIN="${PRUNE_CRITIC_DURING_TRAIN:-1}"
+CRITIC_IN_TRAIN_KEEP="${CRITIC_IN_TRAIN_KEEP:-1}"
+
+WARMUP_3USER_ARM="${WARMUP_3USER_ARM:-warmup-vapo-3user-colbench-s${WARMUP_STEPS}}"
+WARMUP_1USER_ARM="${WARMUP_1USER_ARM:-warmup-vapo-1user-27b-colbench-s${WARMUP_STEPS}}"
+ARM_VAPO_3USER="${ARM_VAPO_3USER:-colbench-vapo-3user-w${WARMUP_STEPS}${SUFFIX_TAG}}"
+ARM_VAPO_1USER="${ARM_VAPO_1USER:-colbench-vapo-1user-27b-w${WARMUP_STEPS}${SUFFIX_TAG}}"
+
+resolve_latest_critic_ckpt() {
+  local warmup_root="$1"
+  local ckpt=""
+  if [[ -d "${warmup_root}/checkpoints" ]]; then
+    ckpt="$(
+      find "${warmup_root}/checkpoints" -type d -path '*/critic/epoch*globalstep*' -printf '%p\n' 2>/dev/null \
+        | sed -E 's/.*globalstep([0-9]+)$/\1 &/' \
+        | sort -n \
+        | tail -n 1 \
+        | cut -d' ' -f2-
+    )"
+  fi
+  printf '%s' "${ckpt}"
+}
+
+require_stage_a_critic_ckpt() {
+  local warmup_arm_name="$1"
+  local warmup_preset_hint="$2"
+  local warmup_dir="${STUDY_ROOT}/${warmup_arm_name}"
+  local warmup_critic
+  warmup_critic="$(resolve_latest_critic_ckpt "${warmup_dir}")"
+  if [[ "${IS_CHECK_CONFIG}" -eq 0 && "${MODE}" == "formal" ]]; then
+    if [[ -z "${warmup_critic}" || ! -d "${warmup_critic}" ]]; then
+      echo "ERROR: Missing Stage-A VAPO Value-Pretraining Critic checkpoint under ${warmup_dir} (run '${warmup_preset_hint}' first)." >&2
+      exit 1
+    fi
+  fi
+  if [[ -n "${warmup_critic}" && -d "${warmup_critic}" ]]; then
+    PRESET_OVRS+=("critic.path=${warmup_critic}")
+  fi
+}
+
+IS_WARMUP_STAGE=0
+PRESET_OVRS=()
+case "${PRESET}" in
+  warmup_3user)
+    IS_WARMUP_STAGE=1
+    ARM="${COLBENCH_ARM_NAME:-${WARMUP_3USER_ARM}}"
+    PRESET_OVRS=(
+      "seed=${WARMUP_SEED}"
+      "total_train_epochs=${WARMUP_EPOCHS}"
+      "total_train_steps=${WARMUP_STEPS}"
+      "num_critic_only_steps=${WARMUP_STEPS}"
+      "online_eval_enabled=false"
+      "async_eval_policy_url=null"
+      "user_grad_cosine_freq=0"
+    )
+    ;;
+  warmup_1user_27b)
+    IS_WARMUP_STAGE=1
+    ARM="${COLBENCH_ARM_NAME:-${WARMUP_1USER_ARM}}"
+    PRESET_OVRS=(
+      "seed=${WARMUP_SEED}"
+      "econfig.user_pool=[]"
+      "total_train_epochs=${WARMUP_EPOCHS}"
+      "total_train_steps=${WARMUP_STEPS}"
+      "num_critic_only_steps=${WARMUP_STEPS}"
+      "online_eval_enabled=false"
+      "async_eval_policy_url=null"
+      "user_grad_cosine_freq=0"
+    )
+    ;;
+  3user_ensemble)
+    ARM="${COLBENCH_ARM_NAME:-${ARM_VAPO_3USER}}"
+    PRESET_OVRS=(
+      "seed=${MAIN_SEED}"
+      "total_train_epochs=${TRAIN_EPOCHS}"
+      "total_train_steps=${TRAIN_STEPS}"
+      "num_critic_only_steps=0"
+      "user_grad_cosine_freq=${GRAD_COS_FREQ}"
+    )
+    require_stage_a_critic_ckpt "${WARMUP_3USER_ARM}" "warmup_3user"
+    ;;
+  1user_27b)
+    ARM="${COLBENCH_ARM_NAME:-${ARM_VAPO_1USER}}"
+    PRESET_OVRS=(
+      "seed=${MAIN_SEED}"
+      "econfig.user_pool=[]"
+      "total_train_epochs=${TRAIN_EPOCHS}"
+      "total_train_steps=${TRAIN_STEPS}"
+      "num_critic_only_steps=0"
+      "user_grad_cosine_freq=0"
+    )
+    require_stage_a_critic_ckpt "${WARMUP_1USER_ARM}" "warmup_1user_27b"
+    ;;
+esac
+
+MODE_OVRS=()
+case "${MODE}" in
+  smoke)
+    MODE_OVRS=(
+      "experiment_mode=qualification"
+      "task_limit=256"
+      "econfig.num_eval_tasks=32"
+      "total_train_epochs=1"
+      "total_train_steps=2"
+      "saver.freq_steps=2"
+      "recover.freq_steps=2"
+      "evaluator.freq_steps=2"
+    )
+    if [[ "${IS_WARMUP_STAGE}" -eq 1 ]]; then
+      MODE_OVRS+=("num_critic_only_steps=2")
+    fi
+    ;;
+  formal)
+    if [[ "${IS_WARMUP_STAGE}" -eq 1 ]]; then
+      MODE_OVRS=(
+        "experiment_mode=formal"
+        "saver.freq_steps=${WARMUP_STEPS}"
+        "recover.freq_steps=${WARMUP_STEPS}"
+        "evaluator.freq_steps=${WARMUP_STEPS}"
+      )
+      PRUNE_CRITIC_DURING_TRAIN=0
+    else
+      MODE_OVRS=(
+        "experiment_mode=formal"
+        "saver.freq_steps=${CHECKPOINT_EVERY}"
+        "recover.freq_steps=${CHECKPOINT_EVERY}"
+        "evaluator.freq_steps=${EVAL_EVERY}"
+      )
+      if [[ "${ONLINE_EVAL_ENABLED}" == "0" ]]; then
+        MODE_OVRS+=(
+          "online_eval_enabled=false"
+          "async_eval_policy_url=null"
+        )
+      fi
+    fi
+    ;;
+esac
+
+RUN_ROOT="${STUDY_ROOT}/${ARM}"
+mkdir -p "${RUN_ROOT}/launch"
+
+export COLBENCH_RUN_ROOT="${RUN_ROOT}"
+export COLBENCH_TRIAL_NAME="${ARM}"
+export COLBENCH_USER_KEY_NAME="${COLBENCH_USER_KEY_NAME:-TAU2_LOCAL_USER_API_KEY}"
+export CUDA_VISIBLE_DEVICES="${COLBENCH_TRAIN_GPUS:-1,2,3}"
+export AREAL_PORT_RANGE="${AREAL_PORT_RANGE:-10000:29999}"
+export PYTHONPATH="${REPO_ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
+
+if [[ -n "${TAU2_USER_ENV_FILE:-}" && -f "${TAU2_USER_ENV_FILE}" ]]; then
+  # shellcheck disable=SC1090
+  source "${TAU2_USER_ENV_FILE}"
+elif [[ -z "${!COLBENCH_USER_KEY_NAME:-}" && -f "/root/phai-dev/home/.config/phai-keys/sglang-gateway.key" ]]; then
+  export "${COLBENCH_USER_KEY_NAME}"="$(tr -d '[:space:]' < /root/phai-dev/home/.config/phai-keys/sglang-gateway.key)"
+fi
+
+PYTHON_BIN="${PYTHON_BIN:-${REPO_ROOT}/.venv/bin/python}"
+if [[ ! -x "${PYTHON_BIN}" ]]; then
+  PYTHON_BIN="python3"
+fi
+CONFIG_PATH="${REPO_ROOT}/examples/colbench/config_colbench_vapo.yaml"
+
+CMD=(
+  "${PYTHON_BIN}" -u "${REPO_ROOT}/examples/colbench/train.py"
+  --config "${CONFIG_PATH}"
+  "trial_name=${ARM}"
+  "cluster.fileroot=${RUN_ROOT}"
+  "econfig.reward_mode=${REWARD_MODE}"
+  "econfig.require_answer_format=${REQUIRE_FMT_BOOL}"
+  "${PRESET_OVRS[@]}"
+  "${MODE_OVRS[@]}"
+  "${PASSTHROUGH[@]}"
+)
+
+if [[ "${IS_CHECK_CONFIG}" -eq 1 ]]; then
+  exec "${CMD[@]}"
+fi
+
+export AREAL_ALLOW_DEFAULT_ADMIN_KEY=1
+export SAO_ARTIFACT_ROOT="${SAO_ARTIFACT_ROOT:-/root/phai-data/lgx/_artifacts/sao}"
+export HF_HUB_CACHE="${HF_HUB_CACHE:-${SAO_ARTIFACT_ROOT}/env/hf/hub}"
+if [[ -f "${REPO_ROOT}/scripts/sao/runtime_env.sh" && -d "${SAO_ARTIFACT_ROOT}" ]]; then
+  # shellcheck source=../sao/runtime_env.sh
+  source "${REPO_ROOT}/scripts/sao/runtime_env.sh"
+fi
+export WANDB_MODE="${COLBENCH_WANDB_MODE:-offline}"
+
+TMS_CUDA_RUNTIME_LIB="$(
+  "${PYTHON_BIN}" -c \
+    'import sysconfig; print(sysconfig.get_path("purelib") + "/nvidia/cuda_runtime/lib")' 2>/dev/null || true
+)"
+if [[ -n "${TMS_CUDA_RUNTIME_LIB}" && -d "${TMS_CUDA_RUNTIME_LIB}" ]]; then
+  export LD_LIBRARY_PATH="${TMS_CUDA_RUNTIME_LIB}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+fi
+if [[ "${PYTHON_BIN}" == */* ]]; then
+  export PATH="$(cd -- "$(dirname -- "${PYTHON_BIN}")" && pwd)${PATH:+:${PATH}}"
+fi
+
+ulimit -n 65536 2>/dev/null || true
+LOG_FILE="${RUN_ROOT}/launch/$(date -u +%Y%m%dT%H%M%SZ).log"
+
+prune_old_critic_checkpoints_once() {
+  local run_dir="$1"
+  local keep_n="$2"
+  "${PYTHON_BIN}" - "${run_dir}" "${keep_n}" <<'PY'
+from __future__ import annotations
+
+import re
+import shutil
+import sys
+from pathlib import Path
+
+run_root = Path(sys.argv[1])
+keep_n = max(1, int(sys.argv[2]))
+ckpt_root = run_root / "checkpoints"
+if not ckpt_root.is_dir():
+    sys.exit(0)
+
+step_re = re.compile(r"^epoch(\d+)epochstep(\d+)globalstep(\d+)$")
+for critic_dir in sorted(ckpt_root.rglob("critic")):
+    if not critic_dir.is_dir():
+        continue
+    completed: list[tuple[int, Path]] = []
+    for child in critic_dir.iterdir():
+        if not child.is_dir():
+            continue
+        m = step_re.match(child.name)
+        if m is None or not (child / "config.json").is_file():
+            continue
+        has_weights = (child / "model.safetensors.index.json").is_file() or any(
+            p.is_file() and p.stat().st_size > 0 for p in child.glob("*.safetensors")
+        )
+        if has_weights:
+            completed.append((int(m.group(3)), child))
+    completed.sort(key=lambda item: item[0])
+    if len(completed) <= keep_n:
+        continue
+    for _, old_dir in completed[:-keep_n]:
+        shutil.rmtree(old_dir, ignore_errors=True)
+        print(f"[vapo-critic-pruner] Pruned intermediate critic checkpoint: {old_dir}", flush=True)
+PY
+}
+
+CRITIC_PRUNER_PID=""
+stop_pruner() {
+  if [[ -n "${CRITIC_PRUNER_PID}" ]]; then
+    local cpid="${CRITIC_PRUNER_PID}"
+    CRITIC_PRUNER_PID=""
+    kill "${cpid}" 2>/dev/null || true
+    wait "${cpid}" 2>/dev/null || true
+  fi
+}
+trap stop_pruner EXIT INT TERM
+
+if [[ "${IS_WARMUP_STAGE}" -eq 0 && "${PRUNE_CRITIC_DURING_TRAIN}" -eq 1 ]]; then
+  (
+    while :; do
+      sleep 45
+      prune_old_critic_checkpoints_once "${RUN_ROOT}" "${CRITIC_IN_TRAIN_KEEP}" \
+        || echo "[vapo-critic-pruner] prune_old_critic_checkpoints_once returned non-zero; continuing"
+    done
+  ) >>"${LOG_FILE}" 2>&1 &
+  CRITIC_PRUNER_PID=$!
+fi
+
+printf '=== ColBench VAPO arm=%s preset=%s mode=%s reward=%s ===\n' "${ARM}" "${PRESET}" "${MODE}" "${REWARD_MODE}"
+printf '    run_root : %s\n' "${RUN_ROOT}"
+printf '    log_file : %s\n' "${LOG_FILE}"
+printf '    gpus     : %s\n' "${CUDA_VISIBLE_DEVICES}"
+
+set +e
+"${CMD[@]}" 2>&1 | tee -a "${LOG_FILE}"
+STATUS="${PIPESTATUS[0]}"
+set -e
+
+stop_pruner
+
+if [[ "${STATUS}" -eq 0 ]]; then
+  if [[ "${IS_WARMUP_STAGE}" -eq 1 ]]; then
+    # Verify Stage-A Critic checkpoint exists, then delete redundant frozen-Actor `default/` copy (~8 GiB).
+    WARM_CRITIC_CKPT="$(resolve_latest_critic_ckpt "${RUN_ROOT}")"
+    if [[ -z "${WARM_CRITIC_CKPT}" || ! -d "${WARM_CRITIC_CKPT}" ]]; then
+      echo "ERROR: Stage-A VAPO warmup exited 0 but saved no Critic checkpoint under ${RUN_ROOT}/checkpoints" >&2
+      exit 1
+    fi
+    while IFS= read -r -d '' ddir; do
+      rm -rf -- "${ddir}"
+      printf 'warmup %s: removed frozen-actor copy %s\n' "${ARM}" "${ddir}" | tee -a "${LOG_FILE}"
+    done < <(find "${RUN_ROOT}/checkpoints" -mindepth 1 -type d -name default -print0 2>/dev/null)
+  elif [[ "${PRUNE_CRITIC_DURING_TRAIN}" -eq 1 ]]; then
+    prune_old_critic_checkpoints_once "${RUN_ROOT}" "${CRITIC_IN_TRAIN_KEEP}" >>"${LOG_FILE}" 2>&1 || true
+  fi
+
+  if [[ -d "${RUN_ROOT}/checkpoints" ]]; then
+    freed=0
+    while IFS= read -r -d '' rdir; do
+      sz="$(du -sm "${rdir}" 2>/dev/null | cut -f1 || echo 0)"
+      freed=$((freed + ${sz:-0}))
+      rm -rf -- "${rdir}"
+    done < <(find "${RUN_ROOT}/checkpoints" -mindepth 1 -type d -name recover_checkpoint -print0 2>/dev/null)
+    printf 'arm %s: freed %d MiB of recover_checkpoint state after clean exit\n' "${ARM}" "${freed}" | tee -a "${LOG_FILE}"
+  fi
+fi
+
+exit "${STATUS}"

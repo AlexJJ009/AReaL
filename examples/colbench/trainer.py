@@ -246,7 +246,9 @@ class ColBenchPPOTrainer(PPOTrainer):
         self, prepare: FiniteEpochBatcher, *args: Any, **kwargs: Any
     ) -> list[dict[str, Any]]:
         min_group = (
-            1 if self.config.algorithm == "ppo" else self.config.gconfig.n_samples
+            1
+            if self.config.algorithm in ("ppo", "vapo")
+            else self.config.gconfig.n_samples
         )
         kwargs.update(
             finite_epoch=True,

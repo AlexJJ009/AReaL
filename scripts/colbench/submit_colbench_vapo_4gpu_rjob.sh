@@ -1,0 +1,545 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Standalone 4-GPU H200 RJob submitter for ColBench-Backend VAPO baselines (arXiv:2504.05118).
+#
+# Kept 100% separate from scripts/colbench/submit_colbench_4gpu_rjob.sh and
+# scripts/train/submit_colbench_train.sh so VAPO never mixes with UA-PPO / PPO arms.
+#
+# End-to-end 4-GPU non-privileged pod pipeline per arm:
+#   1. Stage A (Blind Value-Pretraining):
+#        30 pure Critic-only steps (`num_critic_only_steps=30`) using a distinct
+#        randomized task shuffle seed (`WARMUP_SEED=10042`) on the matching user setup:
+#          - `3user_ensemble` -> 3 Seen Qwen users stratified (`warmup-vapo-3user-colbench-s30`)
+#          - `1user_27b`      -> solo Qwen3.8-27B-FP8 on GPU 0 (`warmup-vapo-1user-27b-colbench-s30`)
+#   2. Stage B (Main VAPO Actor+Critic RL):
+#        160 full Actor+Critic steps (`MAIN_SEED=42`, `ckpt_every=20`, exact same 20,480-task
+#        stream as PPO / UA-PPO) initialized from Stage A's Critic weights:
+#          - `3user_ensemble` -> `colbench-vapo-3user-w30`
+#          - `1user_27b`      -> `colbench-vapo-1user-27b-w30`
+#   3. Stage-1 Post-Train Seen Eval + Prune (`best + latest` + Drive finalize):
+#          - `3user_ensemble` -> Seen-3 macro `eval/reward_mean`
+#          - `1user_27b`      -> Seen-1 `eval/qwen38-27b/pass_frac`
+#   4. Stage-2 Post-Train Unseen Eval (3-User-GPU parallel):
+#          - `3user_ensemble` -> `unseen5`
+#          - `1user_27b`      -> `unseen7`
+#
+# Default mode runs `--dry-run`; pass `--submit` only after user approval.
+set -euo pipefail
+
+REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source=../ailab/rjob_primitives.sh
+source "${REPO_ROOT}/scripts/ailab/rjob_primitives.sh"
+
+usage() {
+  cat <<'EOF'
+Usage:
+  submit_colbench_vapo_4gpu_rjob.sh --arm <3user_ensemble|1user_27b> [options] [--dry-run|--submit]
+
+Options:
+  --arm <name>                  VAPO arm: 3user_ensemble (VAPO + Ensemble Users) or 1user_27b (VAPO + Single User)
+  --warmup-steps <int>          Stage-A blind Value-Pretraining steps [default: 30]
+  --warmup-seed <int>           Stage-A randomized task shuffle seed [default: 10042] (must != --seed)
+  --seed <int>                  Stage-B main RL task seed [default: 42]
+  --train-steps <int>           Stage-B full Actor+Critic update steps [default: 160]
+  --train-epochs <int>          Stage-B epoch cap [default: 3]
+  --checkpoint-every <int>      Checkpoint save interval [default: 20]
+  --require-answer-format <0|1> Final-turn format gate [default: 0]
+  --priority <int>              Volcano RJob priority [default: 3]
+  --node-tag <tag>              Host tag (`0111`, `1745`, or `node/gpu-lg-cmc-h-h200-...`) [default: empty]
+  --job-name <name>             Optional explicit RJob name prefix
+  --post-unseen-eval <0|1>      Run Stage-2 unseen eval after Stage-1 prune [default: 1]
+  --dry-run                     Validate config + render RJob command without submitting (default)
+  --submit                      Submit non-privileged 4-GPU RJob to cluster
+EOF
+}
+
+DO_SUBMIT=0
+TARGET_ARM=""
+WARMUP_STEPS="${WARMUP_STEPS:-30}"
+WARMUP_SEED="${WARMUP_SEED:-10042}"
+MAIN_SEED="${MAIN_SEED:-42}"
+TRAIN_STEPS="${TRAIN_STEPS:-160}"
+TRAIN_EPOCHS="${TRAIN_EPOCHS:-3}"
+CHECKPOINT_EVERY="${CHECKPOINT_EVERY:-20}"
+REQUIRE_ANSWER_FORMAT="${REQUIRE_ANSWER_FORMAT:-0}"
+REWARD_MODE="${REWARD_MODE:-pass_frac}"
+PRIORITY="${PRIORITY:-3}"
+NODE_TAG="${NODE_TAG:-}"
+JOB_NAME="${JOB_NAME:-}"
+POST_TRAIN_EVAL_PRUNE="${POST_TRAIN_EVAL_PRUNE:-1}"
+POST_TRAIN_UNSEEN_EVAL="${POST_TRAIN_UNSEEN_EVAL:-1}"
+PER_GPU_EVAL_CONCURRENCY="${PER_GPU_EVAL_CONCURRENCY:-160}"
+STAGE2_EVAL_CONCURRENCY="${STAGE2_EVAL_CONCURRENCY:-192}"
+MIN_FREE_GIB="${MIN_FREE_GIB:-45}"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --submit)
+      DO_SUBMIT=1
+      shift
+      ;;
+    --dry-run)
+      DO_SUBMIT=0
+      shift
+      ;;
+    --arm)
+      TARGET_ARM="$2"
+      shift 2
+      ;;
+    --warmup-steps)
+      WARMUP_STEPS="$2"
+      shift 2
+      ;;
+    --warmup-seed)
+      WARMUP_SEED="$2"
+      shift 2
+      ;;
+    --seed)
+      MAIN_SEED="$2"
+      shift 2
+      ;;
+    --train-steps)
+      TRAIN_STEPS="$2"
+      shift 2
+      ;;
+    --train-epochs)
+      TRAIN_EPOCHS="$2"
+      shift 2
+      ;;
+    --checkpoint-every)
+      CHECKPOINT_EVERY="$2"
+      shift 2
+      ;;
+    --require-answer-format)
+      REQUIRE_ANSWER_FORMAT="$2"
+      shift 2
+      ;;
+    --priority)
+      PRIORITY="$2"
+      shift 2
+      ;;
+    --node-tag)
+      NODE_TAG="$2"
+      shift 2
+      ;;
+    --job-name)
+      JOB_NAME="$2"
+      shift 2
+      ;;
+    --post-unseen-eval)
+      POST_TRAIN_UNSEEN_EVAL="$2"
+      shift 2
+      ;;
+    *)
+      echo "ERROR: Unknown argument '$1'" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [[ -z "${TARGET_ARM}" ]]; then
+  echo "ERROR: --arm <3user_ensemble|1user_27b> is required." >&2
+  usage >&2
+  exit 2
+fi
+
+case "${TARGET_ARM}" in
+  3user_ensemble|3user-ensemble|vapo_3user|vapo-3user)
+    CANON_ARM="3user_ensemble"
+    USERS_MODE="3user"
+    WARMUP_PRESET="warmup_3user"
+    MAIN_PRESET="3user_ensemble"
+    BEST_METRIC="eval/reward_mean"
+    UNSEEN_POOL="unseen5"
+    DEFAULT_JOB_BASE="lgx-colbench-vapo-3user-4gpu"
+    ;;
+  1user_27b|1user-27b|vapo_1user|vapo-1user|vapo_1user_27b)
+    CANON_ARM="1user_27b"
+    USERS_MODE="1user"
+    WARMUP_PRESET="warmup_1user_27b"
+    MAIN_PRESET="1user_27b"
+    BEST_METRIC="eval/qwen38-27b/pass_frac"
+    UNSEEN_POOL="unseen7"
+    DEFAULT_JOB_BASE="lgx-colbench-vapo-1user-27b-4gpu"
+    ;;
+  *)
+    echo "ERROR: Unsupported VAPO --arm '${TARGET_ARM}' (expected 3user_ensemble or 1user_27b)" >&2
+    exit 2
+    ;;
+esac
+
+if ! [[ "${WARMUP_STEPS}" =~ ^[1-9][0-9]*$ ]]; then
+  echo "ERROR: --warmup-steps must be a positive integer (got ${WARMUP_STEPS})" >&2
+  exit 2
+fi
+if ! [[ "${TRAIN_STEPS}" =~ ^[1-9][0-9]*$ ]] || ! [[ "${TRAIN_EPOCHS}" =~ ^[1-9][0-9]*$ ]] || ! [[ "${CHECKPOINT_EVERY}" =~ ^[1-9][0-9]*$ ]]; then
+  echo "ERROR: --train-steps, --train-epochs, and --checkpoint-every must be positive integers" >&2
+  exit 2
+fi
+if (( TRAIN_STEPS > TRAIN_EPOCHS * 78 )); then
+  echo "ERROR: --train-steps (${TRAIN_STEPS}) exceeds --train-epochs (${TRAIN_EPOCHS}) * 78 = $(( TRAIN_EPOCHS * 78 ))" >&2
+  exit 2
+fi
+if [[ "${WARMUP_SEED}" == "${MAIN_SEED}" ]]; then
+  echo "ERROR: --warmup-seed (${WARMUP_SEED}) must differ from --seed (${MAIN_SEED})" >&2
+  exit 2
+fi
+
+case "${REQUIRE_ANSWER_FORMAT}" in
+  1|true|True) REQUIRE_ANSWER_FORMAT=1; FMT_TAG="-fmt" ;;
+  0|false|False) REQUIRE_ANSWER_FORMAT=0; FMT_TAG="" ;;
+  *) echo "ERROR: --require-answer-format must be 0|1 (got ${REQUIRE_ANSWER_FORMAT})" >&2; exit 2 ;;
+esac
+
+STEP_TAG=""
+if [[ "${TRAIN_STEPS}" -ne 160 ]]; then
+  STEP_TAG="-s${TRAIN_STEPS}"
+fi
+SUFFIX_TAG="${FMT_TAG}${STEP_TAG}"
+
+case "${NODE_TAG}" in
+  0111) NODE_TAG="node/gpu-lg-cmc-h-h200-0111.host.h.pjlab.org.cn" ;;
+  1745) NODE_TAG="node/gpu-lg-cmc-h-h200-1745.host.h.pjlab.org.cn" ;;
+esac
+
+NUM_GPUS=4
+NUM_CPUS="${NUM_CPUS:-32}"
+MEM_MIB="${MEM_MIB:-393216}"
+PRIVILEGED=0
+
+WARMUP_3USER_ARM="warmup-vapo-3user-colbench-s${WARMUP_STEPS}"
+WARMUP_1USER_ARM="warmup-vapo-1user-27b-colbench-s${WARMUP_STEPS}"
+ARM_VAPO_3USER="colbench-vapo-3user-w${WARMUP_STEPS}${SUFFIX_TAG}"
+ARM_VAPO_1USER="colbench-vapo-1user-27b-w${WARMUP_STEPS}${SUFFIX_TAG}"
+
+if [[ "${CANON_ARM}" == "3user_ensemble" ]]; then
+  WARMUP_DIR="${WARMUP_3USER_ARM}"
+  TARGET_DIR="${ARM_VAPO_3USER}"
+else
+  WARMUP_DIR="${WARMUP_1USER_ARM}"
+  TARGET_DIR="${ARM_VAPO_1USER}"
+fi
+
+WARMUP_FINAL_GLOBALSTEP="$(( WARMUP_STEPS - 1 ))"
+FINAL_GLOBALSTEP="$(( TRAIN_STEPS - 1 ))"
+EXPECTED_CKPTS=$(( (TRAIN_STEPS + CHECKPOINT_EVERY - 1) / CHECKPOINT_EVERY ))
+AUTO_BETWEEN_GIB=$(( EXPECTED_CKPTS * 8 + 34 ))
+if (( AUTO_BETWEEN_GIB < 140 )); then
+  AUTO_BETWEEN_GIB=140
+fi
+BETWEEN_ARM_MIN_FREE_GIB="${BETWEEN_ARM_MIN_FREE_GIB:-${AUTO_BETWEEN_GIB}}"
+GPFS_WAIT_MAX_SEC="${GPFS_WAIT_MAX_SEC:-14400}"
+
+DEFAULT_JOB_NAME="${DEFAULT_JOB_BASE%-4gpu}-w${WARMUP_STEPS}${SUFFIX_TAG}-4gpu"
+DEFAULT_JOB_NAME="${DEFAULT_JOB_NAME:0:46}"
+DEFAULT_JOB_NAME="${DEFAULT_JOB_NAME%-}"
+JOB_NAME="${JOB_NAME:-${DEFAULT_JOB_NAME}}"
+
+# Pre-flight CPU config verification for both Stage A and Stage B before rendering/submitting RJob.
+WARMUP_STEPS="${WARMUP_STEPS}" WARMUP_SEED="${WARMUP_SEED}" MAIN_SEED="${MAIN_SEED}" \
+TRAIN_STEPS="${TRAIN_STEPS}" TRAIN_EPOCHS="${TRAIN_EPOCHS}" CHECKPOINT_EVERY="${CHECKPOINT_EVERY}" \
+REQUIRE_ANSWER_FORMAT="${REQUIRE_ANSWER_FORMAT}" REWARD_MODE="${REWARD_MODE}" ONLINE_EVAL_ENABLED=0 \
+  bash "${REPO_ROOT}/scripts/colbench/run_colbench_vapo.sh" "${WARMUP_PRESET}" formal --check-config >/dev/null
+
+WARMUP_STEPS="${WARMUP_STEPS}" WARMUP_SEED="${WARMUP_SEED}" MAIN_SEED="${MAIN_SEED}" \
+TRAIN_STEPS="${TRAIN_STEPS}" TRAIN_EPOCHS="${TRAIN_EPOCHS}" CHECKPOINT_EVERY="${CHECKPOINT_EVERY}" \
+REQUIRE_ANSWER_FORMAT="${REQUIRE_ANSWER_FORMAT}" REWARD_MODE="${REWARD_MODE}" ONLINE_EVAL_ENABLED=0 \
+  bash "${REPO_ROOT}/scripts/colbench/run_colbench_vapo.sh" "${MAIN_PRESET}" formal --check-config >/dev/null
+
+echo "=== [ColBench VAPO 4-GPU Plan] ==="
+echo "  arm             : ${CANON_ARM} (users=${USERS_MODE})"
+echo "  stage_a_warmup  : ${WARMUP_DIR} (steps=${WARMUP_STEPS}, warmup_seed=${WARMUP_SEED}, blind critic)"
+echo "  stage_b_vapo    : ${TARGET_DIR} (epochs=${TRAIN_EPOCHS}, steps=${TRAIN_STEPS}, main_seed=${MAIN_SEED}, ckpt_every=${CHECKPOINT_EVERY}, fmt_gate=${REQUIRE_ANSWER_FORMAT})"
+echo "  stage_1_seen    : best_metric=${BEST_METRIC} -> prune to best+latest"
+echo "  stage_2_unseen  : pool=${UNSEEN_POOL} (enabled=${POST_TRAIN_UNSEEN_EVAL})"
+echo "  rjob_spec       : job=${JOB_NAME} gpu=${NUM_GPUS} priority=${PRIORITY} privileged=${PRIVILEGED} node_tag=${NODE_TAG:-<any>}"
+
+POD_CMD=$(cat <<EOF
+set -euo pipefail
+$(rjob_emit_pod_prologue --local-user-key)
+
+STACK="/root/phai-data/zjy/sglang-qwen38"
+EVAL_STATE_DIR="\$D/sglang-local-users/run/\$(hostname -s)/post-train-eval-\$\$"
+$(rjob_emit_claim_file colbench)
+stop_post_eval_servers() {
+  local _pids=()
+  for port in 30091 30092 30093; do
+    pf="\$EVAL_STATE_DIR/policy-\${port}.pid"
+    if [[ -f "\$pf" ]]; then
+      pid="\$(cat "\$pf" 2>/dev/null || true)"
+      if [[ -n "\$pid" ]]; then
+        kill -TERM -- "-\${pid}" 2>/dev/null || kill -TERM "\$pid" 2>/dev/null || true
+        _pids+=("\$pid")
+      fi
+      rm -f "\$pf"
+    fi
+  done
+  if (( \${#_pids[@]} > 0 )); then
+    sleep 5
+    for pid in "\${_pids[@]}"; do
+      kill -KILL -- "-\${pid}" 2>/dev/null || kill -KILL "\$pid" 2>/dev/null || true
+    done
+  fi
+}
+cleanup_users() {
+  rm -f "\$CLAIM_FILE" || true
+  stop_post_eval_servers
+  COLBENCH_WITH_ASYNC_EVAL=0 bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" stop all || true
+}
+trap cleanup_users EXIT INT TERM
+
+$(rjob_emit_gpu_select "${NUM_GPUS}" colbench "${PRIVILEGED}")
+export COLBENCH_USER_GPU="\${FREE_ARR[0]}"
+TRAIN_3_GPUS="\${FREE_ARR[1]},\${FREE_ARR[2]},\${FREE_ARR[3]}"
+echo "=== Selected 4 GPUs for VAPO: gpu0_users=\$COLBENCH_USER_GPU areal_3gpus=\$TRAIN_3_GPUS ==="
+
+echo "=== [Precheck] GPFS disk space ==="
+df -h /root/phai-data
+_avail_gib="\$(df -BG --output=avail /root/phai-data | tail -n 1 | tr -dc '0-9')"
+if [[ "\$_avail_gib" =~ ^[0-9]+$ ]] && (( _avail_gib < $MIN_FREE_GIB )); then
+  echo "ERROR: GPFS /root/phai-data only has \${_avail_gib} GiB free (< ${MIN_FREE_GIB} GiB required)." >&2
+  exit 1
+fi
+
+SEEN_USERS_RUNNING=0
+SEEN_USERS_MODE=""
+ensure_seen_users_running() {
+  local req_mode="\${1:-3user}"
+  if [[ "\$SEEN_USERS_RUNNING" -eq 1 && "\$SEEN_USERS_MODE" == "\$req_mode" ]]; then
+    return 0
+  fi
+  if [[ "\$SEEN_USERS_RUNNING" -eq 1 ]]; then
+    stop_seen_users
+  fi
+  if [[ "\$req_mode" == "1user" ]]; then
+    echo "=== [VAPO Seen-1 User] Booting dedicated Qwen3.8-27B SOLO (mem=0.85, max_running=192) on GPU \$COLBENCH_USER_GPU ==="
+    COLBENCH_WITH_ASYNC_EVAL=0 \
+    QWEN38_27B_GPU="\$COLBENCH_USER_GPU" \
+    QWEN38_27B_MEM_FRACTION=0.85 \
+    QWEN38_27B_MAX_RUNNING=192 \
+      bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" start qwen38-27b
+    COLBENCH_WITH_ASYNC_EVAL=0 bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" smoke qwen38-27b
+  else
+    echo "=== [VAPO Seen-3 Users] Booting 3 Qwen users ONLY (0.48/0.26/0.14) on GPU \$COLBENCH_USER_GPU ==="
+    COLBENCH_WITH_ASYNC_EVAL=0 \
+    COLBENCH_USER_MAX_RUNNING=128 \
+    QWEN38_27B_MEM_FRACTION=0.48 \
+    QWEN35_4B_MEM_FRACTION=0.26 \
+    QWEN3_4B_MEM_FRACTION=0.14 \
+      bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" start all
+    COLBENCH_WITH_ASYNC_EVAL=0 bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" smoke all
+  fi
+  SEEN_USERS_RUNNING=1
+  SEEN_USERS_MODE="\$req_mode"
+}
+stop_seen_users() {
+  COLBENCH_WITH_ASYNC_EVAL=0 bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" stop all || true
+  SEEN_USERS_RUNNING=0
+  SEEN_USERS_MODE=""
+  sleep 5
+}
+
+STUDY_ROOT="\$D/ppo-runs/colbench-user-aware-ppo"
+mkdir -p "\$STUDY_ROOT"
+
+$(rjob_emit_gpfs_headroom_fn "$GPFS_WAIT_MAX_SEC" "GDrive offload")
+
+eval_and_prune_vapo_arm() {
+  local arm_root="\$1"
+  local arm_users_mode="$USERS_MODE"
+  local arm_best_metric="$BEST_METRIC"
+  local arm_unseen_pool="$UNSEEN_POOL"
+  local -a arm_seen_args=()
+  if [[ "\$arm_users_mode" == "1user" ]]; then
+    arm_seen_args=(--seen-users qwen38-27b)
+  fi
+  if [[ "$POST_TRAIN_EVAL_PRUNE" -ne 1 ]]; then
+    return 0
+  fi
+  if [[ -f "\${arm_root}/eval_curve_summary.json" ]] && python3 -c "import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if (d.get('latest_checkpoint') or {}).get('global_step', -1) >= int(sys.argv[2]) else 1)" "\${arm_root}/eval_curve_summary.json" "$FINAL_GLOBALSTEP" 2>/dev/null; then
+    if [[ "$POST_TRAIN_UNSEEN_EVAL" -eq 0 ]]; then
+      echo "=== [VAPO Post-Train Eval] SKIP \${arm_root} (Stage-1 Seen summary already complete) ==="
+      return 0
+    fi
+    if [[ -f "\${arm_root}/unseen_eval_summary.json" ]] && python3 -c "import json,sys; sys.exit(0 if json.load(open(sys.argv[1])).get('complete') else 1)" "\${arm_root}/unseen_eval_summary.json" 2>/dev/null; then
+      echo "=== [VAPO Post-Train Eval] SKIP \${arm_root} (Stage-1 Seen + Stage-2 Unseen already complete) ==="
+      return 0
+    fi
+  fi
+  echo "=== [VAPO Post-Train Fast Eval (mode=\${arm_users_mode}, best_metric=\${arm_best_metric}, unseen_pool=\${arm_unseen_pool})] \${arm_root} ==="
+  stop_seen_users
+  mkdir -p "\$EVAL_STATE_DIR/cuda-lib" "\$D/sglang-qwen38-serve/workspace" "\${arm_root}/launch"
+  ln -sfn "\$STACK/venv/lib/python3.12/site-packages/nvidia/cu13/lib/libcudart.so.13" "\$EVAL_STATE_DIR/cuda-lib/libcudart.so"
+  local base_model="/root/phai-data/lgx/models/Qwen3-4B-Instruct-2507"
+  local cu13_inc="\$STACK/venv/lib/python3.12/site-packages/nvidia/cu13/include"
+  local _port=30091
+
+  (
+    unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy || true
+    export LD_LIBRARY_PATH="/usr/lib/x86_64-linux-gnu\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
+    export LIBRARY_PATH="\$EVAL_STATE_DIR/cuda-lib:/usr/lib/x86_64-linux-gnu:\$STACK/venv/lib/python3.12/site-packages/nvidia/cu13/lib\${LIBRARY_PATH:+:\$LIBRARY_PATH}"
+    export CUDA_HOME="\$STACK/toolchain-nvcc130/nvidia/cu13"
+    export PATH="\$STACK/venv/bin:\$CUDA_HOME/bin:\$PATH"
+    export NVCC_PREPEND_FLAGS="-Xcompiler -idirafter,\$cu13_inc/cccl -Xcompiler -idirafter,\$cu13_inc"
+    export FLASHINFER_CUBIN_DIR="\$STACK/flashinfer-cubins"
+    export FLASHINFER_WORKSPACE_BASE="\$D/sglang-qwen38-serve/workspace"
+    export CUDA_DEVICE_ORDER=PCI_BUS_ID
+    export CUDA_VISIBLE_DEVICES="\${FREE_ARR[3]}"
+    export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OMP_NUM_THREADS=8
+    exec setsid nohup bash -c 'echo \$\$ > "\$1"; shift; exec "\$@"' _ "\$EVAL_STATE_DIR/policy-\${_port}.pid" \
+      "\$STACK/venv/bin/python" -m sglang.launch_server \
+      --model-path "\$base_model" \
+      --served-model-name colbench-eval-policy \
+      --host 127.0.0.1 \
+      --port "\$_port" \
+      --tp-size 1 \
+      --context-length 16384 \
+      --dtype bfloat16 \
+      --kv-cache-dtype auto \
+      --mem-fraction-static 0.82 \
+      --max-running-requests 192 \
+      --cuda-graph-max-bs-decode 192 \
+      > "\$EVAL_STATE_DIR/policy-\${_port}.log" 2>&1 < /dev/null
+  ) &
+  local boot_ok=1
+  if [[ "\$arm_users_mode" == "1user" ]]; then
+    COLBENCH_WITH_ASYNC_EVAL=0 QWEN38_27B_GPU="\${FREE_ARR[0]}" QWEN38_27B_MEM_FRACTION=0.85 QWEN38_27B_MAX_RUNNING=192 \
+      bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" start qwen38-27b &
+    local pid_u0=\$!
+    wait "\$pid_u0" || boot_ok=0
+    if (( boot_ok == 0 )); then
+      echo "ERROR: Dedicated Seen-1 Qwen3.8-27B user server failed to boot on FREE_ARR[0]" >&2
+      stop_seen_users
+      stop_post_eval_servers
+      return 1
+    fi
+    SEEN_USERS_RUNNING=1
+    SEEN_USERS_MODE="1user"
+    COLBENCH_WITH_ASYNC_EVAL=0 bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" smoke qwen38-27b
+  else
+    COLBENCH_WITH_ASYNC_EVAL=0 QWEN38_27B_GPU="\${FREE_ARR[0]}" QWEN38_27B_MEM_FRACTION=0.82 QWEN38_27B_MAX_RUNNING=128 \
+      bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" start qwen38-27b &
+    local pid_u0=\$!
+    COLBENCH_WITH_ASYNC_EVAL=0 QWEN35_4B_GPU="\${FREE_ARR[1]}" QWEN35_4B_MEM_FRACTION=0.82 QWEN35_4B_MAX_RUNNING=128 \
+      bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" start qwen35-4b &
+    local pid_u1=\$!
+    COLBENCH_WITH_ASYNC_EVAL=0 QWEN3_4B_GPU="\${FREE_ARR[2]}" QWEN3_4B_MEM_FRACTION=0.82 QWEN3_4B_MAX_RUNNING=128 \
+      bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" start qwen3-4b &
+    local pid_u2=\$!
+    wait "\$pid_u0" || boot_ok=0
+    wait "\$pid_u1" || boot_ok=0
+    wait "\$pid_u2" || boot_ok=0
+    if (( boot_ok == 0 )); then
+      echo "ERROR: One or more dedicated Seen user servers failed to boot on FREE_ARR[0..2]" >&2
+      stop_seen_users
+      stop_post_eval_servers
+      return 1
+    fi
+    SEEN_USERS_RUNNING=1
+    SEEN_USERS_MODE="3user"
+    COLBENCH_WITH_ASYNC_EVAL=0 bash "\$REPO/scripts/colbench/serve_colbench_users_1gpu.sh" smoke all
+  fi
+
+  local deadline=\$(( SECONDS + 360 ))
+  local ready=0
+  while (( SECONDS < deadline )); do
+    if python3 -I -c "import sys,urllib.request; r=urllib.request.build_opener(urllib.request.ProxyHandler({})).open('http://127.0.0.1:\${_port}/health',timeout=5); sys.exit(0 if r.status==200 else 1)" 2>/dev/null; then
+      echo "[vapo post-eval policy-:\${_port} on GPU \${FREE_ARR[3]}] healthy"
+      ready=1
+      break
+    fi
+    sleep 3
+  done
+  if (( ready == 0 )); then
+    echo "ERROR: post-eval policy server :\${_port} failed to become healthy within 360s" >&2
+    tail -n 40 "\$EVAL_STATE_DIR/policy-\${_port}.log" >&2 || true
+    stop_seen_users
+    stop_post_eval_servers
+    return 1
+  fi
+
+  local eval_rc=0
+  \$REPO/.venv/bin/python -u \$REPO/scripts/colbench/eval_colbench_arm_ckpts_4gpu.py \
+    --run-root "\${arm_root}" \
+    --policy-urls "http://127.0.0.1:30091" \
+    --per-gpu-concurrency "$PER_GPU_EVAL_CONCURRENCY" \
+    --wait-final-globalstep "$FINAL_GLOBALSTEP" \
+    --best-metric "\${arm_best_metric}" \
+    \${arm_seen_args[@]+"\${arm_seen_args[@]}"} \
+    --prune-non-best-latest \
+    --finalize-staging \
+    --prune-recover \
+    2>&1 | tee -a "\${arm_root}/launch/post_train_eval_3gpu.log" || eval_rc=\$?
+  stop_seen_users
+  if [[ "\$eval_rc" -eq 0 && "$POST_TRAIN_UNSEEN_EVAL" -eq 1 ]]; then
+    echo "=== [VAPO Post-Train Stage-2 Unseen Eval (3-User-GPU Parallel, \${arm_unseen_pool}) on best+latest] \${arm_root} ==="
+    \$REPO/.venv/bin/python -u \$REPO/scripts/colbench/eval_colbench_arm_unseen.py \
+      --run-root "\${arm_root}" \
+      --user-gpus "\${FREE_ARR[0]},\${FREE_ARR[1]},\${FREE_ARR[2]}" \
+      --policy-urls "http://127.0.0.1:30091" \
+      --user-pool "\${arm_unseen_pool}" \
+      --per-gpu-concurrency "$STAGE2_EVAL_CONCURRENCY" \
+      2>&1 | tee -a "\${arm_root}/launch/post_train_unseen_eval.log" || eval_rc=\$?
+  fi
+  stop_post_eval_servers
+  sleep 5
+  return "\$eval_rc"
+}
+
+VAPO_ENV=(
+  CUDA_DEVICE_ORDER=PCI_BUS_ID
+  COLBENCH_PPO_ARTIFACT_ROOT="\$D/ppo-runs"
+  COLBENCH_STUDY_NAME=colbench-user-aware-ppo
+  COLBENCH_TRAIN_GPUS="\$TRAIN_3_GPUS"
+  ONLINE_EVAL_ENABLED=0
+  WARMUP_STEPS="$WARMUP_STEPS"
+  WARMUP_SEED="$WARMUP_SEED"
+  MAIN_SEED="$MAIN_SEED"
+  TRAIN_STEPS="$TRAIN_STEPS"
+  TRAIN_EPOCHS="$TRAIN_EPOCHS"
+  CHECKPOINT_EVERY="$CHECKPOINT_EVERY"
+  REWARD_MODE="$REWARD_MODE"
+  REQUIRE_ANSWER_FORMAT="$REQUIRE_ANSWER_FORMAT"
+  WARMUP_3USER_ARM="$WARMUP_3USER_ARM"
+  WARMUP_1USER_ARM="$WARMUP_1USER_ARM"
+  ARM_VAPO_3USER="$ARM_VAPO_3USER"
+  ARM_VAPO_1USER="$ARM_VAPO_1USER"
+  PRUNE_CRITIC_DURING_TRAIN=1
+)
+
+(
+  flock -n 9 || { echo "ERROR: Lock held for $TARGET_DIR" >&2; exit 1; }
+  if find "\$STUDY_ROOT/$WARMUP_DIR/checkpoints" -type d -path "*/critic/*globalstep${WARMUP_FINAL_GLOBALSTEP}" 2>/dev/null | grep -q .; then
+    echo "=== SKIP Stage-A VAPO Value-Pretraining ($WARMUP_DIR globalstep${WARMUP_FINAL_GLOBALSTEP} already complete) ==="
+  else
+    wait_for_gpfs_headroom "$MIN_FREE_GIB"
+    ensure_seen_users_running "$USERS_MODE"
+    echo "=== Stage A (VAPO Blind Value-Pretraining): $WARMUP_DIR (${WARMUP_STEPS} steps, warmup_seed=${WARMUP_SEED}, users=${USERS_MODE}) ==="
+    env "\${VAPO_ENV[@]}" bash "\$REPO/scripts/colbench/run_colbench_vapo.sh" "$WARMUP_PRESET" formal
+  fi
+
+  if find "\$STUDY_ROOT/$TARGET_DIR/checkpoints" -type d -name "*globalstep${FINAL_GLOBALSTEP}" 2>/dev/null | grep -q .; then
+    echo "=== SKIP Stage-B VAPO training ($TARGET_DIR globalstep${FINAL_GLOBALSTEP} already complete) ==="
+  else
+    wait_for_gpfs_headroom "$BETWEEN_ARM_MIN_FREE_GIB"
+    ensure_seen_users_running "$USERS_MODE"
+    echo "=== Stage B (VAPO Main RL): $TARGET_DIR (${TRAIN_STEPS} steps, main_seed=${MAIN_SEED}, users=${USERS_MODE}) ==="
+    env "\${VAPO_ENV[@]}" bash "\$REPO/scripts/colbench/run_colbench_vapo.sh" "$MAIN_PRESET" formal
+  fi
+
+  eval_and_prune_vapo_arm "\$STUDY_ROOT/$TARGET_DIR"
+) 9>"\$STUDY_ROOT/.lock-${TARGET_DIR}"
+
+echo "=== ColBench VAPO 4-GPU RJob ($JOB_NAME) finished cleanly ==="
+EOF
+)
+
+rjob_build_submit_args \
+  "$JOB_NAME" "$NUM_GPUS" "$NUM_CPUS" "$MEM_MIB" "$PRIORITY" "$PRIVILEGED" "$NODE_TAG"
+
+rjob_exec_pod "$DO_SUBMIT" "$POD_CMD"

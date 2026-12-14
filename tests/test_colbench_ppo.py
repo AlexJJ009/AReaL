@@ -1520,7 +1520,10 @@ def test_colbench_grpo_3user_groupmixed_recipe_and_launchers(tmp_path: Path) -> 
     with pytest.raises(ValueError, match="reward_norm matching n_samples=8"):
         validate_colbench_recipe(bad_group)
 
-    with pytest.raises(ValueError, match="require algorithm='ppo' with a critic"):
+    with pytest.raises(
+        ValueError,
+        match="require algorithm='ppo' with a critic",
+    ):
         load_expr_config(
             [
                 "--config",
@@ -1594,3 +1597,249 @@ def test_colbench_grpo_3user_groupmixed_recipe_and_launchers(tmp_path: Path) -> 
         in rjob_dry.stdout
     )
     assert "--privileged" not in rjob_dry.stdout
+
+
+def test_colbench_vapo_standalone_recipe_seed_isolation_and_launchers(
+    tmp_path: Path,
+) -> None:
+    """Verify standalone ColBench VAPO config, negative contract guards,
+    Stage-A (seed=10042, 30 steps) -> Stage-B (seed=42, 160 steps) alignment,
+    and 4-GPU non-privileged RJob dry-runs for both `3user_ensemble` and `1user_27b`."""
+    import copy
+    import os
+    import re
+    import subprocess
+
+    import yaml
+
+    from examples.colbench.trainer import ColBenchPPOTrainer
+
+    repo_root = Path(__file__).resolve().parents[1]
+    cfg_path = repo_root / "examples" / "colbench" / "config_colbench_vapo.yaml"
+    cfg, _ = load_expr_config(
+        [
+            "--config",
+            str(cfg_path),
+            f"cluster.fileroot={tmp_path}",
+            "online_eval_enabled=false",
+            "async_eval_policy_url=null",
+        ],
+        ColBenchPPOConfig,
+    )
+    validate_colbench_recipe(cfg)
+    ColBenchPPOTrainer.validate_config(cfg)
+
+    train_ds_vapo, _, _ = build_colbench_datasets(cfg, allow_placeholder=True)
+    sched = bind_schedule_and_episodes(cfg, len(train_ds_vapo))
+
+    assert cfg.algorithm == "vapo"
+    assert cfg.critic is not None and cfg.critic.is_critic
+    assert cfg.seed == 42
+    assert cfg.train_batch_episodes == 128
+    assert cfg.gconfig.n_samples == 1
+    assert sched["total_train_steps"] == 160
+    assert sched["effective_episodes"] == 20480
+    assert (
+        cfg.actor.gae_lambda == "areal.trainer.ppo.lambda_fn.vapo_length_adaptive_gae"
+    )
+    assert dict(cfg.actor.gae_lambda_kwargs) == {"alpha": 0.05}
+    assert cfg.actor.critic_gae_lambda == 1.0
+    assert cfg.actor.eps_clip == 0.2
+    assert cfg.actor.eps_clip_higher == 0.28
+    assert cfg.actor.loss_reduction == "token_mean"
+    assert cfg.actor.adv_norm is not None
+    assert (cfg.actor.adv_norm.mean_level, cfg.actor.adv_norm.std_level) == (
+        "batch",
+        "batch",
+    )
+    assert cfg.critic_user_memory is False
+    assert cfg.critic_user_scenario is False
+    assert cfg.user_loss_agg_mode == "none"
+
+    # Verify Stage-B VAPO (seed=42) sees the EXACT same shuffled task sequence as 3user_whiten PPO (seed=42),
+    # while Stage-A warmup (seed=10042) uses a distinct randomized task order:
+    ppo_3u_cfg, _ = load_expr_config(
+        [
+            "--config",
+            str(
+                repo_root
+                / "examples"
+                / "colbench"
+                / "config_colbench_multi_user_ppo.yaml"
+            ),
+            f"cluster.fileroot={tmp_path / 'ppo3u'}",
+            "online_eval_enabled=false",
+            "async_eval_policy_url=null",
+        ],
+        ColBenchPPOConfig,
+    )
+    train_ds_ppo, _, _ = build_colbench_datasets(ppo_3u_cfg, allow_placeholder=True)
+    vapo_stage_a_cfg = copy.deepcopy(cfg)
+    vapo_stage_a_cfg.seed = 10042
+    train_ds_warm, _, _ = build_colbench_datasets(
+        vapo_stage_a_cfg, allow_placeholder=True
+    )
+    stage_b_prefix = [train_ds_vapo[i]["task_id"] for i in range(64)]
+    ppo_prefix = [train_ds_ppo[i]["task_id"] for i in range(64)]
+    stage_a_prefix = [train_ds_warm[i]["task_id"] for i in range(64)]
+    assert stage_b_prefix == ppo_prefix
+    assert stage_a_prefix != stage_b_prefix
+
+    # Negative guards: UA-PPO privileges and non-VAPO GAE/clip settings MUST fail on algorithm='vapo'.
+    for bad_ovr, err_pat in (
+        ("critic_user_memory=true", "require algorithm='ppo'"),
+        ("critic_user_scenario=true", "require algorithm='ppo'"),
+        ("user_loss_agg_mode=turn_sqrt", "require algorithm='ppo'"),
+        ("actor.user_adv_norm=true", "require algorithm='ppo'"),
+    ):
+        with pytest.raises(ValueError, match=err_pat):
+            load_expr_config(
+                [
+                    "--config",
+                    str(cfg_path),
+                    f"cluster.fileroot={tmp_path}",
+                    bad_ovr,
+                ],
+                ColBenchPPOConfig,
+            )
+
+    bad_clip = copy.deepcopy(cfg)
+    bad_clip.actor.eps_clip_higher = 0.2
+    with pytest.raises(ValueError, match="ColBench VAPO contract violated"):
+        validate_colbench_recipe(bad_clip)
+
+    bad_gae = copy.deepcopy(cfg)
+    bad_gae.actor.gae_lambda = 1.0
+    with pytest.raises(ValueError, match="ColBench VAPO contract violated"):
+        validate_colbench_recipe(bad_gae)
+
+    # Verify same-seed rejection on standalone VAPO runner & submitter:
+    same_seed_proc = subprocess.run(
+        [
+            "bash",
+            str(repo_root / "scripts" / "colbench" / "run_colbench_vapo.sh"),
+            "warmup_3user",
+            "formal",
+            "--check-config",
+        ],
+        cwd=str(repo_root),
+        env={
+            **os.environ,
+            "COLBENCH_PPO_ARTIFACT_ROOT": str(tmp_path),
+            "WARMUP_SEED": "42",
+            "MAIN_SEED": "42",
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert same_seed_proc.returncode == 2
+    assert "WARMUP_SEED (42) must differ from MAIN_SEED (42)" in same_seed_proc.stderr
+
+    # Create fake Stage-A Critic checkpoints for both 3user and 1user to test Stage-B pickup:
+    study_root = tmp_path / "colbench-user-aware-ppo"
+    ck_3u = (
+        study_root
+        / "warmup-vapo-3user-colbench-s30"
+        / "checkpoints/root/colbench-user-aware-ppo/w3u/critic/epoch0epochstep29globalstep29"
+    )
+    ck_1u = (
+        study_root
+        / "warmup-vapo-1user-27b-colbench-s30"
+        / "checkpoints/root/colbench-user-aware-ppo/w1u/critic/epoch0epochstep29globalstep29"
+    )
+    ck_3u.mkdir(parents=True)
+    ck_1u.mkdir(parents=True)
+
+    def _check_vapo_preset(preset: str) -> dict:
+        proc = subprocess.run(
+            [
+                "bash",
+                str(repo_root / "scripts" / "colbench" / "run_colbench_vapo.sh"),
+                preset,
+                "formal",
+                "--check-config",
+            ],
+            cwd=str(repo_root),
+            env={**os.environ, "COLBENCH_PPO_ARTIFACT_ROOT": str(tmp_path)},
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        marker = "ColBench PPO resolved summary:\n"
+        clean_out = re.sub(r"\x1b\[[0-9;]*m", "", proc.stdout)
+        return yaml.safe_load(clean_out[clean_out.index(marker) + len(marker) :])
+
+    w3 = _check_vapo_preset("warmup_3user")
+    assert w3["trial_name"] == "warmup-vapo-3user-colbench-s30"
+    assert w3["seed"] == 10042
+    assert w3["total_train_steps"] == 30
+    assert w3["num_critic_only_steps"] == 30
+    assert len(w3["user_pool"]) == 3
+    assert w3["critic_head_bias_init"] == 0.4753
+
+    w1 = _check_vapo_preset("warmup_1user_27b")
+    assert w1["trial_name"] == "warmup-vapo-1user-27b-colbench-s30"
+    assert w1["seed"] == 10042
+    assert w1["total_train_steps"] == 30
+    assert w1["num_critic_only_steps"] == 30
+    assert len(w1["user_pool"]) == 1
+    assert w1["critic_head_bias_init"] == 0.4767
+
+    m3 = _check_vapo_preset("3user_ensemble")
+    assert m3["trial_name"] == "colbench-vapo-3user-w30"
+    assert m3["seed"] == 42
+    assert m3["total_train_steps"] == 160
+    assert m3["num_critic_only_steps"] == 0
+    assert m3["critic_path"] == str(ck_3u)
+    assert len(m3["user_pool"]) == 3
+
+    m1 = _check_vapo_preset("1user_27b")
+    assert m1["trial_name"] == "colbench-vapo-1user-27b-w30"
+    assert m1["seed"] == 42
+    assert m1["total_train_steps"] == 160
+    assert m1["num_critic_only_steps"] == 0
+    assert m1["critic_path"] == str(ck_1u)
+    assert len(m1["user_pool"]) == 1
+
+    # End-to-end RJob submitter dry-runs for both `3user_ensemble` and `1user_27b` on `0111`:
+    for arm_name, exp_target, exp_unseen, exp_metric in (
+        ("3user_ensemble", "colbench-vapo-3user-w30", "unseen5", "eval/reward_mean"),
+        (
+            "1user_27b",
+            "colbench-vapo-1user-27b-w30",
+            "unseen7",
+            "eval/qwen38-27b/pass_frac",
+        ),
+    ):
+        dry = subprocess.run(
+            [
+                "bash",
+                str(
+                    repo_root
+                    / "scripts"
+                    / "colbench"
+                    / "submit_colbench_vapo_4gpu_rjob.sh"
+                ),
+                "--arm",
+                arm_name,
+                "--node-tag",
+                "0111",
+                "--priority",
+                "3",
+                "--dry-run",
+            ],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert exp_target in dry.stdout
+        assert f"pool={exp_unseen}" in dry.stdout
+        assert f"best_metric={exp_metric}" in dry.stdout
+        assert "steps=30, warmup_seed=10042" in dry.stdout
+        assert "steps=160, main_seed=42" in dry.stdout
+        assert (
+            "--positive-tags node/gpu-lg-cmc-h-h200-0111.host.h.pjlab.org.cn"
+            in dry.stdout
+        )
+        assert "--privileged" not in dry.stdout

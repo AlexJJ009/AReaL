@@ -326,9 +326,10 @@ class ColBenchPPOConfig(PPOConfig):
 
     def __post_init__(self) -> None:
         super().__post_init__()
-        if self.algorithm not in ("ppo", "grpo"):
+        if self.algorithm not in ("ppo", "grpo", "vapo"):
             raise ValueError(
-                f"ColBenchPPOConfig supports algorithm in ('ppo', 'grpo'), got {self.algorithm!r}"
+                "ColBenchPPOConfig supports algorithm in ('ppo', 'grpo', 'vapo'), "
+                f"got {self.algorithm!r}"
             )
         if self.experiment_mode not in ("formal", "qualification"):
             raise ValueError(
@@ -376,19 +377,26 @@ class ColBenchPPOConfig(PPOConfig):
             raise ValueError("actor.user_adv_norm must be a bool")
         if self.algorithm == "grpo" and self.critic is not None:
             raise ValueError("ColBench GRPO requires critic=None")
+        if self.algorithm == "vapo" and self.critic is None:
+            raise ValueError("ColBench VAPO requires a learned scalar critic")
         if (
             self.critic_user_memory
             or self.critic_user_scenario
             or self.user_loss_agg_mode != "none"
             or self.actor.user_adv_norm
-            or self.num_critic_only_steps > 0
             or self.critic_updates_before_actor > 0
         ):
             if self.algorithm != "ppo" or self.critic is None:
                 raise ValueError(
                     "critic_user_memory, critic_user_scenario, user_loss_agg_mode, "
-                    "actor.user_adv_norm, and critic warmup require algorithm='ppo' "
-                    "with a critic"
+                    "actor.user_adv_norm, and critic_updates_before_actor require "
+                    "algorithm='ppo' with a critic"
+                )
+        if self.num_critic_only_steps > 0:
+            if self.algorithm not in ("ppo", "vapo") or self.critic is None:
+                raise ValueError(
+                    "critic warmup (num_critic_only_steps > 0) requires "
+                    "algorithm in ('ppo', 'vapo') with a critic"
                 )
         for name in (
             "user_memory_window_long",
