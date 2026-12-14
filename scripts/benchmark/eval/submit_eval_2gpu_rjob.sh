@@ -84,7 +84,7 @@ trap cleanup_claim EXIT INT TERM
 
 $(rjob_emit_gpu_select "${NUM_GPUS}" eval "${PRIVILEGED}")
 EVAL_GPUS="\${FREE_ARR[0]},\${FREE_ARR[1]}"
-echo "=== Selected 2 clean GPUs for eval: EVAL_GPUS=\$EVAL_GPUS (from free: \$FREE_GPUS_CSV) ==="
+echo "=== Selected 2 clean GPUs for eval: EVAL_GPUS=\$EVAL_GPUS (from free: \$FREE_CSV) ==="
 
 JUDGE_ARGS=(--judge-mode local-fp8)
 if [[ "$JUDGE_MODE" == "external" && -n "$JUDGE_URL" ]]; then

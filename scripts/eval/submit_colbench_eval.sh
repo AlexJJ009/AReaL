@@ -23,8 +23,6 @@ REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 # shellcheck source=../../scripts/ailab/rjob_primitives.sh
 source "${REPO_ROOT}/scripts/ailab/rjob_primitives.sh"
 
-REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
-
 DO_SUBMIT=0
 NUM_GPUS="${NUM_GPUS:-4}"
 STAGE="${STAGE:-both}"

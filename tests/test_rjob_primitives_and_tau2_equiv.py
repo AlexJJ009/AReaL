@@ -902,3 +902,104 @@ def test_pod_prologue_options_are_additive():
         cwd=REPO_ROOT,
     )
     assert bad.returncode == 2
+
+
+# --------------------------------------------------------------------------- #
+# Tests: the selection segment actually runs under `set -u`
+#
+# `bash -n` only parses; it cannot see an unbound variable. Every launcher reads
+# the selection's outputs (`FREE_ARR`, `FREE_CSV`) right after the emitter, so a
+# stale name there is a crash on the real pod that nothing else here catches.
+# --------------------------------------------------------------------------- #
+
+# The segment runs from the emitter's first line through the launcher's own GPU
+# role assignment and the `Selected ...`/`Running standalone ...` echo that ends
+# it. Everything after that line needs GPFS, model weights or the network.
+_SEGMENT_START = "POD_GPU_COUNT="
+_SEGMENT_END_PREFIXES = ('echo "=== Selected', 'echo "=== Running standalone')
+
+# Idle indices SMI_EIGHT_CARDS reports, in the order the emitter picks them.
+_IDLE_CARDS = ["0", "1", "2", "4", "5", "6", "7"]
+
+
+def _gpu_selection_segment(pod_cmd: str, smi: Path) -> tuple[str, int]:
+    """Cut the executable GPU-selection segment out of a captured pod program.
+
+    Returns the segment with the driver swapped for `smi` and the back-off
+    removed, plus the `POD_GPU_COUNT` the launcher asked for.
+    """
+    lines = pod_cmd.splitlines()
+    starts = [i for i, ln in enumerate(lines) if ln.startswith(_SEGMENT_START)]
+    assert len(starts) == 1, f"expected one {_SEGMENT_START} line, got {len(starts)}"
+    start = starts[0]
+    end = next(
+        (
+            i
+            for i, ln in enumerate(lines[start:], start)
+            if ln.startswith(_SEGMENT_END_PREFIXES)
+        ),
+        None,
+    )
+    assert end is not None, "no GPU role-assignment echo found after the selection"
+
+    num_gpus = int(lines[start].split("=", 1)[1])
+    body = []
+    for ln in lines[start : end + 1]:
+        if ln.startswith("POD_NVIDIA_SMI="):
+            body.append(f"POD_NVIDIA_SMI={shlex.quote(str(smi))}")
+        elif ln.startswith("POD_GPU_RETRY_SLEEP="):
+            body.append("POD_GPU_RETRY_SLEEP=0")
+        else:
+            body.append(ln)
+    return "\n".join(body), num_gpus
+
+
+@pytest.mark.parametrize(
+    ("launcher", "args"),
+    ACTIVE_LAUNCHERS,
+    ids=[Path(p).stem for p, _ in ACTIVE_LAUNCHERS],
+)
+def test_launcher_gpu_selection_segment_executes_under_set_u(
+    tmp_path: Path, launcher: str, args: list[str]
+):
+    """Run each launcher's real selection segment against a fake driver.
+
+    `scripts/benchmark/eval/submit_eval_2gpu_rjob.sh` read `$FREE_GPUS_CSV`
+    after the extraction renamed it to `FREE_CSV`, which aborts the pod on its
+    first echo under `set -u`. A parse-only check passes that program.
+    """
+    pod_cmd = capture_pod_cmd(tmp_path, launcher, *args)
+    assert "FREE_GPUS_CSV" not in pod_cmd, (
+        f"{launcher} still reads FREE_GPUS_CSV; the emitter sets FREE_CSV"
+    )
+
+    smi = _fake_smi(tmp_path, "nvidia-smi-8", SMI_EIGHT_CARDS)
+    segment, num_gpus = _gpu_selection_segment(pod_cmd, smi)
+    script = tmp_path / "gpu_segment.sh"
+    script.write_text(
+        f'set -euo pipefail\n{segment}\nprintf "SELECTED=[%s]\\n" "${{FREE_ARR[*]}}"\n',
+        encoding="utf-8",
+    )
+    res = subprocess.run(
+        ["bash", str(script)], capture_output=True, text=True, check=False
+    )
+    assert res.returncode == 0, (
+        f"{launcher} GPU selection segment aborted (exit {res.returncode}):\n"
+        f"{res.stderr[-2000:]}\n{res.stdout[-2000:]}"
+    )
+
+    selected = res.stdout.rsplit("SELECTED=[", 1)[1].split("]", 1)[0].split()
+    assert selected == _IDLE_CARDS[:num_gpus], (
+        f"{launcher} selected {selected}, expected the first {num_gpus} idle cards"
+    )
+
+    summary = [
+        ln
+        for ln in res.stdout.splitlines()
+        if ln.startswith(("=== Selected", "=== Running standalone"))
+    ]
+    assert summary, f"{launcher} never printed its GPU role-assignment summary"
+    # Every role must have been filled from FREE_ARR, not left blank.
+    assert any(card in summary[-1] for card in selected), (
+        f"{launcher} summary names no selected GPU: {summary[-1]!r}"
+    )

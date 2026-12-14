@@ -397,6 +397,14 @@ echo "=== Selected 4 GPUs: gpu0_users_and_async_eval=\$COLBENCH_USER_GPU areal_3
 
 echo "=== [Precheck] GPFS disk space ==="
 df -h /root/phai-data
+# Fast-fail before booting the user servers: the first arm's
+# wait_for_gpfs_headroom runs after they are up and would otherwise hold a
+# 4-GPU pod for up to GPFS_WAIT_MAX_SEC on a disk that is already full.
+_avail_gib="\$(df -BG --output=avail /root/phai-data | tail -n 1 | tr -dc '0-9')"
+if [[ "\$_avail_gib" =~ ^[0-9]+$ ]] && (( _avail_gib < $MIN_FREE_GIB )); then
+  echo "ERROR: GPFS /root/phai-data only has \${_avail_gib} GiB free (< ${MIN_FREE_GIB} GiB required)." >&2
+  exit 1
+fi
 
 SEEN_USERS_RUNNING=0
 SEEN_USERS_MODE=""
