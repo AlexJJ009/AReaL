@@ -240,16 +240,20 @@ DEFAULT_JOB_NAME="${DEFAULT_JOB_NAME:0:46}"
 DEFAULT_JOB_NAME="${DEFAULT_JOB_NAME%-}"
 JOB_NAME="${JOB_NAME:-${DEFAULT_JOB_NAME}}"
 
-# Pre-flight CPU config verification for both Stage A and Stage B before rendering/submitting RJob.
-WARMUP_STEPS="${WARMUP_STEPS}" WARMUP_SEED="${WARMUP_SEED}" MAIN_SEED="${MAIN_SEED}" \
-TRAIN_STEPS="${TRAIN_STEPS}" TRAIN_EPOCHS="${TRAIN_EPOCHS}" CHECKPOINT_EVERY="${CHECKPOINT_EVERY}" \
-REQUIRE_ANSWER_FORMAT="${REQUIRE_ANSWER_FORMAT}" REWARD_MODE="${REWARD_MODE}" ONLINE_EVAL_ENABLED=0 \
-  bash "${REPO_ROOT}/scripts/colbench/run_colbench_vapo.sh" "${WARMUP_PRESET}" formal --check-config >/dev/null
+# Optional host-side Python `--check-config` (OFF by default so RJob submission on the
+# 3-core/6GiB shared AiLab dev host stays pure-Bash <0.1s without importing PyTorch/Arrow
+# over GPFS; `POD_CMD` always runs `--check-config` on the 32-core GPU worker at pod start).
+if [[ "${CHECK_CONFIG_ON_SUBMIT:-0}" == "1" ]]; then
+  WARMUP_STEPS="${WARMUP_STEPS}" WARMUP_SEED="${WARMUP_SEED}" MAIN_SEED="${MAIN_SEED}" \
+  TRAIN_STEPS="${TRAIN_STEPS}" TRAIN_EPOCHS="${TRAIN_EPOCHS}" CHECKPOINT_EVERY="${CHECKPOINT_EVERY}" \
+  REQUIRE_ANSWER_FORMAT="${REQUIRE_ANSWER_FORMAT}" REWARD_MODE="${REWARD_MODE}" ONLINE_EVAL_ENABLED=0 \
+    bash "${REPO_ROOT}/scripts/colbench/run_colbench_vapo.sh" "${WARMUP_PRESET}" formal --check-config >/dev/null
 
-WARMUP_STEPS="${WARMUP_STEPS}" WARMUP_SEED="${WARMUP_SEED}" MAIN_SEED="${MAIN_SEED}" \
-TRAIN_STEPS="${TRAIN_STEPS}" TRAIN_EPOCHS="${TRAIN_EPOCHS}" CHECKPOINT_EVERY="${CHECKPOINT_EVERY}" \
-REQUIRE_ANSWER_FORMAT="${REQUIRE_ANSWER_FORMAT}" REWARD_MODE="${REWARD_MODE}" ONLINE_EVAL_ENABLED=0 \
-  bash "${REPO_ROOT}/scripts/colbench/run_colbench_vapo.sh" "${MAIN_PRESET}" formal --check-config >/dev/null
+  WARMUP_STEPS="${WARMUP_STEPS}" WARMUP_SEED="${WARMUP_SEED}" MAIN_SEED="${MAIN_SEED}" \
+  TRAIN_STEPS="${TRAIN_STEPS}" TRAIN_EPOCHS="${TRAIN_EPOCHS}" CHECKPOINT_EVERY="${CHECKPOINT_EVERY}" \
+  REQUIRE_ANSWER_FORMAT="${REQUIRE_ANSWER_FORMAT}" REWARD_MODE="${REWARD_MODE}" ONLINE_EVAL_ENABLED=0 \
+    bash "${REPO_ROOT}/scripts/colbench/run_colbench_vapo.sh" "${MAIN_PRESET}" formal --check-config >/dev/null
+fi
 
 echo "=== [ColBench VAPO 4-GPU Plan] ==="
 echo "  arm             : ${CANON_ARM} (users=${USERS_MODE})"
@@ -514,6 +518,10 @@ VAPO_ENV=(
 
 (
   flock -n 9 || { echo "ERROR: Lock held for $TARGET_DIR" >&2; exit 1; }
+  echo "=== [Precheck] Verifying Stage-A and Stage-B VAPO configs inside GPU pod ==="
+  env "\${VAPO_ENV[@]}" bash "\$REPO/scripts/colbench/run_colbench_vapo.sh" "$WARMUP_PRESET" formal --check-config >/dev/null
+  env "\${VAPO_ENV[@]}" bash "\$REPO/scripts/colbench/run_colbench_vapo.sh" "$MAIN_PRESET" formal --check-config >/dev/null
+
   if find "\$STUDY_ROOT/$WARMUP_DIR/checkpoints" -type d -path "*/critic/*globalstep${WARMUP_FINAL_GLOBALSTEP}" 2>/dev/null | grep -q .; then
     echo "=== SKIP Stage-A VAPO Value-Pretraining ($WARMUP_DIR globalstep${WARMUP_FINAL_GLOBALSTEP} already complete) ==="
   else
