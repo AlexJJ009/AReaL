@@ -1,0 +1,75 @@
+# ColBench-Backend 3-User Heterogeneous Pool Async GRPO Configuration (1x Compute).
+#
+# Matched 1-to-1 with ColBench PPO (160 steps x 128 episodes/step = 20,480 episodes,
+# ~2.05 dataset-equivalent epochs over 10,000 train.jsonl tasks) and Tau2 GRPO
+# (scripts/tau2/run_tau2_grpo.sh 3user-groupmixed):
+#   - 16 prompts/step x 8 group rollouts/prompt = 128 episodes/step (625 steps/epoch
+#     available -> total_train_epochs=1, total_train_steps=160).
+#   - SCOPE-style within-group 3-user cycling: econfig.user_sampling=group_mixed.
+#   - Optimized 4-GPU H200 layout (no 4B Critic):
+#       GPU 0    : 3 local Seen Qwen user simulators (rebalanced 0.48/0.26/0.14)
+#       GPU 1    : SGLang rollout (sglang:d1p1t1, L1 RadixCache ON across all 8 group
+#                  rollouts, mem_fraction_static=0.85, max_running_requests=128)
+#       GPU 2..3 : FSDP2 Actor only (fsdp:d2p1t1, max_tokens_per_mb=49152 utilizing
+#                  freed Critic VRAM for 3x larger packed FlashAttention-2 passes)
+defaults:
+  - config_colbench_multi_user_ppo
+  - _self_
+
+experiment_name: colbench-grpo-baseline
+trial_name: ${oc.env:COLBENCH_TRIAL_NAME,colbench-grpo-3user-groupmixed}
+algorithm: grpo
+total_train_epochs: 1
+total_train_steps: 160
+num_critic_only_steps: 0
+critic_updates_before_actor: 0
+train_batch_episodes: 128
+
+critic: null
+
+user_memory_enabled: true
+user_loss_agg_mode: none
+user_grad_cosine_freq: 0
+critic_user_memory: false
+critic_user_scenario: false
+
+train_dataset:
+  batch_size: 16
+
+gconfig:
+  n_samples: 8
+
+rollout:
+  backend: sglang:d1p1t1
+  max_concurrent_rollouts: 32
+  queue_size: 64
+
+sglang:
+  mem_fraction_static: 0.85
+  max_running_requests: 128
+
+actor:
+  backend: fsdp:d2p1t1
+  mb_spec:
+    n_mbs: 1
+    max_tokens_per_mb: 49152
+    packing_algorithm: ffd
+  eps_clip: 0.2
+  eps_clip_higher: 0.28
+  kl_ctl: 0.0
+  adv_norm: null
+  critic_gae_lambda: null
+  reward_norm:
+    mean_level: group
+    std_level: group
+    group_size: 8
+    mean_leave1out: false
+    std_unbiased: true
+    eps: 1.0e-5
+
+econfig:
+  user_sampling: group_mixed
+
+stats_logger:
+  wandb:
+    tags: [colbench-backend, grpo, qwen3-4b-instruct, multi-user-grpo]

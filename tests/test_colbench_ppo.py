@@ -1458,3 +1458,114 @@ def test_critic_user_scenario_privileged_reference_prefix_and_isolation(
         rtol=0.0,
         atol=0.0,
     )
+
+
+def test_colbench_grpo_3user_groupmixed_recipe_and_launchers(tmp_path: Path) -> None:
+    """Verify 4-GPU ColBench 3-user group-mixed GRPO config, contracts, and CLI dry-runs."""
+    import copy
+    import subprocess
+
+    from examples.colbench.trainer import ColBenchPPOTrainer
+
+    repo_root = Path(__file__).resolve().parents[1]
+    cfg_path = (
+        repo_root / "examples" / "colbench" / "config_colbench_multi_user_grpo.yaml"
+    )
+    cfg, _ = load_expr_config(
+        [
+            "--config",
+            str(cfg_path),
+            f"cluster.fileroot={tmp_path}",
+            "online_eval_enabled=false",
+            "async_eval_policy_url=null",
+        ],
+        ColBenchPPOConfig,
+    )
+    validate_colbench_recipe(cfg)
+    ColBenchPPOTrainer.validate_config(cfg)
+
+    train_ds, _, _ = build_colbench_datasets(cfg, allow_placeholder=True)
+    sched = bind_schedule_and_episodes(cfg, len(train_ds))
+
+    assert cfg.algorithm == "grpo"
+    assert cfg.critic is None
+    assert cfg.econfig.user_sampling == "group_mixed"
+    assert len(cfg.econfig.user_pool) == 3
+    assert cfg.train_batch_episodes == 128
+    assert cfg.train_dataset.batch_size == 16
+    assert cfg.gconfig.n_samples == 8
+    assert sched["steps_per_epoch"] == 625
+    assert sched["total_train_steps"] == 160
+    assert sched["effective_episodes"] == 20480
+    assert sched["effective_epochs_equivalent"] == 2.048
+    assert cfg.actor.adv_norm is None
+    assert cfg.actor.reward_norm is not None
+    assert (
+        cfg.actor.reward_norm.mean_level,
+        cfg.actor.reward_norm.std_level,
+        cfg.actor.reward_norm.group_size,
+    ) == ("group", "group", 8)
+    assert cfg.actor.optimizer.lr == 1.0e-6
+    assert cfg.actor.eps_clip == 0.2
+    assert cfg.actor.eps_clip_higher == 0.28
+    assert cfg.actor.mb_spec.max_tokens_per_mb == 49152
+    assert cfg.sglang.mem_fraction_static == 0.85
+    assert cfg.sglang.max_running_requests == 128
+
+    # Negative guards: verify contract checks actually fail on broken GRPO configs.
+    bad_group = copy.deepcopy(cfg)
+    assert bad_group.actor.reward_norm is not None
+    bad_group.actor.reward_norm.group_size = 4
+    with pytest.raises(ValueError, match="reward_norm matching n_samples=8"):
+        validate_colbench_recipe(bad_group)
+
+    with pytest.raises(ValueError, match="require algorithm='ppo' with a critic"):
+        load_expr_config(
+            [
+                "--config",
+                str(cfg_path),
+                f"cluster.fileroot={tmp_path}",
+                "critic_user_scenario=true",
+            ],
+            ColBenchPPOConfig,
+        )
+
+    # End-to-end launcher dry-runs (`run_colbench_grpo.sh --check-config` and `submit_colbench_train.sh --dry-run`):
+    chk = subprocess.run(
+        [
+            "bash",
+            str(repo_root / "scripts" / "colbench" / "run_colbench_grpo.sh"),
+            "3user-groupmixed",
+            "formal",
+            "--check-config",
+        ],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "algorithm: grpo" in chk.stdout + chk.stderr
+    assert "effective_episodes: 20480" in chk.stdout + chk.stderr
+
+    sub = subprocess.run(
+        [
+            "bash",
+            str(repo_root / "scripts" / "train" / "submit_colbench_train.sh"),
+            "--arm",
+            "grpo_3user_groupmixed",
+            "--checkpoint-every",
+            "20",
+            "--node-tag",
+            "gpu-lg-cmc-h-h200-0111.host.h.pjlab.org.cn",
+            "--priority",
+            "5",
+            "--dry-run",
+        ],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "arm=grpo_3user_groupmixed" in sub.stdout
+    assert "epochs=1 steps=160 ckpt_every=20" in sub.stdout
+    assert "--privileged" not in sub.stdout

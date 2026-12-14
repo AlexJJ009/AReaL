@@ -51,7 +51,9 @@ Usage: submit_colbench_train.sh [options] [--dry-run|--submit]
 
 Options:
   --arm NAME                   Arm preset or 'custom' (auto-selected when composable flags are given):
-                               1user_whiten | 3user_whiten | 3user_whiten_w20 | warmup | warmup_blind |
+                               1user_whiten | 3user_whiten | 3user_whiten_w20 |
+                               grpo_3user_groupmixed | grpo_3user_promptfixed | grpo_1user_27b |
+                               warmup | warmup_blind |
                                uacritic_emalen | uacritic_userseq128 | uacritic_bal |
                                uacritic_turn_mean | uacritic_turn_sqrt |
                                uacritic_userwhiten_bal | uacritic_userwhiten_turn_mean |
@@ -126,10 +128,10 @@ fi
 
 BASE_ARM="${ARM%_nowarm}"
 case "${BASE_ARM}" in
-  all|custom|3user_whiten_w20|warmup_blind|uacritic_3arms|uacritic_turn_2arms|uacritic_userwhiten_2arms|1user_whiten|3user_whiten|uacritic_emalen|uacritic_userseq128|uacritic_bal|uacritic_turn_mean|uacritic_turn_sqrt|turn_mean|turn_sqrt|uacritic_userwhiten_bal|uacritic_userwhiten_turn_mean|uacritic_userwhiten_turn_sqrt|userwhiten_bal|userwhiten_turn_mean|userwhiten_turn_sqrt|warmup) ;;
+  all|custom|grpo_3user_groupmixed|grpo_3user_promptfixed|grpo_1user_27b|3user_whiten_w20|warmup_blind|uacritic_3arms|uacritic_turn_2arms|uacritic_userwhiten_2arms|1user_whiten|3user_whiten|uacritic_emalen|uacritic_userseq128|uacritic_bal|uacritic_turn_mean|uacritic_turn_sqrt|turn_mean|turn_sqrt|uacritic_userwhiten_bal|uacritic_userwhiten_turn_mean|uacritic_userwhiten_turn_sqrt|userwhiten_bal|userwhiten_turn_mean|userwhiten_turn_sqrt|warmup) ;;
   *) echo "ERROR: Unsupported --arm '${ARM}'" >&2; exit 2 ;;
 esac
-if [[ "${ARM}" == *_nowarm && ( "${BASE_ARM}" == "1user_whiten" || "${BASE_ARM}" == "3user_whiten" || "${BASE_ARM}" == "3user_whiten_w20" || "${BASE_ARM}" == "warmup" || "${BASE_ARM}" == "warmup_blind" || "${BASE_ARM}" == "custom" || "${BASE_ARM}" == "all" ) ]]; then
+if [[ "${ARM}" == *_nowarm && ( "${BASE_ARM}" == "1user_whiten" || "${BASE_ARM}" == "3user_whiten" || "${BASE_ARM}" == "3user_whiten_w20" || "${BASE_ARM}" == grpo_* || "${BASE_ARM}" == "warmup" || "${BASE_ARM}" == "warmup_blind" || "${BASE_ARM}" == "custom" || "${BASE_ARM}" == "all" ) ]]; then
   echo "ERROR: _nowarm suffix is only valid on uacritic_* presets (got '${ARM}')" >&2
   exit 2
 fi
@@ -142,8 +144,14 @@ if ! [[ "${CHECKPOINT_EVERY}" =~ ^[0-9]+$ ]] || (( CHECKPOINT_EVERY < 1 )); then
   echo "ERROR: --checkpoint-every must be a positive integer (got '${CHECKPOINT_EVERY}')" >&2
   exit 2
 fi
+STEPS_PER_EPOCH=78
+if [[ "${BASE_ARM}" == grpo_* ]]; then
+  STEPS_PER_EPOCH=625
+fi
 if [[ -z "${TRAIN_EPOCHS}" ]]; then
-  if (( TRAIN_STEPS <= 234 )); then
+  if [[ "${BASE_ARM}" == grpo_* ]]; then
+    TRAIN_EPOCHS=$(( (TRAIN_STEPS + 624) / 625 ))
+  elif (( TRAIN_STEPS <= 234 )); then
     TRAIN_EPOCHS=3
   else
     TRAIN_EPOCHS=$(( (TRAIN_STEPS + 77) / 78 ))
@@ -153,8 +161,8 @@ if ! [[ "${TRAIN_EPOCHS}" =~ ^[0-9]+$ ]] || (( TRAIN_EPOCHS < 1 )); then
   echo "ERROR: --train-epochs must be a positive integer (got '${TRAIN_EPOCHS}')" >&2
   exit 2
 fi
-if (( TRAIN_STEPS > TRAIN_EPOCHS * 78 )); then
-  echo "ERROR: --train-steps (${TRAIN_STEPS}) exceeds --train-epochs (${TRAIN_EPOCHS}) * 78 steps/epoch = $(( TRAIN_EPOCHS * 78 ))" >&2
+if (( TRAIN_STEPS > TRAIN_EPOCHS * STEPS_PER_EPOCH )); then
+  echo "ERROR: --train-steps (${TRAIN_STEPS}) exceeds --train-epochs (${TRAIN_EPOCHS}) * ${STEPS_PER_EPOCH} steps/epoch = $(( TRAIN_EPOCHS * STEPS_PER_EPOCH ))" >&2
   exit 2
 fi
 
@@ -164,7 +172,7 @@ if [[ "${REQUIRE_ANSWER_FORMAT}" != "0" && "${REQUIRE_ANSWER_FORMAT}" != "1" ]];
 fi
 
 EFF_USERS="${COLBENCH_USERS}"
-if [[ "${BASE_ARM}" == "1user_whiten" ]]; then
+if [[ "${BASE_ARM}" == "1user_whiten" || "${BASE_ARM}" == "grpo_1user_27b" ]]; then
   EFF_USERS="1user"
 fi
 if [[ "${POST_TRAIN_UNSEEN_POOL}" == "auto" ]]; then

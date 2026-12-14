@@ -374,15 +374,21 @@ class ColBenchPPOConfig(PPOConfig):
             raise ValueError("user_grad_cosine_freq must be a non-negative integer")
         if not isinstance(self.actor.user_adv_norm, bool):
             raise ValueError("actor.user_adv_norm must be a bool")
+        if self.algorithm == "grpo" and self.critic is not None:
+            raise ValueError("ColBench GRPO requires critic=None")
         if (
             self.critic_user_memory
+            or self.critic_user_scenario
             or self.user_loss_agg_mode != "none"
             or self.actor.user_adv_norm
+            or self.num_critic_only_steps > 0
+            or self.critic_updates_before_actor > 0
         ):
             if self.algorithm != "ppo" or self.critic is None:
                 raise ValueError(
-                    "critic_user_memory, user_loss_agg_mode, and actor.user_adv_norm "
-                    "require algorithm='ppo' with a critic"
+                    "critic_user_memory, critic_user_scenario, user_loss_agg_mode, "
+                    "actor.user_adv_norm, and critic warmup require algorithm='ppo' "
+                    "with a critic"
                 )
         for name in (
             "user_memory_window_long",

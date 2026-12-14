@@ -9,6 +9,9 @@
 #   uacritic_userseq128  Arm 2: Full UA-PPO on 3 Qwen users (warm-started from warmup)
 #   3user_whiten         Arm 3: Standard 3-user PPO with batch-whitened GAE
 #   3user_whiten_w20     Reverse control: 3-user batch-whitened PPO warm-started from warmup_blind
+#   grpo_3user_groupmixed   3-user Async GRPO baseline (16x8=128, group_mixed cycling, 1x compute)
+#   grpo_3user_promptfixed  3-user Async GRPO baseline (16x8=128, prompt-fixed stratified)
+#   grpo_1user_27b          Single-user (27B) Async GRPO baseline (16x8=128)
 #   uacritic_bal         Optional ablation: UA-Critic + user_bal (token-balanced)
 #   uacritic_emalen      Optional ablation: UA-Critic + user_ema_len (per-user EMA mean length)
 #   uacritic_turn_mean   UA-Critic + turn_mean (Actor turn-mean, floor 64, cross-turn sum)
@@ -107,7 +110,9 @@ else
 fi
 TRAIN_STEPS="${TRAIN_STEPS:-160}"
 if [[ -z "${TRAIN_EPOCHS:-}" ]]; then
-  if (( TRAIN_STEPS <= 234 )); then
+  if [[ "${PRESET}" == grpo_* || "${PRESET}" == 3user_groupmixed || "${PRESET}" == 3user_promptfixed ]]; then
+    TRAIN_EPOCHS=$(( (TRAIN_STEPS + 624) / 625 ))
+  elif (( TRAIN_STEPS <= 234 )); then
     TRAIN_EPOCHS=3
   else
     TRAIN_EPOCHS=$(( (TRAIN_STEPS + 77) / 78 ))
@@ -145,6 +150,9 @@ BLIND_WARMUP_ARM="${BLIND_WARMUP_ARM:-warmup-blind-3user-colbench-s${WARMUP_STEP
 ARM_1USER="${ARM_1USER:-colbench-base-1user-27b-whiten${SUFFIX_TAG}}"
 ARM_3USER="${ARM_3USER:-colbench-base-3user-whiten${SUFFIX_TAG}}"
 ARM_3USER_W20="${ARM_3USER_W20:-colbench-base-3user-whiten-w${WARMUP_STEPS}${SUFFIX_TAG}}"
+ARM_GRPO_3USER_GM="${ARM_GRPO_3USER_GM:-colbench-grpo-3user-groupmixed${SUFFIX_TAG}}"
+ARM_GRPO_3USER_PF="${ARM_GRPO_3USER_PF:-colbench-grpo-3user-promptfixed${SUFFIX_TAG}}"
+ARM_GRPO_1USER="${ARM_GRPO_1USER:-colbench-grpo-1user-27b${SUFFIX_TAG}}"
 ARM_UASEQ="${ARM_UASEQ:-colbench-m1-uacritic-userseq${USER_SEQ_MIN_TOKENS}-${WARM_TAG}${SUFFIX_TAG}}"
 ARM_UABAL="${ARM_UABAL:-colbench-m1-uacritic-bal-${WARM_TAG}${SUFFIX_TAG}}"
 ARM_UAEMA="${ARM_UAEMA:-colbench-m1-uacritic-emalen-${WARM_TAG}${SUFFIX_TAG}}"
@@ -285,6 +293,58 @@ case "${PRESET}" in
       "user_grad_cosine_freq=${GRAD_COS_FREQ}"
     )
     append_blind_warmup_overrides_if_enabled
+    ;;
+  grpo_3user_groupmixed|3user_groupmixed)
+    ARM="${COLBENCH_ARM_NAME:-${ARM_GRPO_3USER_GM}}"
+    CONFIG_NAME="config_colbench_multi_user_grpo.yaml"
+    USE_WARMUP=0
+    PRUNE_CRITIC_DURING_TRAIN=0
+    PRESET_OVRS=(
+      "total_train_epochs=${TRAIN_EPOCHS}"
+      "total_train_steps=${TRAIN_STEPS}"
+      "econfig.user_sampling=group_mixed"
+      "rollout.backend=${COLBENCH_GRPO_ROLLOUT_BACKEND:-sglang:d1p1t1}"
+      "actor.backend=${COLBENCH_GRPO_ACTOR_BACKEND:-fsdp:d2p1t1}"
+      "actor.mb_spec.max_tokens_per_mb=${COLBENCH_GRPO_MAX_TOKENS_MB:-49152}"
+      "actor.eps_clip_higher=${COLBENCH_GRPO_EPS_CLIP_HIGHER:-0.28}"
+      "sglang.mem_fraction_static=${COLBENCH_GRPO_SGLANG_MEM_FRAC:-0.85}"
+      "sglang.max_running_requests=${COLBENCH_GRPO_SGLANG_MAX_REQ:-128}"
+    )
+    ;;
+  grpo_3user_promptfixed|3user_promptfixed)
+    ARM="${COLBENCH_ARM_NAME:-${ARM_GRPO_3USER_PF}}"
+    CONFIG_NAME="config_colbench_multi_user_grpo.yaml"
+    USE_WARMUP=0
+    PRUNE_CRITIC_DURING_TRAIN=0
+    PRESET_OVRS=(
+      "total_train_epochs=${TRAIN_EPOCHS}"
+      "total_train_steps=${TRAIN_STEPS}"
+      "econfig.user_sampling=stratified"
+      "rollout.backend=${COLBENCH_GRPO_ROLLOUT_BACKEND:-sglang:d1p1t1}"
+      "actor.backend=${COLBENCH_GRPO_ACTOR_BACKEND:-fsdp:d2p1t1}"
+      "actor.mb_spec.max_tokens_per_mb=${COLBENCH_GRPO_MAX_TOKENS_MB:-49152}"
+      "actor.eps_clip_higher=${COLBENCH_GRPO_EPS_CLIP_HIGHER:-0.28}"
+      "sglang.mem_fraction_static=${COLBENCH_GRPO_SGLANG_MEM_FRAC:-0.85}"
+      "sglang.max_running_requests=${COLBENCH_GRPO_SGLANG_MAX_REQ:-128}"
+    )
+    ;;
+  grpo_1user_27b)
+    ARM="${COLBENCH_ARM_NAME:-${ARM_GRPO_1USER}}"
+    CONFIG_NAME="config_colbench_multi_user_grpo.yaml"
+    USE_WARMUP=0
+    PRUNE_CRITIC_DURING_TRAIN=0
+    PRESET_OVRS=(
+      "total_train_epochs=${TRAIN_EPOCHS}"
+      "total_train_steps=${TRAIN_STEPS}"
+      "econfig.user_pool=[]"
+      "econfig.user_sampling=stratified"
+      "rollout.backend=${COLBENCH_GRPO_ROLLOUT_BACKEND:-sglang:d1p1t1}"
+      "actor.backend=${COLBENCH_GRPO_ACTOR_BACKEND:-fsdp:d2p1t1}"
+      "actor.mb_spec.max_tokens_per_mb=${COLBENCH_GRPO_MAX_TOKENS_MB:-49152}"
+      "actor.eps_clip_higher=${COLBENCH_GRPO_EPS_CLIP_HIGHER:-0.28}"
+      "sglang.mem_fraction_static=${COLBENCH_GRPO_SGLANG_MEM_FRAC:-0.85}"
+      "sglang.max_running_requests=${COLBENCH_GRPO_SGLANG_MAX_REQ:-128}"
+    )
     ;;
   uacritic_userseq128|user_seq)
     ARM="${COLBENCH_ARM_NAME:-${ARM_UASEQ}}"

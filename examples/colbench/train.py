@@ -375,6 +375,73 @@ def validate_colbench_recipe(config: ColBenchPPOConfig) -> None:
                 "ColBench async PPO requires decoupled loss, recompute_logprob, "
                 "token ratio mask > 5.0, and max_head_offpolicyness=2"
             )
+    elif config.algorithm == "grpo":
+        actor_is_local = _safe_is_dir(Path(actor.path))
+        if not actor_is_local and actor.path != PINNED_ACTOR_MODEL:
+            raise ValueError(
+                f"ColBench GRPO requires pinned actor {PINNED_ACTOR_MODEL!r} "
+                f"(or an existing local snapshot dir), got {actor.path!r}"
+            )
+        if critic is not None:
+            raise ValueError("ColBench GRPO requires critic=None")
+        if samples < 2 or (config.experiment_mode == "formal" and samples != 8):
+            raise ValueError(
+                f"ColBench formal GRPO requires gconfig.n_samples=8 (>=2 in qualification), got {samples}"
+            )
+        reward_norm = actor.reward_norm
+        if reward_norm is None or (
+            reward_norm.mean_level,
+            reward_norm.std_level,
+            reward_norm.group_size,
+        ) != ("group", "group", samples):
+            raise ValueError(
+                f"ColBench GRPO requires group reward_norm matching n_samples={samples}"
+            )
+        if not (
+            not actor.use_direct_dis_loss
+            and not actor.use_sapo_loss
+            and not actor.use_cispo_loss
+            and actor.eps_clip == 0.2
+            and actor.eps_clip_higher in (0.2, 0.28)
+            and actor.discount == 1.0
+            and actor.reward_scaling == 1.0
+            and actor.reward_bias == 0.0
+            and actor.adv_norm is None
+            and not actor.user_adv_norm
+            and not actor.overlong_reward_penalty
+            and not config.gconfig.reward_normalization
+            and config.num_critic_only_steps == 0
+            and config.critic_updates_before_actor == 0
+            and config.ref is None
+            and config.teacher is None
+            and actor.kl_ctl == 0.0
+        ):
+            raise ValueError(
+                "ColBench GRPO contract violated: expected eps_clip=0.2, "
+                "eps_clip_higher in {0.2, 0.28}, gamma=1.0, group reward_norm, "
+                "no adv_norm/critic/KL/ref"
+            )
+        rejection = actor.rejection_sampling
+        if not (
+            actor.use_decoupled_loss
+            and actor.recompute_logprob
+            and actor.prox_logp_method == "recompute"
+            and actor.importance_sampling_level == "token"
+            and config.rollout.max_head_offpolicyness == 2
+            and rejection is not None
+            and (
+                rejection.level,
+                rejection.action,
+                rejection.metric,
+                rejection.upper,
+                rejection.lower,
+            )
+            == ("token", "mask", "ratio", 5.0, None)
+        ):
+            raise ValueError(
+                "ColBench async GRPO requires decoupled loss, recompute_logprob, "
+                "token ratio mask > 5.0, and max_head_offpolicyness=2"
+            )
 
     if config.online_eval_enabled:
         if config.eval_gconfig is None or config.eval_gconfig.temperature != 0.0:
@@ -473,6 +540,9 @@ def colbench_config_summary(
         "eval_tasks": eval_items,
         "dataset_sources": sources,
         "train_batch_episodes": config.train_batch_episodes,
+        "train_batch_prompts": config.train_dataset.batch_size,
+        "n_samples": config.gconfig.n_samples,
+        "user_sampling": config.econfig.user_sampling,
         "steps_per_epoch": schedule["steps_per_epoch"],
         "total_train_epochs": config.total_train_epochs,
         "total_train_steps": schedule["total_train_steps"],
@@ -481,7 +551,18 @@ def colbench_config_summary(
         "effective_epochs_equivalent": schedule["effective_epochs_equivalent"],
         "actor_lr": config.actor.optimizer.lr,
         "critic_lr": config.critic.optimizer.lr if config.critic else None,
+        "eps_clip": config.actor.eps_clip,
+        "eps_clip_higher": config.actor.eps_clip_higher,
         "critic_head_bias_init": config.critic_head_bias_init,
+        "reward_norm_mean_level": (
+            config.actor.reward_norm.mean_level if config.actor.reward_norm else None
+        ),
+        "reward_norm_std_level": (
+            config.actor.reward_norm.std_level if config.actor.reward_norm else None
+        ),
+        "reward_norm_group_size": (
+            config.actor.reward_norm.group_size if config.actor.reward_norm else None
+        ),
         "adv_norm_mean_level": (
             config.actor.adv_norm.mean_level if config.actor.adv_norm else None
         ),

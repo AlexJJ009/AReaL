@@ -53,7 +53,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     *)
-      echo "Usage: $0 [--arm all|custom|3user_whiten_w20|warmup_blind|uacritic_3arms|uacritic_turn_2arms|uacritic_userwhiten_2arms|1user_whiten|uacritic_userseq128|uacritic_emalen|uacritic_bal|uacritic_turn_mean|uacritic_turn_sqrt|uacritic_userwhiten_bal|uacritic_userwhiten_turn_mean|uacritic_userwhiten_turn_sqrt|3user_whiten|warmup|*_nowarm] [--submit-3jobs] [--dry-run|--submit]" >&2
+      echo "Usage: $0 [--arm all|custom|grpo_3user_groupmixed|grpo_3user_promptfixed|grpo_1user_27b|3user_whiten_w20|warmup_blind|uacritic_3arms|uacritic_turn_2arms|uacritic_userwhiten_2arms|1user_whiten|uacritic_userseq128|uacritic_emalen|uacritic_bal|uacritic_turn_mean|uacritic_turn_sqrt|uacritic_userwhiten_bal|uacritic_userwhiten_turn_mean|uacritic_userwhiten_turn_sqrt|3user_whiten|warmup|*_nowarm] [--submit-3jobs] [--dry-run|--submit]" >&2
       exit 2
       ;;
   esac
@@ -97,7 +97,9 @@ else
 fi
 TRAIN_STEPS="${TRAIN_STEPS:-160}"
 if [[ -z "${TRAIN_EPOCHS:-}" ]]; then
-  if (( TRAIN_STEPS <= 234 )); then
+  if [[ "${BASE_TARGET_ARM}" == grpo_* ]]; then
+    TRAIN_EPOCHS=$(( (TRAIN_STEPS + 624) / 625 ))
+  elif (( TRAIN_STEPS <= 234 )); then
     TRAIN_EPOCHS=3
   else
     TRAIN_EPOCHS=$(( (TRAIN_STEPS + 77) / 78 ))
@@ -132,9 +134,17 @@ PER_GPU_EVAL_CONCURRENCY="${PER_GPU_EVAL_CONCURRENCY:-160}"
 STAGE2_EVAL_CONCURRENCY="${STAGE2_EVAL_CONCURRENCY:-192}"
 MIN_FREE_GIB="${MIN_FREE_GIB:-45}"
 EXPECTED_CKPTS=$(( (TRAIN_STEPS + CHECKPOINT_EVERY - 1) / CHECKPOINT_EVERY ))
-AUTO_BETWEEN_GIB=$(( EXPECTED_CKPTS * 8 + 26 ))
-if (( AUTO_BETWEEN_GIB < 140 )); then
-  AUTO_BETWEEN_GIB=140
+if [[ "${BASE_TARGET_ARM}" == grpo_* ]]; then
+  # GRPO has no 4B Critic checkpoint saves (~8 GiB/ckpt vs ~16 GiB/ckpt for PPO).
+  AUTO_BETWEEN_GIB=$(( EXPECTED_CKPTS * 8 + 16 ))
+  if (( AUTO_BETWEEN_GIB < 80 )); then
+    AUTO_BETWEEN_GIB=80
+  fi
+else
+  AUTO_BETWEEN_GIB=$(( EXPECTED_CKPTS * 8 + 26 ))
+  if (( AUTO_BETWEEN_GIB < 140 )); then
+    AUTO_BETWEEN_GIB=140
+  fi
 fi
 BETWEEN_ARM_MIN_FREE_GIB="${BETWEEN_ARM_MIN_FREE_GIB:-${AUTO_BETWEEN_GIB}}"
 GPFS_WAIT_MAX_SEC="${GPFS_WAIT_MAX_SEC:-14400}"
@@ -153,6 +163,9 @@ ARM_UAUSERWHITENTURNMEAN="${ARM_UAUSERWHITENTURNMEAN:-colbench-m1-uacritic-userw
 ARM_UAUSERWHITENTURNSQRT="${ARM_UAUSERWHITENTURNSQRT:-colbench-m1-uacritic-userwhiten-turnsqrt${USER_TURN_MIN_TOKENS}-${WARM_TAG}${SUFFIX_TAG}}"
 ARM_3USER="${ARM_3USER:-colbench-base-3user-whiten${SUFFIX_TAG}}"
 ARM_3USER_W20="${ARM_3USER_W20:-colbench-base-3user-whiten-w${WARMUP_STEPS}${SUFFIX_TAG}}"
+ARM_GRPO_3USER_GM="${ARM_GRPO_3USER_GM:-colbench-grpo-3user-groupmixed${SUFFIX_TAG}}"
+ARM_GRPO_3USER_PF="${ARM_GRPO_3USER_PF:-colbench-grpo-3user-promptfixed${SUFFIX_TAG}}"
+ARM_GRPO_1USER="${ARM_GRPO_1USER:-colbench-grpo-1user-27b${SUFFIX_TAG}}"
 ARM_CUSTOM="${ARM_CUSTOM:-}"
 
 COLBENCH_USERS="${COLBENCH_USERS:-3user}"
@@ -169,6 +182,9 @@ RUN_BLIND_WARMUP_ONLY=0
 RUN_NEEDS_BLIND_WARMUP=0
 RUN_NEEDS_UACRITIC_WARMUP=0
 RUN_3USER_WHITEN_W20=0
+RUN_GRPO_3USER_GM=0
+RUN_GRPO_3USER_PF=0
+RUN_GRPO_1USER=0
 RUN_CUSTOM=0
 RUN_UACRITIC_BAL=0
 RUN_UACRITIC_EMALEN=0
@@ -278,6 +294,30 @@ case "${BASE_TARGET_ARM}" in
     USE_WARMUP=1
     DEFAULT_JOB_NAME="lgx-colbench-3user-whiten-w20-4gpu"
     ;;
+  grpo_3user_groupmixed|3user_groupmixed)
+    RUN_1USER_WHITEN=0
+    RUN_UACRITIC_USERSEQ=0
+    RUN_3USER_WHITEN=0
+    RUN_GRPO_3USER_GM=1
+    USE_WARMUP=0
+    DEFAULT_JOB_NAME="lgx-colbench-grpo-3user-gm-4gpu"
+    ;;
+  grpo_3user_promptfixed|3user_promptfixed)
+    RUN_1USER_WHITEN=0
+    RUN_UACRITIC_USERSEQ=0
+    RUN_3USER_WHITEN=0
+    RUN_GRPO_3USER_PF=1
+    USE_WARMUP=0
+    DEFAULT_JOB_NAME="lgx-colbench-grpo-3user-pf-4gpu"
+    ;;
+  grpo_1user_27b)
+    RUN_1USER_WHITEN=0
+    RUN_UACRITIC_USERSEQ=0
+    RUN_3USER_WHITEN=0
+    RUN_GRPO_1USER=1
+    USE_WARMUP=0
+    DEFAULT_JOB_NAME="lgx-colbench-grpo-1user-27b-4gpu"
+    ;;
   warmup_blind)
     RUN_BLIND_WARMUP_ONLY=1
     RUN_1USER_WHITEN=0
@@ -346,7 +386,7 @@ case "${BASE_TARGET_ARM}" in
     ;;
 esac
 
-if [[ "${USE_WARMUP}" -eq 0 && "${RUN_WARMUP_ONLY}" -eq 0 && "${RUN_BLIND_WARMUP_ONLY}" -eq 0 && "${RUN_CUSTOM}" -eq 0 ]]; then
+if [[ "${USE_WARMUP}" -eq 0 && "${RUN_WARMUP_ONLY}" -eq 0 && "${RUN_BLIND_WARMUP_ONLY}" -eq 0 && "${RUN_CUSTOM}" -eq 0 && "${RUN_GRPO_3USER_GM}" -eq 0 && "${RUN_GRPO_3USER_PF}" -eq 0 && "${RUN_GRPO_1USER}" -eq 0 ]]; then
   DEFAULT_JOB_NAME="${DEFAULT_JOB_NAME%-4gpu}-nw-4gpu"
 fi
 if [[ -n "${SUFFIX_TAG}" && "${RUN_WARMUP_ONLY}" -eq 0 && "${RUN_BLIND_WARMUP_ONLY}" -eq 0 && "${RUN_CUSTOM}" -eq 0 ]]; then
@@ -665,6 +705,9 @@ COMMON_ENV=(
   ARM_UAUSERWHITENTURNSQRT="$ARM_UAUSERWHITENTURNSQRT"
   ARM_3USER="$ARM_3USER"
   ARM_3USER_W20="$ARM_3USER_W20"
+  ARM_GRPO_3USER_GM="$ARM_GRPO_3USER_GM"
+  ARM_GRPO_3USER_PF="$ARM_GRPO_3USER_PF"
+  ARM_GRPO_1USER="$ARM_GRPO_1USER"
   COLBENCH_USERS="$COLBENCH_USERS"
   COLBENCH_CRITIC_MEM="$COLBENCH_CRITIC_MEM"
   COLBENCH_CRITIC_SCENARIO="$COLBENCH_CRITIC_SCENARIO"
@@ -869,6 +912,54 @@ if [[ "$RUN_3USER_WHITEN_W20" -eq 1 ]]; then
     fi
     eval_and_prune_arm "\$STUDY_ROOT/$ARM_3USER_W20"
   ) 9>"\$STUDY_ROOT/.lock-${ARM_3USER_W20}"
+fi
+
+if [[ "$RUN_GRPO_3USER_GM" -eq 1 ]]; then
+  (
+    flock -n 9 || { echo "ERROR: Lock held for $ARM_GRPO_3USER_GM" >&2; exit 1; }
+    if find "\$STUDY_ROOT/$ARM_GRPO_3USER_GM/checkpoints" -type d -name "*globalstep${FINAL_GLOBALSTEP}" 2>/dev/null | grep -q .; then
+      echo "=== SKIP training $ARM_GRPO_3USER_GM (globalstep${FINAL_GLOBALSTEP} already complete) ==="
+    else
+      wait_for_gpfs_headroom "$BETWEEN_ARM_MIN_FREE_GIB"
+      ensure_seen_users_running "3user"
+      echo "=== Arm (grpo_3user_groupmixed): $ARM_GRPO_3USER_GM (${TRAIN_STEPS} steps, 16x8=128 group_mixed, online_eval=$ONLINE_EVAL_ENABLED) ==="
+      env "\${COMMON_ENV[@]}" PRUNE_CRITIC_DURING_TRAIN=0 \
+        bash "\$REPO/scripts/colbench/run_colbench_grpo.sh" 3user-groupmixed "$ARM_GRPO_3USER_GM" formal
+    fi
+    eval_and_prune_arm "\$STUDY_ROOT/$ARM_GRPO_3USER_GM" "3user"
+  ) 9>"\$STUDY_ROOT/.lock-${ARM_GRPO_3USER_GM}"
+fi
+
+if [[ "$RUN_GRPO_3USER_PF" -eq 1 ]]; then
+  (
+    flock -n 9 || { echo "ERROR: Lock held for $ARM_GRPO_3USER_PF" >&2; exit 1; }
+    if find "\$STUDY_ROOT/$ARM_GRPO_3USER_PF/checkpoints" -type d -name "*globalstep${FINAL_GLOBALSTEP}" 2>/dev/null | grep -q .; then
+      echo "=== SKIP training $ARM_GRPO_3USER_PF (globalstep${FINAL_GLOBALSTEP} already complete) ==="
+    else
+      wait_for_gpfs_headroom "$BETWEEN_ARM_MIN_FREE_GIB"
+      ensure_seen_users_running "3user"
+      echo "=== Arm (grpo_3user_promptfixed): $ARM_GRPO_3USER_PF (${TRAIN_STEPS} steps, 16x8=128 stratified, online_eval=$ONLINE_EVAL_ENABLED) ==="
+      env "\${COMMON_ENV[@]}" PRUNE_CRITIC_DURING_TRAIN=0 \
+        bash "\$REPO/scripts/colbench/run_colbench_grpo.sh" 3user-promptfixed "$ARM_GRPO_3USER_PF" formal
+    fi
+    eval_and_prune_arm "\$STUDY_ROOT/$ARM_GRPO_3USER_PF" "3user"
+  ) 9>"\$STUDY_ROOT/.lock-${ARM_GRPO_3USER_PF}"
+fi
+
+if [[ "$RUN_GRPO_1USER" -eq 1 ]]; then
+  (
+    flock -n 9 || { echo "ERROR: Lock held for $ARM_GRPO_1USER" >&2; exit 1; }
+    if find "\$STUDY_ROOT/$ARM_GRPO_1USER/checkpoints" -type d -name "*globalstep${FINAL_GLOBALSTEP}" 2>/dev/null | grep -q .; then
+      echo "=== SKIP training $ARM_GRPO_1USER (globalstep${FINAL_GLOBALSTEP} already complete) ==="
+    else
+      wait_for_gpfs_headroom "$BETWEEN_ARM_MIN_FREE_GIB"
+      ensure_seen_users_running "1user"
+      echo "=== Arm (grpo_1user_27b): $ARM_GRPO_1USER (${TRAIN_STEPS} steps, dedicated 27B user GPU, online_eval=$ONLINE_EVAL_ENABLED) ==="
+      env "\${COMMON_ENV[@]}" PRUNE_CRITIC_DURING_TRAIN=0 \
+        bash "\$REPO/scripts/colbench/run_colbench_grpo.sh" single-27b "$ARM_GRPO_1USER" formal
+    fi
+    eval_and_prune_arm "\$STUDY_ROOT/$ARM_GRPO_1USER" "1user"
+  ) 9>"\$STUDY_ROOT/.lock-${ARM_GRPO_1USER}"
 fi
 
 if [[ "$RUN_CUSTOM" -eq 1 ]]; then
