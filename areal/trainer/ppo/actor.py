@@ -382,7 +382,23 @@ class PPOActor:
             for key in ("user_td_beta", "user_boundary_flags", "user_td_beta_flagged"):
                 if key in data:
                     boundary_kwargs[key] = data[key]
-        if self.gae_timestep_unit == "turn":
+        if "gigpo_advantages" in data and not getattr(self.config, "gigpo", False):
+            raise ValueError("GiGPO advantages require a GiGPO actor")
+        if getattr(self.config, "gigpo", False):
+            # The controller already normalized and combined both GiGPO terms
+            # using the whole prompt group, before data-parallel dispatch.
+            joint = data.pop("gigpo_advantages", None)
+            if joint is None or joint.shape != loss_mask.shape or turn_ids is None:
+                raise ValueError("GiGPO requires token-aligned advantages and turn_ids")
+            if "values" in data or self.kl_ctl or self.reward_norm or self.adv_norm:
+                raise ValueError(
+                    "GiGPO requires no critic, KL or additional normalization"
+                )
+            advantages = joint.roll(-1, -1).masked_fill(
+                ~loss_mask.bool() | ~real[:, None], 0
+            )
+            returns = advantages
+        elif self.gae_timestep_unit == "turn":
             assert turn_ids is not None
             advantages, returns = _compute_turn_level_gae(
                 rewards=rewards,

@@ -6,6 +6,7 @@ from __future__ import annotations
 import concurrent.futures
 import json
 import os
+from collections import Counter
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
@@ -16,6 +17,7 @@ from examples.colbench.async_eval import (
     evaluate_seen_users_on_dedicated_server,
 )
 from examples.colbench.config import ColBenchPPOConfig
+from examples.colbench.gigpo import token_advantages
 from examples.tau2.user_memory import (
     OnlineUserMemory,
     load_user_memory_init_file,
@@ -23,6 +25,7 @@ from examples.tau2.user_memory import (
 )
 
 from areal import PPOTrainer
+from areal.infra.rpc.rtensor import RTensor
 from areal.trainer.rollout_batch import (
     FiniteEpochBatcher,
     group_episode_count,
@@ -269,11 +272,29 @@ class ColBenchPPOTrainer(PPOTrainer):
             )
             if superseded and hasattr(self.actor, "clear_batches"):
                 self.actor.clear_batches(superseded)
+        gigpo_stats = Counter()
+        if self.config.algorithm == "gigpo":
+            # Normalize each complete prompt before adding synthetic DP groups.
+            if any(group_episode_count(group) != min_group for group in groups):
+                raise ValueError("GiGPO requires complete prompt groups")
+            metadata = [group.pop("gigpo_observations") for group in groups]
+            inputs = RTensor.localize(
+                [
+                    (group["rewards"], obs, group["turn_ids"], group["loss_mask"])
+                    for group, obs in zip(groups, metadata, strict=True)
+                ]
+            )
+            for group, tensors in zip(groups, inputs, strict=True):
+                group["gigpo_advantages"], stats = token_advantages(*tensors)
+                gigpo_stats.update(stats)
+            if any(isinstance(obs, RTensor) for obs in metadata):
+                self.actor.clear_batches(metadata)
         physical, padding = pad_groups_for_dispatch(
             groups, self.actor.parallel_strategy.dp_size
         )
         generator = getattr(self.rollout, "data_generator", None)
         self._batch_counts = {
+            **gigpo_stats,
             "colbench_batch/real_prompts": float(len(groups)),
             "colbench_batch/real_episodes": float(
                 sum(map(group_episode_count, groups))

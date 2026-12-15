@@ -53,7 +53,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     *)
-      echo "Usage: $0 [--arm all|custom|grpo_3user_groupmixed|grpo_3user_promptfixed|grpo_1user_27b|3user_whiten_w20|warmup_blind|uacritic_3arms|uacritic_turn_2arms|uacritic_userwhiten_2arms|1user_whiten|uacritic_userseq128|uacritic_emalen|uacritic_bal|uacritic_turn_mean|uacritic_turn_sqrt|uacritic_userwhiten_bal|uacritic_userwhiten_turn_mean|uacritic_userwhiten_turn_sqrt|3user_whiten|warmup|*_nowarm] [--submit-3jobs] [--dry-run|--submit]" >&2
+      echo "Usage: $0 [--arm all|custom|gigpo_3user_groupmixed|grpo_3user_groupmixed|grpo_3user_promptfixed|grpo_1user_27b|3user_whiten_w20|warmup_blind|uacritic_3arms|uacritic_turn_2arms|uacritic_userwhiten_2arms|1user_whiten|uacritic_userseq128|uacritic_emalen|uacritic_bal|uacritic_turn_mean|uacritic_turn_sqrt|uacritic_userwhiten_bal|uacritic_userwhiten_turn_mean|uacritic_userwhiten_turn_sqrt|3user_whiten|warmup|*_nowarm] [--submit-3jobs] [--dry-run|--submit]" >&2
       exit 2
       ;;
   esac
@@ -97,7 +97,7 @@ else
 fi
 TRAIN_STEPS="${TRAIN_STEPS:-160}"
 if [[ -z "${TRAIN_EPOCHS:-}" ]]; then
-  if [[ "${BASE_TARGET_ARM}" == grpo_* ]]; then
+  if [[ "${BASE_TARGET_ARM}" == grpo_* || "${BASE_TARGET_ARM}" == gigpo_* ]]; then
     TRAIN_EPOCHS=$(( (TRAIN_STEPS + 624) / 625 ))
   elif (( TRAIN_STEPS <= 234 )); then
     TRAIN_EPOCHS=3
@@ -134,7 +134,7 @@ PER_GPU_EVAL_CONCURRENCY="${PER_GPU_EVAL_CONCURRENCY:-160}"
 STAGE2_EVAL_CONCURRENCY="${STAGE2_EVAL_CONCURRENCY:-192}"
 MIN_FREE_GIB="${MIN_FREE_GIB:-45}"
 EXPECTED_CKPTS=$(( (TRAIN_STEPS + CHECKPOINT_EVERY - 1) / CHECKPOINT_EVERY ))
-if [[ "${BASE_TARGET_ARM}" == grpo_* ]]; then
+if [[ "${BASE_TARGET_ARM}" == grpo_* || "${BASE_TARGET_ARM}" == gigpo_* ]]; then
   # GRPO has no 4B Critic checkpoint saves (~8 GiB/ckpt vs ~16 GiB/ckpt for PPO).
   AUTO_BETWEEN_GIB=$(( EXPECTED_CKPTS * 8 + 16 ))
   if (( AUTO_BETWEEN_GIB < 80 )); then
@@ -183,6 +183,8 @@ RUN_NEEDS_BLIND_WARMUP=0
 RUN_NEEDS_UACRITIC_WARMUP=0
 RUN_3USER_WHITEN_W20=0
 RUN_GRPO_3USER_GM=0
+GM_PRESET=3user-groupmixed
+GM_ARM="$ARM_GRPO_3USER_GM"
 RUN_GRPO_3USER_PF=0
 RUN_GRPO_1USER=0
 RUN_CUSTOM=0
@@ -294,13 +296,22 @@ case "${BASE_TARGET_ARM}" in
     USE_WARMUP=1
     DEFAULT_JOB_NAME="lgx-colbench-3user-whiten-w20-4gpu"
     ;;
-  grpo_3user_groupmixed|3user_groupmixed)
+  gigpo_3user_groupmixed|grpo_3user_groupmixed|3user_groupmixed)
     RUN_1USER_WHITEN=0
     RUN_UACRITIC_USERSEQ=0
     RUN_3USER_WHITEN=0
     RUN_GRPO_3USER_GM=1
     USE_WARMUP=0
     DEFAULT_JOB_NAME="lgx-colbench-grpo-3user-gm-4gpu"
+    if [[ "$BASE_TARGET_ARM" == gigpo_3user_groupmixed ]]; then
+      if [[ "$REQUIRE_ANSWER_FORMAT" != 1 || "$REWARD_MODE" != pass_frac ]]; then
+        echo "ERROR: GiGPO requires format-gated pass_frac" >&2
+        exit 2
+      fi
+      GM_PRESET=gigpo_3user_groupmixed
+      GM_ARM="colbench-gigpo-3user-groupmixed${SUFFIX_TAG}"
+      DEFAULT_JOB_NAME="lgx-colbench-gigpo-3user-gm-4gpu"
+    fi
     ;;
   grpo_3user_promptfixed|3user_promptfixed)
     RUN_1USER_WHITEN=0
@@ -922,18 +933,18 @@ fi
 
 if [[ "$RUN_GRPO_3USER_GM" -eq 1 ]]; then
   (
-    flock -n 9 || { echo "ERROR: Lock held for $ARM_GRPO_3USER_GM" >&2; exit 1; }
-    if find "\$STUDY_ROOT/$ARM_GRPO_3USER_GM/checkpoints" -type d -name "*globalstep${FINAL_GLOBALSTEP}" 2>/dev/null | grep -q .; then
-      echo "=== SKIP training $ARM_GRPO_3USER_GM (globalstep${FINAL_GLOBALSTEP} already complete) ==="
+    flock -n 9 || { echo "ERROR: Lock held for $GM_ARM" >&2; exit 1; }
+    if find "\$STUDY_ROOT/$GM_ARM/checkpoints" -type d -name "*globalstep${FINAL_GLOBALSTEP}" 2>/dev/null | grep -q .; then
+      echo "=== SKIP training $GM_ARM (globalstep${FINAL_GLOBALSTEP} already complete) ==="
     else
       wait_for_gpfs_headroom "$BETWEEN_ARM_MIN_FREE_GIB"
       ensure_seen_users_running "3user"
-      echo "=== Arm (grpo_3user_groupmixed): $ARM_GRPO_3USER_GM (${TRAIN_STEPS} steps, 16x8=128 group_mixed, online_eval=$ONLINE_EVAL_ENABLED) ==="
+      echo "=== Arm ($BASE_TARGET_ARM): $GM_ARM (${TRAIN_STEPS} steps, 16x8=128 group_mixed, online_eval=$ONLINE_EVAL_ENABLED) ==="
       env "\${COMMON_ENV[@]}" PRUNE_CRITIC_DURING_TRAIN=0 \
-        bash "\$REPO/scripts/colbench/run_colbench_grpo.sh" 3user-groupmixed "$ARM_GRPO_3USER_GM" formal
+        bash "\$REPO/scripts/colbench/run_colbench_grpo.sh" "$GM_PRESET" "$GM_ARM" formal
     fi
-    eval_and_prune_arm "\$STUDY_ROOT/$ARM_GRPO_3USER_GM" "3user"
-  ) 9>"\$STUDY_ROOT/.lock-${ARM_GRPO_3USER_GM}"
+    eval_and_prune_arm "\$STUDY_ROOT/$GM_ARM" "3user"
+  ) 9>"\$STUDY_ROOT/.lock-${GM_ARM}"
 fi
 
 if [[ "$RUN_GRPO_3USER_PF" -eq 1 ]]; then

@@ -17,6 +17,7 @@ from datasets import Dataset
 from omegaconf import OmegaConf
 
 from examples.colbench.config import PINNED_ACTOR_MODEL, ColBenchPPOConfig
+from examples.colbench.gigpo import STEP_GAMMA
 from examples.colbench.trainer import ColBenchPPOTrainer
 from examples.tau2.user_memory import EpochStratifiedUserDataset, normalize_user_pool
 
@@ -410,7 +411,7 @@ def validate_colbench_recipe(config: ColBenchPPOConfig) -> None:
                 "ColBench async PPO requires decoupled loss, recompute_logprob, "
                 "token ratio mask > 5.0, and max_head_offpolicyness=2"
             )
-    elif config.algorithm == "grpo":
+    elif config.algorithm in ("grpo", "gigpo"):
         actor_is_local = _safe_is_dir(Path(actor.path))
         if not actor_is_local and actor.path != PINNED_ACTOR_MODEL:
             raise ValueError(
@@ -424,7 +425,23 @@ def validate_colbench_recipe(config: ColBenchPPOConfig) -> None:
                 f"ColBench formal GRPO requires gconfig.n_samples=8 (>=2 in qualification), got {samples}"
             )
         reward_norm = actor.reward_norm
-        if reward_norm is None or (
+        if config.algorithm == "gigpo":
+            if not (
+                actor.gigpo
+                and reward_norm is None
+                and actor.critic_gae_lambda is None
+                and econfig.user_sampling == "group_mixed"
+                and len(econfig.user_pool) == 3
+                and econfig.require_answer_format
+                and econfig.reward_mode == "pass_frac"
+                and config.trial_name.startswith("colbench-gigpo-3user-groupmixed-fmt")
+                and Path(config.cluster.fileroot).name == config.trial_name
+            ):
+                raise ValueError(
+                    "ColBench GiGPO requires a separate gigpo trial, three group_mixed users, "
+                    "format-gated pass_frac and no additional reward normalization or critic"
+                )
+        elif reward_norm is None or (
             reward_norm.mean_level,
             reward_norm.std_level,
             reward_norm.group_size,
@@ -452,8 +469,8 @@ def validate_colbench_recipe(config: ColBenchPPOConfig) -> None:
             and actor.kl_ctl == 0.0
         ):
             raise ValueError(
-                "ColBench GRPO contract violated: expected eps_clip=0.2, "
-                "eps_clip_higher in {0.2, 0.28}, gamma=1.0, group reward_norm, "
+                f"ColBench {config.algorithm.upper()} contract violated: expected eps_clip=0.2, "
+                "eps_clip_higher in {0.2, 0.28}, actor.discount=1.0, "
                 "no adv_norm/critic/KL/ref"
             )
         rejection = actor.rejection_sampling
@@ -664,6 +681,16 @@ def colbench_config_summary(
         "trial_name": config.trial_name,
         "seed": config.seed,
         "algorithm": config.algorithm,
+        **(
+            {
+                "gigpo_step_gamma": STEP_GAMMA,
+                "gigpo_step_weight": 1.0,
+                "gigpo_mode": "mean_std_norm",
+                "gigpo_grouping": "exact_observation",
+            }
+            if config.algorithm == "gigpo"
+            else {}
+        ),
         "experiment_mode": config.experiment_mode,
         "actor_path": config.actor.path,
         "critic_path": config.critic.path if config.critic else None,
@@ -794,6 +821,7 @@ def main(argv: list[str] | None = None) -> None:
         "gconfig": dataclasses.asdict(config.gconfig),
         "tokenizer_path": config.tokenizer_path,
         "evaluation": False,
+        "gigpo": config.algorithm == "gigpo",
         "critic_user_scenario": config.critic_user_scenario,
         "dump_dir": str(Path(log_path) / "colbench-trajectories" / "rollout"),
     }

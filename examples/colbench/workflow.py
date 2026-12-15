@@ -34,6 +34,7 @@ from examples.colbench.env import (
     grade_python_solution,
     parse_agent_reply,
 )
+from examples.colbench.gigpo import encode_observations
 from examples.tau2.user_memory import UserPoolEntry, normalize_user_pool
 
 from areal import workflow_context
@@ -113,11 +114,13 @@ class ColBenchRolloutWorkflow(RolloutWorkflow):
         tokenizer_path: str | PreTrainedTokenizerFast,
         evaluation: bool = False,
         critic_user_scenario: bool = False,
+        gigpo: bool = False,
         dump_dir: str | None = None,
     ) -> None:
         self.econfig = dict(econfig)
         self.evaluation = bool(evaluation)
         self.critic_user_scenario = bool(critic_user_scenario) and not self.evaluation
+        self.gigpo = gigpo and not self.evaluation
         self.dump_dir = dump_dir
 
         if isinstance(tokenizer_path, str):
@@ -470,6 +473,15 @@ class ColBenchRolloutWorkflow(RolloutWorkflow):
             "ep_empty_msg": torch.tensor(empty_val, dtype=torch.float32),
             "ep_non_stop": torch.tensor(hit_max_steps, dtype=torch.float32),
         }
+        if self.gigpo:
+            # Context exhaustion can leave a final user message with no action.
+            res["gigpo_observations"] = encode_observations(
+                [
+                    message["content"]
+                    for message in history
+                    if message["role"] == "user"
+                ][:steps_taken]
+            )
         if self.critic_user_scenario:
             ref_ids = self.tokenizer.encode(
                 render_critic_reference_prefix(hidden_info),

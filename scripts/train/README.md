@@ -75,6 +75,32 @@ bash scripts/train/submit_colbench_train.sh \
 Supported `--arm` presets: `1user_whiten`, `3user_whiten`, `uacritic_emalen`,
 `uacritic_userseq128`, `uacritic_bal`, `uacritic_3arms`, `warmup`, `all`.
 
+### ColBench GiGPO
+
+```bash
+bash scripts/train/submit_colbench_train.sh --arm gigpo_3user_groupmixed --dry-run
+```
+
+The `colbench-gigpo-3user-groupmixed-fmt` trial uses the three-user GRPO schedule (16
+prompts × 8 trajectories, 160 updates, no critic or warmup). It requires an explicit
+answer tag for training, Seen-3 selection and Unseen-5 evaluation.
+
+Following
+[verl-agent's GiGPO implementation](https://github.com/langfengQ/verl-agent/blob/20bd331bdbc9026a5668e11362178e10ab7400c8/gigpo/core_gigpo.py),
+each action contributes its trajectory's terminal pass fraction to the prompt
+statistics. Within each prompt, the step term groups actions by the exact user message
+preceding them, including repeat visits within a trajectory. The first message is the
+task. Discount the terminal score by 0.95 per remaining action. Center each term
+separately and divide by its sample standard deviation plus 1e-6. Constant groups
+contribute zero. Add the terms with equal weight and apply the result to each generated
+token in that turn.
+
+The `gigpo/` metrics count actions and nonzero step advantages, and sum absolute step
+advantages before token expansion. `first` covers opening turns, `later_cross` covers
+subsequent observations shared across trajectories, and `later_revisit` covers
+subsequent observations repeated only within one trajectory. Later singletons contribute
+to `actions` only.
+
 ### τ²-bench (`submit_tau2_train.sh`)
 
 ```bash

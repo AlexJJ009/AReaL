@@ -4,7 +4,7 @@
 # scripts/tau2/run_tau2_grpo.sh and reuses run_colbench_ppo.sh runtime/sweeper).
 #
 # Usage:
-#   run_colbench_grpo.sh [3user-groupmixed|3user-promptfixed|single-27b] [ARM] [formal|smoke] [--check-config] [overrides...]
+#   run_colbench_grpo.sh [3user-groupmixed|gigpo_3user_groupmixed|3user-promptfixed|single-27b] [ARM] [formal|smoke] [--check-config] [overrides...]
 #
 # Budget (1x compute matched to ColBench PPO 160 steps x 128 episodes = 20,480 episodes):
 #   16 prompts/step x 8 group rollouts/prompt = 128 episodes/step, 160 steps (~2.05 eq epochs).
@@ -15,10 +15,11 @@ REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 usage() {
   cat <<'EOF'
 Usage:
-  run_colbench_grpo.sh [3user-groupmixed|3user-promptfixed|single-27b] [ARM] [formal|smoke] [--check-config] [overrides...]
+  run_colbench_grpo.sh [3user-groupmixed|gigpo_3user_groupmixed|3user-promptfixed|single-27b] [ARM] [formal|smoke] [--check-config] [overrides...]
 
 Presets:
   3user-groupmixed   SCOPE-style within-group 3-user cycling (default)
+  gigpo_3user_groupmixed  Exact-observation GiGPO on the same three users
   3user-promptfixed  Prompt-fixed stratified 3-user pool
   single-27b         Single frozen Qwen3.8-27B-FP8 user simulator
 
@@ -38,6 +39,10 @@ if [[ $# -gt 0 ]]; then
     -h|--help|help)
       usage
       exit 0
+      ;;
+    gigpo_3user_groupmixed)
+      PRESET="$1"
+      shift
       ;;
     3user-groupmixed|grpo_3user_groupmixed|3user_groupmixed)
       PRESET="grpo_3user_groupmixed"

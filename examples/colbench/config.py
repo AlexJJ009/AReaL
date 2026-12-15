@@ -76,6 +76,7 @@ class ColBenchActorConfig(PPOActorConfig):
     per_episode_microbatching: bool = False
     user_adv_norm: bool = False
     center_advantages: bool = True
+    gigpo: bool = False
 
 
 @dataclass
@@ -338,9 +339,9 @@ class ColBenchPPOConfig(PPOConfig):
 
     def __post_init__(self) -> None:
         super().__post_init__()
-        if self.algorithm not in ("ppo", "grpo", "vapo"):
+        if self.algorithm not in ("ppo", "grpo", "gigpo", "vapo"):
             raise ValueError(
-                "ColBenchPPOConfig supports algorithm in ('ppo', 'grpo', 'vapo'), "
+                "ColBenchPPOConfig supports algorithm in ('ppo', 'grpo', 'gigpo', 'vapo'), "
                 f"got {self.algorithm!r}"
             )
         if self.experiment_mode not in ("formal", "qualification"):
@@ -389,7 +390,8 @@ class ColBenchPPOConfig(PPOConfig):
             raise ValueError("actor.center_advantages must be a bool")
         if not isinstance(self.actor.user_adv_norm, bool):
             raise ValueError("actor.user_adv_norm must be a bool")
-        if self.algorithm == "grpo" and self.critic is not None:
+        self.actor.gigpo = self.algorithm == "gigpo"
+        if self.algorithm in ("grpo", "gigpo") and self.critic is not None:
             raise ValueError("ColBench GRPO requires critic=None")
         if self.algorithm == "vapo" and self.critic is None:
             raise ValueError("ColBench VAPO requires a learned scalar critic")

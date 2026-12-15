@@ -2342,3 +2342,221 @@ def test_colbench_offline_eval_require_answer_format_and_vapo_fmt_isolation(
         repo_root / "scripts" / "colbench" / "submit_colbench_vapo_4gpu_rjob.sh"
     ).read_text(encoding="utf-8")
     assert "eval_fmt_args=(--require-answer-format)" in script_txt
+
+
+def test_gigpo_step_expansion_exact_observations_and_revisits():
+    import torch
+
+    from examples.colbench.gigpo import compute_gigpo_advantages
+
+    def normalize(values):
+        x = torch.tensor(values)
+        return (x - x.mean()) / (x.std() + 1e-6)
+
+    actual, stats = compute_gigpo_advantages(
+        torch.tensor([1.0, 0.5]),
+        [["task", "same", "again", "again"], ["task", "same ", "same"]],
+    )
+    episode = normalize([1.0] * 4 + [0.5] * 3)
+    first = normalize([0.95**3, 0.5 * 0.95**2])
+    cross = normalize([0.95**2, 0.5])
+    revisit = normalize([0.95, 1.0])
+    expected = torch.zeros((2, 4))
+    expected[0] = episode[0] + torch.stack([first[0], cross[0], *revisit])
+    expected[1, :3] = episode[-1] + torch.stack([first[1], torch.tensor(0.0), cross[1]])
+    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
+    assert stats["gigpo/later_cross_actions"] == 2
+    assert stats["gigpo/later_revisit_nonzero"] == 2
+    assert stats["gigpo/actions"] == 7
+
+    tied, _ = compute_gigpo_advantages(torch.full((7,), 0.7), [["task"]] * 7)
+    assert tied.count_nonzero() == 0
+    with pytest.raises(ValueError, match="different initial observations"):
+        compute_gigpo_advantages(torch.ones(2), [["a"], ["b"]])
+
+
+def test_gigpo_workflow_uses_only_observed_truncated_text(monkeypatch):
+    from examples.colbench import workflow
+
+    async def fake_user(*args, **kwargs):
+        return " 话\nignored", 3
+
+    monkeypatch.setattr(ColBenchRolloutWorkflow, "_query_user_simulator", fake_user)
+    monkeypatch.setattr(workflow, "grade_python_solution", lambda *args: (1.0, True))
+    tok = FakeChatMLTokenizer()
+    wf = ColBenchRolloutWorkflow(
+        econfig={
+            "max_steps": 2,
+            "human_response_char_limit": 3,
+            "user_llm": "test",
+            "user_llm_base_url": "unused",
+        },
+        gconfig={"max_new_tokens": 256, "temperature": 1.0},
+        tokenizer_path=tok,
+        gigpo=True,
+    )
+    task = {"problem_description": "题", "ground_truth": "ref", "test_cases": {}}
+    eng = FakeInferenceEngine(tok, [("question", True), ("draft", True)])
+    result = asyncio.run(wf.arun_episode(eng, task))
+    assert json.loads(result["gigpo_observations"].numpy().tobytes()) == ["题", " 话\n"]
+    assert result["rewards"].item() == 0
+    wf.context_window_tokens = len(eng.calls[1])
+    truncated = asyncio.run(
+        wf.arun_episode(FakeInferenceEngine(tok, [("question", True)]), task)
+    )
+    assert json.loads(truncated["gigpo_observations"].numpy().tobytes()) == ["题"]
+
+
+def test_gigpo_trainer_actor_alignment_padding_and_contract(tmp_path):
+    from types import SimpleNamespace
+
+    import torch
+
+    from examples.colbench.gigpo import encode_observations, token_advantages
+    from examples.colbench.trainer import ColBenchPPOTrainer
+
+    from areal.trainer.ppo.actor import PPOActor
+    from areal.utils.data import concat_padded_tensors
+
+    root = Path(__file__).resolve().parents[1]
+    trial = "colbench-gigpo-3user-groupmixed-fmt"
+    cfg, _ = load_expr_config(
+        [
+            "--config",
+            str(root / "examples/colbench/config_colbench_multi_user_grpo.yaml"),
+            f"trial_name={trial}",
+            f"cluster.fileroot={tmp_path / trial}",
+            "algorithm=gigpo",
+            "actor.reward_norm=null",
+        ],
+        ColBenchPPOConfig,
+    )
+    validate_colbench_recipe(cfg)
+    ColBenchPPOTrainer.validate_config(cfg)
+    assert cfg.actor.gigpo and cfg.critic is None and cfg.num_critic_only_steps == 0
+    cfg.econfig.require_answer_format = False
+    with pytest.raises(ValueError, match="GiGPO"):
+        validate_colbench_recipe(cfg)
+    cfg.econfig.require_answer_format = True
+
+    def episode(two_turns):
+        ids = torch.tensor([[-1, 0, 0, -1, 1] if two_turns else [-1, -1, 0]])
+        return {
+            "input_ids": torch.ones_like(ids),
+            "logprobs": torch.zeros_like(ids, dtype=torch.float32),
+            "loss_mask": ids.ge(0).int(),
+            "attention_mask": torch.ones_like(ids, dtype=torch.bool),
+            "turn_ids": ids.int(),
+            "rewards": torch.tensor([float(two_turns)]),
+            "gigpo_observations": encode_observations(
+                ["task", "猫"] if two_turns else ["task"]
+            )[None],
+        }
+
+    group = concat_padded_tensors([episode(True), episode(False)] * 4)
+    trainer = object.__new__(ColBenchPPOTrainer)
+    trainer.config = cfg
+    trainer._user_memory = None
+    trainer.actor = SimpleNamespace(parallel_strategy=SimpleNamespace(dp_size=2))
+    trainer.rollout = SimpleNamespace()
+    with pytest.raises(ValueError, match="complete prompt"):
+        trainer._prepare_training_batch(lambda **kw: [episode(True)])
+    with pytest.raises(ValueError, match="turn IDs"):
+        token_advantages(
+            group["rewards"],
+            group["gigpo_observations"],
+            torch.zeros_like(group["turn_ids"]),
+            group["loss_mask"],
+        )
+    batch = trainer._prepare_training_batch(lambda **kw: [group])
+    assert trainer._batch_counts["gigpo/actions"] == 12
+    assert "gigpo_observations" not in group
+    actor = PPOActor(cfg.actor, engine=None)
+    real, dummy = actor.compute_advantages(batch)
+    assert dummy["advantages"].count_nonzero() == 0
+    ep = torch.tensor([1.0, 1.0, 0.0] * 4)
+    first = torch.tensor([0.95, 0.0] * 4)
+    ep = (ep - ep.mean()) / (ep.std() + 1e-6)
+    first = (first - first.mean()) / (first.std() + 1e-6)
+    expected = torch.tensor(
+        [
+            [ep[0] + first[0], ep[0] + first[0], 0, ep[0], 0],
+            [0, ep[2] + first[1], 0, 0, 0],
+        ]
+        * 4
+    )
+    torch.testing.assert_close(real["advantages"], expected, rtol=1e-5, atol=1e-6)
+    with pytest.raises(ValueError, match="token-aligned"):
+        actor.compute_advantages([real])
+
+
+def test_gigpo_launchers_emit_one_group_mixed_arm(tmp_path):
+    import os
+    import subprocess
+
+    root = Path(__file__).resolve().parents[1]
+    # Capture the pod program even on a host without the cluster client.
+    stub = tmp_path / "rjob"
+    stub.write_text('#!/bin/bash\nset -eu\nprintf "%s\\n" "${!#}"\n')
+    stub.chmod(0o755)
+    env = {
+        **os.environ,
+        "PATH": f"{tmp_path}:{os.environ['PATH']}",
+        "COLBENCH_PPO_ARTIFACT_ROOT": str(tmp_path),
+        "ONLINE_EVAL_ENABLED": "0",
+        "CHECKPOINT_EVERY": "20",
+    }
+    preset = "gigpo_3user_groupmixed"
+    trial = "colbench-gigpo-3user-groupmixed-fmt"
+    command = [
+        "bash",
+        "scripts/train/submit_colbench_train.sh",
+        "--arm",
+        preset,
+        "--dry-run",
+    ]
+    run = subprocess.run(
+        command, cwd=root, env=env, capture_output=True, text=True, check=True
+    )
+    pod = run.stdout
+    assert "--priority 2 --gpu 4" in pod
+    assert "epochs=1 steps=160 ckpt_every=20" in pod
+    assert 'USE_WARMUP="0"' in pod and 'REQUIRE_ANSWER_FORMAT="1"' in pod
+    assert f'.lock-{trial}"' in pod
+    assert f'run_colbench_grpo.sh" "{preset}" "{trial}" formal' in pod
+    assert f'eval_and_prune_arm "$STUDY_ROOT/{trial}" "3user"' in pod
+    assert 'arm_unseen_pool="unseen5"' in pod
+    assert pod.count("eval_fmt_args[@]+") == 2
+    bad = subprocess.run(
+        command + ["--require-answer-format", "0"],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert bad.returncode == 2 and "format-gated" in bad.stderr
+    check = subprocess.run(
+        [
+            "bash",
+            "scripts/colbench/run_colbench_grpo.sh",
+            preset,
+            trial,
+            "formal",
+            "--check-config",
+        ],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    for field in [
+        f"trial_name: {trial}",
+        "algorithm: gigpo",
+        "effective_episodes: 20480",
+        "num_critic_only_steps: 0",
+        "critic_path: null",
+        "saver_freq_steps: 20",
+        "require_answer_format: true",
+    ]:
+        assert field in check.stdout + check.stderr

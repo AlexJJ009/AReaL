@@ -9,6 +9,7 @@
 #   uacritic_userseq128  Arm 2: Full UA-PPO on 3 Qwen users (warm-started from warmup)
 #   3user_whiten         Arm 3: Standard 3-user PPO with batch-whitened GAE
 #   3user_whiten_w20     Reverse control: 3-user batch-whitened PPO warm-started from warmup_blind
+#   gigpo_3user_groupmixed  Exact-observation GiGPO, same 16x8 group_mixed budget
 #   grpo_3user_groupmixed   3-user Async GRPO baseline (16x8=128, group_mixed cycling, 1x compute)
 #   grpo_3user_promptfixed  3-user Async GRPO baseline (16x8=128, prompt-fixed stratified)
 #   grpo_1user_27b          Single-user (27B) Async GRPO baseline (16x8=128)
@@ -110,7 +111,7 @@ else
 fi
 TRAIN_STEPS="${TRAIN_STEPS:-160}"
 if [[ -z "${TRAIN_EPOCHS:-}" ]]; then
-  if [[ "${PRESET}" == grpo_* || "${PRESET}" == 3user_groupmixed || "${PRESET}" == 3user_promptfixed ]]; then
+  if [[ "${PRESET}" == grpo_* || "${PRESET}" == gigpo_* || "${PRESET}" == 3user_groupmixed || "${PRESET}" == 3user_promptfixed ]]; then
     TRAIN_EPOCHS=$(( (TRAIN_STEPS + 624) / 625 ))
   elif (( TRAIN_STEPS <= 234 )); then
     TRAIN_EPOCHS=3
@@ -294,7 +295,7 @@ case "${PRESET}" in
     )
     append_blind_warmup_overrides_if_enabled
     ;;
-  grpo_3user_groupmixed|3user_groupmixed)
+  gigpo_3user_groupmixed|grpo_3user_groupmixed|3user_groupmixed)
     ARM="${COLBENCH_ARM_NAME:-${ARM_GRPO_3USER_GM}}"
     CONFIG_NAME="config_colbench_multi_user_grpo.yaml"
     USE_WARMUP=0
@@ -310,6 +311,15 @@ case "${PRESET}" in
       "sglang.mem_fraction_static=${COLBENCH_GRPO_SGLANG_MEM_FRAC:-0.85}"
       "sglang.max_running_requests=${COLBENCH_GRPO_SGLANG_MAX_REQ:-128}"
     )
+    if [[ "$PRESET" == gigpo_3user_groupmixed ]]; then
+      ARM="${COLBENCH_ARM_NAME:-colbench-gigpo-3user-groupmixed${SUFFIX_TAG}}"
+      PRESET_OVRS+=(
+        "algorithm=gigpo"
+        "actor.reward_norm=null"
+        "experiment_name=colbench-gigpo-baseline"
+        "stats_logger.wandb.tags=[colbench-backend,gigpo,qwen3-4b-instruct,multi-user-gigpo]"
+      )
+    fi
     ;;
   grpo_3user_promptfixed|3user_promptfixed)
     ARM="${COLBENCH_ARM_NAME:-${ARM_GRPO_3USER_PF}}"
