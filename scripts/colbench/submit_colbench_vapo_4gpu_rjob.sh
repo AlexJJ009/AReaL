@@ -38,7 +38,7 @@ Usage:
 Options:
   --arm <name>                  VAPO arm: 3user_ensemble (VAPO + Ensemble Users) or 1user_27b (VAPO + Single User)
   --critic-input <name>         blind (default) or memory_scenario (3 users, format gate)
-  --actor-gae-lambda 1.0        Three-user fmt main-training ablation. Reuse a completed warmup.
+  --actor-gae-lambda 1.0        Three-user or single-27B fmt main-training ablation. Reuse a completed warmup.
   --no-adv-center               Skip actor advantage centering only. Requires a completed blind three-user fmt warmup.
   --warmup-steps <int>          Stage-A Value-Pretraining steps [default: 30]
   --warmup-seed <int>           Stage-A randomized task shuffle seed [default: 10042] (must != --seed)
@@ -219,8 +219,8 @@ case "${REQUIRE_ANSWER_FORMAT}" in
   0|false|False) REQUIRE_ANSWER_FORMAT=0; FMT_TAG="" ;;
   *) echo "ERROR: --require-answer-format must be 0|1 (got ${REQUIRE_ANSWER_FORMAT})" >&2; exit 2 ;;
 esac
-if [[ -n "${LAMBDA_TAG}" && ( "${CANON_ARM}" != 3user_ensemble || "${REQUIRE_ANSWER_FORMAT}" != 1 ) ]]; then
-  echo "ERROR: --actor-gae-lambda 1.0 requires --arm 3user_ensemble --require-answer-format 1" >&2
+if [[ -n "${LAMBDA_TAG}" && "${REQUIRE_ANSWER_FORMAT}" != 1 ]]; then
+  echo "ERROR: --actor-gae-lambda 1.0 requires --require-answer-format 1" >&2
   exit 2
 fi
 if [[ -n "${NO_CENTER_TAG}" ]]; then
@@ -241,7 +241,7 @@ if [[ "${MAIN_SEED}" != 42 ]]; then
 fi
 MAIN_TAG="${SEED_TAG}${LAMBDA_TAG}${NO_CENTER_TAG}"
 REUSE_ONLY=""
-if [[ "${CANON_ARM}" == 3user_ensemble && -n "${MAIN_TAG}" ]]; then
+if [[ -n "${LAMBDA_TAG}" || ( "${CANON_ARM}" == 3user_ensemble && -n "${MAIN_TAG}" ) ]]; then
   REUSE_ONLY=1
 fi
 CRITIC_TAG=""

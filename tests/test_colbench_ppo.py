@@ -2005,16 +2005,17 @@ def test_colbench_vapo_standalone_recipe_seed_isolation_and_launchers(
 
 
 @pytest.mark.parametrize(
-    ("critic_input", "critic_tag", "ablation", "seed"),
+    ("critic_input", "arm_tag", "ablation", "seed"),
     [
-        ("blind", "", "lambda1", 42),
-        ("blind", "", "lambda1", 43),
-        ("memory_scenario", "-ms", "lambda1", 42),
-        ("blind", "", "nocenter", 42),
+        ("blind", "3user", "lambda1", 42),
+        ("blind", "1user-27b", "lambda1", 42),
+        ("blind", "3user", "lambda1", 43),
+        ("memory_scenario", "3user-ms", "lambda1", 42),
+        ("blind", "3user", "nocenter", 42),
     ],
 )
 def test_colbench_vapo_actor_ablation_reuses_warmup(
-    tmp_path: Path, critic_input: str, critic_tag: str, ablation: str, seed: int
+    tmp_path: Path, critic_input: str, arm_tag: str, ablation: str, seed: int
 ) -> None:
     """Each main-only ablation changes one actor setting and shares its control's critic."""
     import os
@@ -2025,9 +2026,11 @@ def test_colbench_vapo_actor_ablation_reuses_warmup(
 
     repo_root = Path(__file__).resolve().parents[1]
     root = tmp_path / "colbench-user-aware-ppo"
-    warmup = root / f"warmup-vapo-3user{critic_tag}-colbench-s30-fmt"
+    single_user = arm_tag == "1user-27b"
+    main_preset = "1user_27b" if single_user else "3user_ensemble"
+    warmup = root / f"warmup-vapo-{arm_tag}-colbench-s30-fmt"
     critic = warmup / "checkpoints/test/critic/epoch0epochstep29globalstep29"
-    control_trial = f"colbench-vapo-3user{critic_tag}-w30-fmt"
+    control_trial = f"colbench-vapo-{arm_tag}-w30-fmt"
     if seed != 42:
         control_trial += f"-seed{seed}"
     trial = f"{control_trial}-{ablation}"
@@ -2039,7 +2042,7 @@ def test_colbench_vapo_actor_ablation_reuses_warmup(
         "PYTHON_BIN": sys.executable,
     }
 
-    def check(*args, preset="3user_ensemble", mode="formal", **env_overrides):
+    def check(*args, preset=main_preset, mode="formal", **env_overrides):
         return subprocess.run(
             [
                 "bash",
@@ -2069,7 +2072,7 @@ def test_colbench_vapo_actor_ablation_reuses_warmup(
     incomplete = check(*option)
     assert incomplete.returncode and "completed Stage-A VAPO" in incomplete.stderr
     (critic / "model.safetensors").write_text("test")
-    if critic_tag:
+    if critic_input == "memory_scenario":
         state = warmup / "user_memory_state.json"
         state.write_text(
             json.dumps({"step": 29, "states": {"0": {}, "1": {}, "2": {}}})
@@ -2104,22 +2107,32 @@ def test_colbench_vapo_actor_ablation_reuses_warmup(
     assert result == {**control, "trial_name": trial, **change}
     assert result["critic_path"] == str(critic)
     assert result["user_memory_init_path"] == (
-        str(warmup / "user_memory_state.json") if critic_tag else None
+        str(warmup / "user_memory_state.json")
+        if critic_input == "memory_scenario"
+        else None
     )
     assert result["critic_gae_lambda"] == 1.0
     assert (root / trial / "launch").is_dir()
 
     for preset, fmt in (
         ("warmup_3user", "1"),
-        ("1user_27b", "1"),
+        ("warmup_1user_27b", "1"),
+        ("1user_27b", "0"),
         ("3user_ensemble", "0"),
     ):
         invalid = check(*option, preset=preset, REQUIRE_ANSWER_FORMAT=fmt)
         assert invalid.returncode == 2 and option[0] in invalid.stderr
 
+    assert check(*option, mode="smoke").returncode == 2
+    if single_user:
+        assert result["total_train_steps"] == 160
+        assert [user["llm"] for user in result["user_pool"]] == [
+            "openai/Qwen/Qwen3.8-27B-FP8"
+        ]
+        assert check(*option, VAPO_CRITIC_INPUT="memory_scenario").returncode == 2
     if ablation == "nocenter":
         for invalid in (
-            check(*option, mode="smoke"),
+            check(*option, preset="1user_27b"),
             check(*option, VAPO_CRITIC_INPUT="memory_scenario"),
             check(*option, "--actor-gae-lambda", "1.0"),
         ):
@@ -2134,7 +2147,7 @@ def test_colbench_vapo_actor_ablation_reuses_warmup(
     )
     rjob.chmod(0o755)
 
-    def submit(*extra, arm="3user_ensemble", options=option):
+    def submit(*extra, arm=main_preset, options=option):
         return subprocess.run(
             [
                 "bash",
@@ -2155,6 +2168,16 @@ def test_colbench_vapo_actor_ablation_reuses_warmup(
 
     dry = submit("--critic-input", critic_input)
     assert dry.returncode == 0, dry.stderr
+    if single_user:
+        assert "best_metric=eval/qwen38-27b/pass_frac" in dry.stdout
+        assert "pool=unseen7 (enabled=1)" in dry.stdout
+        assert "priority=3" in dry.stdout
+        for invalid in (
+            submit("--critic-input", "memory_scenario"),
+            submit("--require-answer-format", "0"),
+            submit("--no-adv-center"),
+        ):
+            assert invalid.returncode == 2
     if ablation == "nocenter":
         assert "-nocenter --namespace" in dry.stdout
         for invalid in (

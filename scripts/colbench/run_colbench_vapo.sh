@@ -31,7 +31,7 @@ Presets:
   3user_ensemble     Stage B: 160-step VAPO + Ensemble Users (MAIN_SEED=42, initialized from warmup_3user Critic)
   1user_27b          Stage B: 160-step VAPO + Single User (MAIN_SEED=42, initialized from warmup_1user_27b Critic)
 
-  --actor-gae-lambda 1.0  Formal three-user fmt main-training ablation. Requires a completed warmup.
+  --actor-gae-lambda 1.0  Formal three-user or single-27B fmt main-training ablation. Requires a completed warmup.
   --no-adv-center         Skip actor advantage centering only. Requires a completed blind three-user fmt warmup.
 
 Key environment toggles:
@@ -160,8 +160,8 @@ case "${REQUIRE_ANSWER_FORMAT}" in
   0|false|False) REQUIRE_ANSWER_FORMAT=0; REQUIRE_FMT_BOOL="false"; FMT_TAG="" ;;
   *) echo "ERROR: REQUIRE_ANSWER_FORMAT must be 0|1 (got ${REQUIRE_ANSWER_FORMAT})" >&2; exit 2 ;;
 esac
-if [[ -n "${LAMBDA_TAG}" && ( "${PRESET}" != 3user_ensemble || "${MODE}" != formal || "${REQUIRE_ANSWER_FORMAT}" != 1 ) ]]; then
-  echo "ERROR: --actor-gae-lambda 1.0 requires formal 3user_ensemble with REQUIRE_ANSWER_FORMAT=1" >&2
+if [[ -n "${LAMBDA_TAG}" && ( "${PRESET}" == warmup_* || "${MODE}" != formal || "${REQUIRE_ANSWER_FORMAT}" != 1 ) ]]; then
+  echo "ERROR: --actor-gae-lambda 1.0 requires formal 3user_ensemble or 1user_27b with REQUIRE_ANSWER_FORMAT=1" >&2
   exit 2
 fi
 VAPO_CRITIC_INPUT="${VAPO_CRITIC_INPUT:-blind}"
@@ -181,7 +181,7 @@ if [[ "${MAIN_SEED}" != 42 ]]; then
 fi
 MAIN_TAG="${SEED_TAG}${LAMBDA_TAG}${NO_CENTER_TAG}"
 REUSE_ONLY=""
-if [[ "${PRESET}" == 3user_ensemble && "${MODE}" == formal && -n "${MAIN_TAG}" ]]; then
+if [[ -n "${LAMBDA_TAG}" || ( "${PRESET}" == 3user_ensemble && "${MODE}" == formal && -n "${MAIN_TAG}" ) ]]; then
   REUSE_ONLY=1
 fi
 SUFFIX_TAG="${FMT_TAG}${STEP_TAG}"
@@ -309,11 +309,6 @@ case "${PRESET}" in
       "num_critic_only_steps=0"
       "user_grad_cosine_freq=${GRAD_COS_FREQ}"
     )
-    if [[ -n "${LAMBDA_TAG}" ]]; then
-      PRESET_OVRS+=("+vapo_actor_lambda1=true" "actor.gae_lambda=1.0")
-    elif [[ -n "${NO_CENTER_TAG}" ]]; then
-      PRESET_OVRS+=("+actor.center_advantages=false")
-    fi
     require_stage_a_critic_ckpt "${WARMUP_3USER_ARM}" "warmup_3user"
     ;;
   1user_27b)
@@ -330,6 +325,11 @@ case "${PRESET}" in
     ;;
 esac
 
+if [[ -n "${LAMBDA_TAG}" ]]; then
+  PRESET_OVRS+=("+vapo_actor_lambda1=true" "actor.gae_lambda=1.0")
+elif [[ -n "${NO_CENTER_TAG}" ]]; then
+  PRESET_OVRS+=("+actor.center_advantages=false")
+fi
 if [[ "${VAPO_CRITIC_INPUT}" == memory_scenario ]]; then
   PRESET_OVRS+=("critic_user_memory=true" "critic_user_scenario=true")
 fi

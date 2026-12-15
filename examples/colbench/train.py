@@ -16,7 +16,11 @@ from typing import Any
 from datasets import Dataset
 from omegaconf import OmegaConf
 
-from examples.colbench.config import PINNED_ACTOR_MODEL, ColBenchPPOConfig
+from examples.colbench.config import (
+    PINNED_ACTOR_MODEL,
+    ColBenchEnvConfig,
+    ColBenchPPOConfig,
+)
 from examples.colbench.gigpo import STEP_GAMMA
 from examples.colbench.trainer import ColBenchPPOTrainer
 from examples.tau2.user_memory import EpochStratifiedUserDataset, normalize_user_pool
@@ -252,17 +256,20 @@ def validate_colbench_recipe(config: ColBenchPPOConfig) -> None:
                 "for formal three-user format-gated blind VAPO with adaptive GAE"
             )
 
+    single_27b = (
+        not econfig.user_pool and econfig.user_llm == ColBenchEnvConfig.user_llm
+    )
     if config.vapo_actor_lambda1 and (
         config.algorithm != "vapo"
         or config.num_critic_only_steps != 0
         or not econfig.require_answer_format
-        or len(econfig.user_pool or []) != 3
+        or (len(econfig.user_pool or []) != 3 and not single_27b)
         or config.experiment_mode != "formal"
         or not config.trial_name.endswith("-lambda1")
         or Path(config.cluster.fileroot).name != config.trial_name
     ):
         raise ValueError(
-            "vapo_actor_lambda1 requires formal three-user format-gated VAPO main "
+            "vapo_actor_lambda1 requires formal three-user or single-27B format-gated VAPO main "
             "training in a separate -lambda1 trial"
         )
 
