@@ -40,7 +40,7 @@ Key environment toggles:
   COLBENCH_TRAIN_GPUS          [default: 1,2,3]
   WARMUP_STEPS                 [default: 30]
   WARMUP_SEED                  [default: 10042] (distinct shuffle seed for Stage A Value-Pretraining)
-  MAIN_SEED                    [default: 42]    (canonical task order aligned with PPO / UA-PPO)
+  MAIN_SEED                    [default: 42]    (other seeds require a completed warmup for formal 3user_ensemble)
   TRAIN_STEPS                  [default: 160]
   TRAIN_EPOCHS                 [default: 3]
   CHECKPOINT_EVERY             [default: 20]
@@ -171,7 +171,19 @@ if [[ -n "${NO_CENTER_TAG}" ]]; then
     exit 2
   fi
 fi
-MAIN_TAG="${LAMBDA_TAG}${NO_CENTER_TAG}"
+if ! [[ "${MAIN_SEED}" =~ ^(0|[1-9][0-9]*)$ ]]; then
+  echo "ERROR: MAIN_SEED must be a non-negative integer" >&2
+  exit 2
+fi
+SEED_TAG=""
+if [[ "${MAIN_SEED}" != 42 ]]; then
+  SEED_TAG="-seed${MAIN_SEED}"
+fi
+MAIN_TAG="${SEED_TAG}${LAMBDA_TAG}${NO_CENTER_TAG}"
+REUSE_ONLY=""
+if [[ "${PRESET}" == 3user_ensemble && "${MODE}" == formal && -n "${MAIN_TAG}" ]]; then
+  REUSE_ONLY=1
+fi
 SUFFIX_TAG="${FMT_TAG}${STEP_TAG}"
 CRITIC_TAG=""
 case "${VAPO_CRITIC_INPUT}" in
@@ -223,7 +235,7 @@ require_stage_a_critic_ckpt() {
   local warmup_dir="${STUDY_ROOT}/${warmup_arm_name}"
   local warmup_critic
   warmup_critic="$(resolve_latest_critic_ckpt "${warmup_dir}")"
-  if [[ -n "${MAIN_TAG}" ]]; then
+  if [[ -n "${REUSE_ONLY}" ]]; then
     if [[ "${warmup_critic}" != *globalstep$(( WARMUP_STEPS - 1 )) || ! -s "${warmup_critic}/config.json" ||
           ( ! -s "${warmup_critic}/model.safetensors" && ! -s "${warmup_critic}/model.safetensors.index.json" ) ]]; then
       echo "ERROR: ${MAIN_TAG#-} requires a completed Stage-A VAPO Critic checkpoint under ${warmup_dir}." >&2
@@ -237,7 +249,7 @@ require_stage_a_critic_ckpt() {
   fi
   if [[ "${VAPO_CRITIC_INPUT}" == memory_scenario ]]; then
     local memory_path="${warmup_dir}/user_memory_state.json"
-    if [[ "${IS_CHECK_CONFIG}" == 0 || -n "${MAIN_TAG}" ]]; then
+    if [[ "${IS_CHECK_CONFIG}" == 0 || -n "${REUSE_ONLY}" ]]; then
       if [[ "${warmup_critic}" != *globalstep$(( WARMUP_STEPS - 1 )) || ! -s "${warmup_critic}/config.json" || ! -s "${memory_path}" ]]; then
         echo "ERROR: expected matching final Memory + Scenario critic and user_memory_state.json under ${warmup_dir}. Restore the pair from the same warmup before retrying." >&2
         exit 1
@@ -305,7 +317,7 @@ case "${PRESET}" in
     require_stage_a_critic_ckpt "${WARMUP_3USER_ARM}" "warmup_3user"
     ;;
   1user_27b)
-    ARM="${COLBENCH_ARM_NAME:-${ARM_VAPO_1USER}}"
+    ARM="${COLBENCH_ARM_NAME:-${ARM_VAPO_1USER}}${MAIN_TAG}"
     PRESET_OVRS=(
       "seed=${MAIN_SEED}"
       "econfig.user_pool=[]"

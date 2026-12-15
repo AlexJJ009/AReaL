@@ -2005,15 +2005,16 @@ def test_colbench_vapo_standalone_recipe_seed_isolation_and_launchers(
 
 
 @pytest.mark.parametrize(
-    ("critic_input", "critic_tag", "ablation"),
+    ("critic_input", "critic_tag", "ablation", "seed"),
     [
-        ("blind", "", "lambda1"),
-        ("memory_scenario", "-ms", "lambda1"),
-        ("blind", "", "nocenter"),
+        ("blind", "", "lambda1", 42),
+        ("blind", "", "lambda1", 43),
+        ("memory_scenario", "-ms", "lambda1", 42),
+        ("blind", "", "nocenter", 42),
     ],
 )
 def test_colbench_vapo_actor_ablation_reuses_warmup(
-    tmp_path: Path, critic_input: str, critic_tag: str, ablation: str
+    tmp_path: Path, critic_input: str, critic_tag: str, ablation: str, seed: int
 ) -> None:
     """Each main-only ablation changes one actor setting and shares its control's critic."""
     import os
@@ -2026,7 +2027,10 @@ def test_colbench_vapo_actor_ablation_reuses_warmup(
     root = tmp_path / "colbench-user-aware-ppo"
     warmup = root / f"warmup-vapo-3user{critic_tag}-colbench-s30-fmt"
     critic = warmup / "checkpoints/test/critic/epoch0epochstep29globalstep29"
-    trial = f"colbench-vapo-3user{critic_tag}-w30-fmt-{ablation}"
+    control_trial = f"colbench-vapo-3user{critic_tag}-w30-fmt"
+    if seed != 42:
+        control_trial += f"-seed{seed}"
+    trial = f"{control_trial}-{ablation}"
     env = {
         **os.environ,
         "COLBENCH_PPO_ARTIFACT_ROOT": str(tmp_path),
@@ -2046,7 +2050,7 @@ def test_colbench_vapo_actor_ablation_reuses_warmup(
                 *args,
             ],
             cwd=repo_root,
-            env={**env, **env_overrides},
+            env={**env, "MAIN_SEED": str(seed), **env_overrides},
             capture_output=True,
             text=True,
         )
@@ -2056,6 +2060,8 @@ def test_colbench_vapo_actor_ablation_reuses_warmup(
     )
     missing = check(*option)
     assert missing.returncode and "completed Stage-A VAPO" in missing.stderr
+    if seed != 42:
+        assert "completed Stage-A VAPO" in check().stderr
     assert not warmup.exists()
 
     critic.mkdir(parents=True)
@@ -2088,6 +2094,8 @@ def test_colbench_vapo_actor_ablation_reuses_warmup(
 
     control = summary(check())
     result = summary(main)
+    assert control["trial_name"] == control_trial
+    assert control["seed"] == seed
     assert control["adv_norm_center"] is True
     assert control["adv_norm_mean_level"] == control["adv_norm_std_level"] == "batch"
     change = (
@@ -2126,7 +2134,7 @@ def test_colbench_vapo_actor_ablation_reuses_warmup(
     )
     rjob.chmod(0o755)
 
-    def submit(*extra, arm="3user_ensemble"):
+    def submit(*extra, arm="3user_ensemble", options=option):
         return subprocess.run(
             [
                 "bash",
@@ -2134,7 +2142,9 @@ def test_colbench_vapo_actor_ablation_reuses_warmup(
                 "--arm",
                 arm,
                 *extra,
-                *option,
+                "--seed",
+                str(seed),
+                *options,
                 "--dry-run",
             ],
             cwd=repo_root,
@@ -2157,6 +2167,16 @@ def test_colbench_vapo_actor_ablation_reuses_warmup(
     assert warmup.name in dry.stdout and trial in dry.stdout
     assert "reuse-only" in dry.stdout
     pod_cmd = dry.stdout.split("set -euo pipefail\n", maxsplit=1)[1]
+    assert f'MAIN_SEED="{seed}"' in pod_cmd
+    assert 'WARMUP_SEED="10042"' in pod_cmd
+    if seed != 42:
+        baseline = submit(options=())
+        assert baseline.returncode == 0, baseline.stderr
+        assert "reuse-only" in baseline.stdout
+        assert f'.lock-{control_trial}"' in baseline.stdout
+        assert (
+            f'eval_and_prune_vapo_arm "$STUDY_ROOT/{control_trial}"' in baseline.stdout
+        )
     assert f"VAPO_MAIN_ARGS=({' '.join(option)})" in pod_cmd
     assert f'eval_and_prune_vapo_arm "$STUDY_ROOT/{trial}"' in pod_cmd
     assert 'formal --check-config "${VAPO_MAIN_ARGS[@]}"' in pod_cmd
