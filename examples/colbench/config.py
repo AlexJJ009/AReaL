@@ -281,6 +281,8 @@ class ColBenchPPOConfig(PPOConfig):
 
     algorithm: str = "ppo"
     vapo_actor_lambda1: bool = False
+    vapo_actor_sao: bool = False
+    vapo_defer_memory: bool = False
     experiment_mode: str = "formal"
     train_batch_episodes: int = 128
     effective_episodes: int | None = None
@@ -335,6 +337,19 @@ class ColBenchPPOConfig(PPOConfig):
             and self.critic_user_scenario
             and self.econfig.require_answer_format
             and len(self.econfig.user_pool or []) == 3
+        )
+
+    @property
+    def vapo_scenario_warmup(self) -> bool:
+        return (
+            self.vapo_defer_memory
+            and self.algorithm == "vapo"
+            and self.experiment_mode == "formal"
+            and self.econfig.require_answer_format
+            and len(self.econfig.user_pool or []) == 3
+            and 0 < self.num_critic_only_steps == self.total_train_steps
+            and self.critic_user_scenario
+            and not self.critic_user_memory
         )
 
     def __post_init__(self) -> None:
@@ -399,6 +414,7 @@ class ColBenchPPOConfig(PPOConfig):
             (
                 (self.critic_user_memory or self.critic_user_scenario)
                 and not self.vapo_joint_critic
+                and not self.vapo_scenario_warmup
             )
             or self.user_loss_agg_mode != "none"
             or self.actor.user_adv_norm
@@ -409,7 +425,7 @@ class ColBenchPPOConfig(PPOConfig):
                     "critic_user_memory, critic_user_scenario, user_loss_agg_mode, "
                     "actor.user_adv_norm, and critic_updates_before_actor require "
                     "algorithm='ppo' with a critic, except for joint Memory + Scenario "
-                    "inputs on three-user format-gated VAPO"
+                    "or deferred-memory Scenario warmup on three-user format-gated VAPO"
                 )
         if self.num_critic_only_steps > 0:
             if self.algorithm not in ("ppo", "vapo") or self.critic is None:

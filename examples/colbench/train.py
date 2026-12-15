@@ -237,41 +237,51 @@ def validate_colbench_recipe(config: ColBenchPPOConfig) -> None:
     actor = config.actor
     critic = config.critic
 
-    if not actor.center_advantages or config.trial_name.endswith("-nocenter"):
+    ablations = {
+        "-nocenter": not actor.center_advantages,
+        "-lambda1": config.vapo_actor_lambda1,
+        "-sao": config.vapo_actor_sao,
+        "-defermem": config.vapo_defer_memory,
+    }
+    active = [tag for tag, enabled in ablations.items() if enabled]
+    if len(active) > 1:
+        raise ValueError("ColBench VAPO ablations are mutually exclusive")
+    scenario_trial = "warmup-vapo-3user-scenario-colbench-"
+    if config.vapo_scenario_warmup or config.trial_name.startswith(scenario_trial):
+        expected = f"{scenario_trial}s{config.num_critic_only_steps}-fmt"
         if (
-            actor.center_advantages
+            not config.vapo_scenario_warmup
+            or config.trial_name != expected
+            or Path(config.cluster.fileroot).name != expected
+        ):
+            raise ValueError(f"Deferred memory requires a separate {expected} warmup")
+    elif active or config.trial_name.endswith(tuple(ablations)):
+        single_27b = (
+            not econfig.user_pool and econfig.user_llm == ColBenchEnvConfig.user_llm
+        )
+        if (
+            not active
+            or not config.trial_name.endswith(active[0])
+            or Path(config.cluster.fileroot).name != config.trial_name
             or config.algorithm != "vapo"
-            or config.vapo_actor_lambda1
-            or config.critic_user_memory
-            or config.critic_user_scenario
+            or config.experiment_mode != "formal"
             or config.num_critic_only_steps != 0
             or not econfig.require_answer_format
-            or len(econfig.user_pool or []) != 3
-            or config.experiment_mode != "formal"
-            or not config.trial_name.endswith("-nocenter")
-            or Path(config.cluster.fileroot).name != config.trial_name
+            or (
+                len(econfig.user_pool or []) != 3
+                and not (config.vapo_actor_lambda1 and single_27b)
+            )
+            or (
+                config.vapo_actor_sao
+                and (config.critic_user_scenario or config.critic_user_memory)
+            )
+            or (config.vapo_defer_memory and not config.vapo_joint_critic)
         ):
             raise ValueError(
-                "actor.center_advantages=false requires a separate -nocenter trial "
-                "for formal three-user format-gated blind VAPO with adaptive GAE"
+                "ColBench VAPO ablations require a separate matching trial for formal "
+                "three-user format-gated main training (also single-27B for -lambda1), "
+                "with a blind critic for -sao and Memory + Scenario for -defermem"
             )
-
-    single_27b = (
-        not econfig.user_pool and econfig.user_llm == ColBenchEnvConfig.user_llm
-    )
-    if config.vapo_actor_lambda1 and (
-        config.algorithm != "vapo"
-        or config.num_critic_only_steps != 0
-        or not econfig.require_answer_format
-        or (len(econfig.user_pool or []) != 3 and not single_27b)
-        or config.experiment_mode != "formal"
-        or not config.trial_name.endswith("-lambda1")
-        or Path(config.cluster.fileroot).name != config.trial_name
-    ):
-        raise ValueError(
-            "vapo_actor_lambda1 requires formal three-user or single-27B format-gated VAPO main "
-            "training in a separate -lambda1 trial"
-        )
 
     if econfig.prompt_format != "chat":
         raise ValueError(
@@ -510,23 +520,24 @@ def validate_colbench_recipe(config: ColBenchPPOConfig) -> None:
             )
         if critic is None or not critic.is_critic:
             raise ValueError("ColBench VAPO requires a learned scalar critic")
-        gae_kwargs = dict(actor.gae_lambda_kwargs or {})
-        alpha_val = gae_kwargs.get("alpha")
-        has_valid_alpha = (
-            set(gae_kwargs.keys()) == {"alpha"}
-            and not isinstance(alpha_val, bool)
-            and isinstance(alpha_val, int | float)
-            and math.isclose(float(alpha_val), 0.05, rel_tol=0.0, abs_tol=1e-9)
-        )
         if config.vapo_actor_lambda1:
             has_valid_actor_gae = (
                 isinstance(actor.gae_lambda, float) and actor.gae_lambda == 1.0
             )
         else:
+            expected_gae, expected_alpha = (
+                ("areal.trainer.ppo.lambda_fn.sao_length_adaptive_gae", 1.5)
+                if config.vapo_actor_sao
+                else ("areal.trainer.ppo.lambda_fn.vapo_length_adaptive_gae", 0.05)
+            )
+            gae_kwargs = dict(actor.gae_lambda_kwargs or {})
+            alpha = gae_kwargs.get("alpha")
             has_valid_actor_gae = (
-                actor.gae_lambda
-                == "areal.trainer.ppo.lambda_fn.vapo_length_adaptive_gae"
-                and has_valid_alpha
+                actor.gae_lambda == expected_gae
+                and set(gae_kwargs) == {"alpha"}
+                and not isinstance(alpha, bool)
+                and isinstance(alpha, int | float)
+                and math.isclose(alpha, expected_alpha, rel_tol=0.0, abs_tol=1e-9)
             )
         if not (
             not actor.use_direct_dis_loss
@@ -547,12 +558,17 @@ def validate_colbench_recipe(config: ColBenchPPOConfig) -> None:
             and config.critic_updates_before_actor == 0
             and (
                 config.vapo_joint_critic
+                or config.vapo_scenario_warmup
                 or not (config.critic_user_memory or config.critic_user_scenario)
             )
             and config.user_loss_agg_mode == "none"
             and not actor.user_adv_norm
             and bool(config.user_memory_init_path)
-            == (config.critic_user_memory and config.num_critic_only_steps == 0)
+            == (
+                config.critic_user_memory
+                and config.num_critic_only_steps == 0
+                and not config.vapo_defer_memory
+            )
             and not critic.freeze_critic_attention
             and not critic.use_lora
             and not critic.init_from_scratch
@@ -565,9 +581,10 @@ def validate_colbench_recipe(config: ColBenchPPOConfig) -> None:
             raise ValueError(
                 "ColBench VAPO contract violated: expected eps_clip=0.2, "
                 "eps_clip_higher=0.28, token_mean loss, gamma=1.0, "
-                "vapo_length_adaptive_gae(alpha=0.05) or explicit actor lambda=1.0, "
-                "critic_gae_lambda=1.0, "
-                "critic value clip=0.5, blind or paired Memory + Scenario critic, no UA actor changes/KL/ref"
+                "VAPO actor alpha=0.05, SAO alpha=1.5 or explicit actor lambda=1.0, "
+                "critic_gae_lambda=1.0, critic value clip=0.5, blind or paired "
+                "Memory + Scenario critic (Scenario only during deferred-memory warmup), "
+                "no UA actor changes/KL/ref"
             )
         adv_norm = actor.adv_norm
         if adv_norm is None or (
