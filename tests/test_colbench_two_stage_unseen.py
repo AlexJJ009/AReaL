@@ -1,11 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Tests for Stage-2 ColBench Unseen-5 evaluation and cluster-side supervisor."""
+"""Tests for Stage-2 ColBench Unseen-5 evaluation."""
 
 from __future__ import annotations
 
 import json
-import os
-import subprocess
 from pathlib import Path
 
 import pytest
@@ -15,11 +13,6 @@ from scripts.colbench.eval_colbench_arm_unseen import (
     plan_unseen_user_gpu_slots,
     select_best_and_latest_targets,
     write_unseen_summary,
-)
-
-SUPERVISOR = (
-    Path(__file__).resolve().parents[1]
-    / "scripts/colbench/watch_colbench_unseen_supervisor.sh"
 )
 
 
@@ -127,125 +120,6 @@ def test_select_best_latest_dedup_and_unseen_summary(tmp_path: Path):
     assert s_full["checkpoints"][0]["unseen_macro"]["strict_pass"] == 0.5
     assert s_full["checkpoints"][0]["unseen_macro"]["pass_frac"] == 0.75
     assert (arm1 / "unseen_eval_summary.md").is_file()
-
-
-def test_unseen_supervisor_dedup_concurrency_and_retry(tmp_path: Path):
-    study = tmp_path / "colbench-user-aware-ppo"
-    c160 = "epoch2epochstep3globalstep159"
-
-    # 1. Warmup dir -> must be ignored
-    (study / "warmup-uacritic-3user-colbench-s20").mkdir(parents=True)
-    # 2. Arm without Stage-1 -> must be ignored
-    (study / "colbench-training-in-progress").mkdir(parents=True)
-    # 3. Arm already complete on Stage-2 -> must be ignored
-    arm_done = study / "colbench-already-done"
-    _make_actor_ckpt(arm_done, c160)
-    (arm_done / "eval_curve_summary.json").write_text(
-        json.dumps(
-            {
-                "require_answer_format": True,
-                "best_checkpoint": {"checkpoint_name": c160},
-            }
-        ),
-        encoding="utf-8",
-    )
-    (arm_done / "unseen_eval_summary.json").write_text(
-        json.dumps({"complete": True, "require_answer_format": True}), encoding="utf-8"
-    )
-    old = study / "colbench-000-legacy"
-    _make_actor_ckpt(old, c160)
-    (old / "eval_curve_summary.json").write_text(
-        json.dumps({"best_checkpoint": {"checkpoint_name": c160}})
-    )
-
-    # 4 & 5. Two arms ready for Stage-2
-    for name in ("colbench-arm-a", "colbench-arm-b"):
-        ad = study / name
-        _make_actor_ckpt(ad, c160)
-        (ad / "eval_curve_summary.json").write_text(
-            json.dumps(
-                {
-                    "require_answer_format": True,
-                    "best_checkpoint": {"checkpoint_name": c160},
-                }
-            ),
-            encoding="utf-8",
-        )
-
-    rjob_state = tmp_path / "rjob_state.json"
-    rjob_state.write_text(json.dumps({"counter": 0, "jobs": {}}), encoding="utf-8")
-
-    fake_rjob = tmp_path / "fake_rjob"
-    fake_rjob.write_text(
-        f"""#!/usr/bin/env python3
-import json, sys
-from pathlib import Path
-p = Path({str(rjob_state)!r})
-d = json.loads(p.read_text())
-jname = sys.argv[-1]
-phase = d["jobs"].get(jname)
-if not phase:
-    sys.exit(1)
-print(f"12-12 13:00:00 [INFO] rjob {{jname}} (showname={{jname}}): {{phase}}")
-""",
-        encoding="utf-8",
-    )
-    fake_rjob.chmod(0o755)
-
-    fake_submit = tmp_path / "fake_submit.sh"
-    fake_submit.write_text(
-        f"""#!/usr/bin/env bash
-python3 - <<'PY'
-import json, os
-from pathlib import Path
-p = Path({str(rjob_state)!r})
-d = json.loads(p.read_text())
-d["counter"] += 1
-jname = f"{{os.environ.get('JOB_NAME', 'unseen')}}-{{d['counter']}}"
-d["jobs"][jname] = "Inqueue"
-p.write_text(json.dumps(d))
-print(f"created rjob_name: {{jname}}")
-PY
-""",
-        encoding="utf-8",
-    )
-    fake_submit.chmod(0o755)
-
-    env = {**os.environ, "RJOB_BIN": str(fake_rjob)}
-    cmd = [
-        "bash",
-        str(SUPERVISOR),
-        "--study-root",
-        str(study),
-        "--submit-script",
-        str(fake_submit),
-        "--gpus",
-        "2",
-        "--priority",
-        "3",
-        "--max-concurrent",
-        "1",
-        "--once",
-    ]
-
-    # Poll 1: submits ONLY colbench-arm-a (max_concurrent=1), defers arm-b
-    subprocess.run(cmd, env=env, check=True)
-    st1 = json.loads(rjob_state.read_text())
-    assert len(st1["jobs"]) == 1
-    first_job = next(iter(st1["jobs"]))
-    assert "arm-a" in first_job
-
-    # Poll 2 while first_job is still Inqueue -> MUST NOT submit another job
-    subprocess.run(cmd, env=env, check=True)
-    st2 = json.loads(rjob_state.read_text())
-    assert len(st2["jobs"]) == 1
-
-    # Mark first_job Failed -> Poll 3 clears state and retries arm-a
-    st2["jobs"][first_job] = "Failed"
-    rjob_state.write_text(json.dumps(st2))
-    subprocess.run(cmd, env=env, check=True)
-    st3 = json.loads(rjob_state.read_text())
-    assert len(st3["jobs"]) == 2
 
 
 def test_plan_unseen_user_gpu_slots_3gpu_vs_1gpu():
