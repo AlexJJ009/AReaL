@@ -278,6 +278,7 @@ class ColBenchPPOConfig(PPOConfig):
     econfig: ColBenchEnvConfig = field(default_factory=ColBenchEnvConfig)
 
     algorithm: str = "ppo"
+    vapo_actor_lambda1: bool = False
     experiment_mode: str = "formal"
     train_batch_episodes: int = 128
     effective_episodes: int | None = None

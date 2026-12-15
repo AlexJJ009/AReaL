@@ -31,6 +31,8 @@ Presets:
   3user_ensemble     Stage B: 160-step VAPO + Ensemble Users (MAIN_SEED=42, initialized from warmup_3user Critic)
   1user_27b          Stage B: 160-step VAPO + Single User (MAIN_SEED=42, initialized from warmup_1user_27b Critic)
 
+  --actor-gae-lambda 1.0  Formal three-user fmt main-training ablation. Requires a completed warmup.
+
 Key environment toggles:
   COLBENCH_PPO_ARTIFACT_ROOT   [default: /root/phai-data/lgx/ppo-runs]
   COLBENCH_STUDY_NAME          [default: colbench-user-aware-ppo]
@@ -90,12 +92,27 @@ if [[ $# -gt 0 ]]; then
 fi
 
 IS_CHECK_CONFIG=0
-for arg in "$@"; do
-  if [[ "${arg}" == "--check-config" ]]; then
-    IS_CHECK_CONFIG=1
-  fi
+LAMBDA_TAG=""
+PASSTHROUGH=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --actor-gae-lambda)
+      if [[ "${2:-}" != 1.0 ]]; then
+        echo "ERROR: --actor-gae-lambda accepts 1.0" >&2
+        exit 2
+      fi
+      LAMBDA_TAG="-lambda1"
+      shift 2
+      ;;
+    *)
+      if [[ "$1" == "--check-config" ]]; then
+        IS_CHECK_CONFIG=1
+      fi
+      PASSTHROUGH+=("$1")
+      shift
+      ;;
+  esac
 done
-PASSTHROUGH=("$@")
 
 ARTIFACT_ROOT="${COLBENCH_PPO_ARTIFACT_ROOT:-/root/phai-data/lgx/ppo-runs}"
 STUDY_NAME="${COLBENCH_STUDY_NAME:-colbench-user-aware-ppo}"
@@ -137,6 +154,10 @@ case "${REQUIRE_ANSWER_FORMAT}" in
   0|false|False) REQUIRE_ANSWER_FORMAT=0; REQUIRE_FMT_BOOL="false"; FMT_TAG="" ;;
   *) echo "ERROR: REQUIRE_ANSWER_FORMAT must be 0|1 (got ${REQUIRE_ANSWER_FORMAT})" >&2; exit 2 ;;
 esac
+if [[ -n "${LAMBDA_TAG}" && ( "${PRESET}" != 3user_ensemble || "${MODE}" != formal || "${REQUIRE_ANSWER_FORMAT}" != 1 ) ]]; then
+  echo "ERROR: --actor-gae-lambda 1.0 requires formal 3user_ensemble with REQUIRE_ANSWER_FORMAT=1" >&2
+  exit 2
+fi
 SUFFIX_TAG="${FMT_TAG}${STEP_TAG}"
 VAPO_CRITIC_INPUT="${VAPO_CRITIC_INPUT:-blind}"
 CRITIC_TAG=""
@@ -189,7 +210,13 @@ require_stage_a_critic_ckpt() {
   local warmup_dir="${STUDY_ROOT}/${warmup_arm_name}"
   local warmup_critic
   warmup_critic="$(resolve_latest_critic_ckpt "${warmup_dir}")"
-  if [[ "${IS_CHECK_CONFIG}" -eq 0 && "${MODE}" == "formal" ]]; then
+  if [[ -n "${LAMBDA_TAG}" ]]; then
+    if [[ "${warmup_critic}" != *globalstep$(( WARMUP_STEPS - 1 )) || ! -s "${warmup_critic}/config.json" ||
+          ( ! -s "${warmup_critic}/model.safetensors" && ! -s "${warmup_critic}/model.safetensors.index.json" ) ]]; then
+      echo "ERROR: --actor-gae-lambda 1.0 requires a completed Stage-A VAPO Critic checkpoint under ${warmup_dir}." >&2
+      exit 1
+    fi
+  elif [[ "${IS_CHECK_CONFIG}" -eq 0 && "${MODE}" == "formal" ]]; then
     if [[ -z "${warmup_critic}" || ! -d "${warmup_critic}" ]]; then
       echo "ERROR: Missing Stage-A VAPO Value-Pretraining Critic checkpoint under ${warmup_dir} (run '${warmup_preset_hint}' first)." >&2
       exit 1
@@ -197,7 +224,7 @@ require_stage_a_critic_ckpt() {
   fi
   if [[ "${VAPO_CRITIC_INPUT}" == memory_scenario ]]; then
     local memory_path="${warmup_dir}/user_memory_state.json"
-    if [[ "${IS_CHECK_CONFIG}" == 0 ]]; then
+    if [[ "${IS_CHECK_CONFIG}" == 0 || -n "${LAMBDA_TAG}" ]]; then
       if [[ "${warmup_critic}" != *globalstep$(( WARMUP_STEPS - 1 )) || ! -s "${warmup_critic}/config.json" || ! -s "${memory_path}" ]]; then
         echo "ERROR: expected matching final Memory + Scenario critic and user_memory_state.json under ${warmup_dir}. Restore the pair from the same warmup before retrying." >&2
         exit 1
@@ -249,7 +276,7 @@ case "${PRESET}" in
     )
     ;;
   3user_ensemble)
-    ARM="${COLBENCH_ARM_NAME:-${ARM_VAPO_3USER}}"
+    ARM="${COLBENCH_ARM_NAME:-${ARM_VAPO_3USER}}${LAMBDA_TAG}"
     PRESET_OVRS=(
       "seed=${MAIN_SEED}"
       "total_train_epochs=${TRAIN_EPOCHS}"
@@ -257,6 +284,9 @@ case "${PRESET}" in
       "num_critic_only_steps=0"
       "user_grad_cosine_freq=${GRAD_COS_FREQ}"
     )
+    if [[ -n "${LAMBDA_TAG}" ]]; then
+      PRESET_OVRS+=("+vapo_actor_lambda1=true" "actor.gae_lambda=1.0")
+    fi
     require_stage_a_critic_ckpt "${WARMUP_3USER_ARM}" "warmup_3user"
     ;;
   1user_27b)

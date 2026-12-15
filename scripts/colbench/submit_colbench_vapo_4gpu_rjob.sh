@@ -38,6 +38,7 @@ Usage:
 Options:
   --arm <name>                  VAPO arm: 3user_ensemble (VAPO + Ensemble Users) or 1user_27b (VAPO + Single User)
   --critic-input <name>         blind (default) or memory_scenario (3 users, format gate)
+  --actor-gae-lambda 1.0        Three-user fmt main-training ablation. Reuse a completed warmup.
   --warmup-steps <int>          Stage-A Value-Pretraining steps [default: 30]
   --warmup-seed <int>           Stage-A randomized task shuffle seed [default: 10042] (must != --seed)
   --seed <int>                  Stage-B main RL task seed [default: 42]
@@ -57,6 +58,8 @@ EOF
 DO_SUBMIT=0
 TARGET_ARM=""
 VAPO_CRITIC_INPUT="${VAPO_CRITIC_INPUT:-blind}"
+LAMBDA_TAG=""
+VAPO_MAIN_ARGS=()
 WARMUP_STEPS="${WARMUP_STEPS:-30}"
 WARMUP_SEED="${WARMUP_SEED:-10042}"
 MAIN_SEED="${MAIN_SEED:-42}"
@@ -94,6 +97,15 @@ while [[ $# -gt 0 ]]; do
       ;;
     --critic-input)
       VAPO_CRITIC_INPUT="$2"
+      shift 2
+      ;;
+    --actor-gae-lambda)
+      if [[ "${2:-}" != 1.0 ]]; then
+        echo "ERROR: --actor-gae-lambda accepts 1.0" >&2
+        exit 2
+      fi
+      LAMBDA_TAG="-lambda1"
+      VAPO_MAIN_ARGS=("$1" "$2")
       shift 2
       ;;
     --warmup-steps)
@@ -201,6 +213,10 @@ case "${REQUIRE_ANSWER_FORMAT}" in
   0|false|False) REQUIRE_ANSWER_FORMAT=0; FMT_TAG="" ;;
   *) echo "ERROR: --require-answer-format must be 0|1 (got ${REQUIRE_ANSWER_FORMAT})" >&2; exit 2 ;;
 esac
+if [[ -n "${LAMBDA_TAG}" && ( "${CANON_ARM}" != 3user_ensemble || "${REQUIRE_ANSWER_FORMAT}" != 1 ) ]]; then
+  echo "ERROR: --actor-gae-lambda 1.0 requires --arm 3user_ensemble --require-answer-format 1" >&2
+  exit 2
+fi
 
 CRITIC_TAG=""
 case "${VAPO_CRITIC_INPUT}" in
@@ -240,7 +256,7 @@ ARM_VAPO_1USER="colbench-vapo-1user-27b-w${WARMUP_STEPS}${SUFFIX_TAG}"
 
 if [[ "${CANON_ARM}" == "3user_ensemble" ]]; then
   WARMUP_DIR="${WARMUP_3USER_ARM}"
-  TARGET_DIR="${ARM_VAPO_3USER}"
+  TARGET_DIR="${ARM_VAPO_3USER}${LAMBDA_TAG}"
 else
   WARMUP_DIR="${WARMUP_1USER_ARM}"
   TARGET_DIR="${ARM_VAPO_1USER}"
@@ -256,7 +272,10 @@ fi
 BETWEEN_ARM_MIN_FREE_GIB="${BETWEEN_ARM_MIN_FREE_GIB:-${AUTO_BETWEEN_GIB}}"
 GPFS_WAIT_MAX_SEC="${GPFS_WAIT_MAX_SEC:-14400}"
 
-DEFAULT_JOB_NAME="${DEFAULT_JOB_BASE%-4gpu}-w${WARMUP_STEPS}${SUFFIX_TAG}-4gpu"
+if [[ -n "${LAMBDA_TAG}" ]]; then
+  DEFAULT_JOB_BASE="${DEFAULT_JOB_BASE/-3user-/-3u-}"
+fi
+DEFAULT_JOB_NAME="${DEFAULT_JOB_BASE%-4gpu}${LAMBDA_TAG}-w${WARMUP_STEPS}${SUFFIX_TAG}-4gpu"
 DEFAULT_JOB_NAME="${DEFAULT_JOB_NAME:0:46}"
 DEFAULT_JOB_NAME="${DEFAULT_JOB_NAME%-}"
 JOB_NAME="${JOB_NAME:-${DEFAULT_JOB_NAME}}"
@@ -265,20 +284,22 @@ JOB_NAME="${JOB_NAME:-${DEFAULT_JOB_NAME}}"
 # 3-core/6GiB shared AiLab dev host stays pure-Bash <0.1s without importing PyTorch/Arrow
 # over GPFS; `POD_CMD` always runs `--check-config` on the 32-core GPU worker at pod start).
 if [[ "${CHECK_CONFIG_ON_SUBMIT:-0}" == "1" ]]; then
-  WARMUP_STEPS="${WARMUP_STEPS}" WARMUP_SEED="${WARMUP_SEED}" MAIN_SEED="${MAIN_SEED}" \
-  TRAIN_STEPS="${TRAIN_STEPS}" TRAIN_EPOCHS="${TRAIN_EPOCHS}" CHECKPOINT_EVERY="${CHECKPOINT_EVERY}" \
-  REQUIRE_ANSWER_FORMAT="${REQUIRE_ANSWER_FORMAT}" REWARD_MODE="${REWARD_MODE}" ONLINE_EVAL_ENABLED=0 \
-    bash "${REPO_ROOT}/scripts/colbench/run_colbench_vapo.sh" "${WARMUP_PRESET}" formal --check-config >/dev/null
+  if [[ -z "${LAMBDA_TAG}" ]]; then
+    WARMUP_STEPS="${WARMUP_STEPS}" WARMUP_SEED="${WARMUP_SEED}" MAIN_SEED="${MAIN_SEED}" \
+    TRAIN_STEPS="${TRAIN_STEPS}" TRAIN_EPOCHS="${TRAIN_EPOCHS}" CHECKPOINT_EVERY="${CHECKPOINT_EVERY}" \
+    REQUIRE_ANSWER_FORMAT="${REQUIRE_ANSWER_FORMAT}" REWARD_MODE="${REWARD_MODE}" ONLINE_EVAL_ENABLED=0 \
+      bash "${REPO_ROOT}/scripts/colbench/run_colbench_vapo.sh" "${WARMUP_PRESET}" formal --check-config >/dev/null
+  fi
 
   WARMUP_STEPS="${WARMUP_STEPS}" WARMUP_SEED="${WARMUP_SEED}" MAIN_SEED="${MAIN_SEED}" \
   TRAIN_STEPS="${TRAIN_STEPS}" TRAIN_EPOCHS="${TRAIN_EPOCHS}" CHECKPOINT_EVERY="${CHECKPOINT_EVERY}" \
   REQUIRE_ANSWER_FORMAT="${REQUIRE_ANSWER_FORMAT}" REWARD_MODE="${REWARD_MODE}" ONLINE_EVAL_ENABLED=0 \
-    bash "${REPO_ROOT}/scripts/colbench/run_colbench_vapo.sh" "${MAIN_PRESET}" formal --check-config >/dev/null
+    bash "${REPO_ROOT}/scripts/colbench/run_colbench_vapo.sh" "${MAIN_PRESET}" formal --check-config "${VAPO_MAIN_ARGS[@]}" >/dev/null
 fi
 
 echo "=== [ColBench VAPO 4-GPU Plan] ==="
 echo "  arm             : ${CANON_ARM} (users=${USERS_MODE})"
-echo "  stage_a_warmup  : ${WARMUP_DIR} (steps=${WARMUP_STEPS}, warmup_seed=${WARMUP_SEED}, ${VAPO_CRITIC_INPUT} critic)"
+echo "  stage_a_warmup  : ${WARMUP_DIR} (steps=${WARMUP_STEPS}, warmup_seed=${WARMUP_SEED}, ${VAPO_CRITIC_INPUT} critic${LAMBDA_TAG:+, reuse-only})"
 echo "  stage_b_vapo    : ${TARGET_DIR} (epochs=${TRAIN_EPOCHS}, steps=${TRAIN_STEPS}, main_seed=${MAIN_SEED}, ckpt_every=${CHECKPOINT_EVERY}, fmt_gate=${REQUIRE_ANSWER_FORMAT})"
 echo "  stage_1_seen    : best_metric=${BEST_METRIC} -> prune to best+latest"
 echo "  stage_2_unseen  : pool=${UNSEEN_POOL} (enabled=${POST_TRAIN_UNSEEN_EVAL})"
@@ -543,14 +564,19 @@ VAPO_ENV=(
   ARM_VAPO_1USER="$ARM_VAPO_1USER"
   PRUNE_CRITIC_DURING_TRAIN=1
 )
+VAPO_MAIN_ARGS=(${VAPO_MAIN_ARGS[*]})
 
 (
   flock -n 9 || { echo "ERROR: Lock held for $TARGET_DIR" >&2; exit 1; }
   echo "=== [Precheck] Verifying Stage-A and Stage-B VAPO configs inside GPU pod ==="
-  env "\${VAPO_ENV[@]}" bash "\$REPO/scripts/colbench/run_colbench_vapo.sh" "$WARMUP_PRESET" formal --check-config >/dev/null
-  env "\${VAPO_ENV[@]}" bash "\$REPO/scripts/colbench/run_colbench_vapo.sh" "$MAIN_PRESET" formal --check-config >/dev/null
+  if [[ -z "${LAMBDA_TAG}" ]]; then
+    env "\${VAPO_ENV[@]}" bash "\$REPO/scripts/colbench/run_colbench_vapo.sh" "$WARMUP_PRESET" formal --check-config >/dev/null
+  fi
+  env "\${VAPO_ENV[@]}" bash "\$REPO/scripts/colbench/run_colbench_vapo.sh" "$MAIN_PRESET" formal --check-config "\${VAPO_MAIN_ARGS[@]}" >/dev/null
 
-  if find "\$STUDY_ROOT/$WARMUP_DIR/checkpoints" -type d -path "*/critic/*globalstep${WARMUP_FINAL_GLOBALSTEP}" 2>/dev/null | grep -q .; then
+  if [[ -n "${LAMBDA_TAG}" ]]; then
+    echo "=== Reusing completed Stage-A VAPO Value-Pretraining ($WARMUP_DIR globalstep${WARMUP_FINAL_GLOBALSTEP}) ==="
+  elif find "\$STUDY_ROOT/$WARMUP_DIR/checkpoints" -type d -path "*/critic/*globalstep${WARMUP_FINAL_GLOBALSTEP}" 2>/dev/null | grep -q .; then
     if [[ "$VAPO_CRITIC_INPUT" == memory_scenario && ! -s "\$STUDY_ROOT/$WARMUP_DIR/user_memory_state.json" ]]; then
       echo "ERROR: Restore missing user_memory_state.json from the same $WARMUP_DIR warmup before retrying." >&2
       exit 1
@@ -569,7 +595,7 @@ VAPO_ENV=(
     wait_for_gpfs_headroom "$BETWEEN_ARM_MIN_FREE_GIB"
     ensure_seen_users_running "$USERS_MODE"
     echo "=== Stage B (VAPO Main RL): $TARGET_DIR (${TRAIN_STEPS} steps, main_seed=${MAIN_SEED}, users=${USERS_MODE}) ==="
-    env "\${VAPO_ENV[@]}" bash "\$REPO/scripts/colbench/run_colbench_vapo.sh" "$MAIN_PRESET" formal
+    env "\${VAPO_ENV[@]}" bash "\$REPO/scripts/colbench/run_colbench_vapo.sh" "$MAIN_PRESET" formal "\${VAPO_MAIN_ARGS[@]}"
   fi
 
   eval_and_prune_vapo_arm "\$STUDY_ROOT/$TARGET_DIR"
