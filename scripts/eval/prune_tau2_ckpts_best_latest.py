@@ -24,6 +24,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -285,6 +286,7 @@ def finalize_gdrive_staging(run_root: Path) -> None:
     subprocess.run(
         ["bash", str(sweeper), "finalize", str(run_root)],
         env=env,
+        stdout=sys.stderr,
         check=False,
     )
 

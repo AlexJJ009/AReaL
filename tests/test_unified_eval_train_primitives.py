@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -209,6 +210,68 @@ def test_prune_tau2_ckpts_best_latest_enforces_completeness_and_prunes(tmp_path)
     assert not rec_dir.exists()
     assert (run_root / "eval_curve_summary.json").is_file()
     assert (run_root / "eval_curve_summary.md").is_file()
+
+
+def test_prune_tau2_print_selected_ckpts_keeps_stdout_clean_during_finalize(
+    tmp_path, monkeypatch
+):
+    arm = "retail-m1-uacritic-turnsqrt64-nowarm"
+    run_root = tmp_path / "ppo-runs" / "user-aware-ppo" / arm
+    tau2_out = tmp_path / "eval-runs" / "tau2"
+    seen_users = ("qwen3-4b", "qwen35-4b", "qwen38-27b")
+
+    for gs, step_num, score in [(59, 60, 0.33), (119, 120, 0.31)]:
+        cname = f"epoch0epochstep{gs}globalstep{gs}"
+        d = run_root / "checkpoints" / "root" / "exp" / arm / "default" / cname
+        d.mkdir(parents=True)
+        (d / "config.json").write_text("{}")
+        for u in seen_users:
+            cell = tau2_out / f"{arm}-step{step_num}__{u}"
+            cell.mkdir(parents=True)
+            (cell / "summary.json").write_text(
+                json.dumps(
+                    {
+                        "status": "complete",
+                        "by_domain": {
+                            "airline": {"pass1_mean": score - 0.1},
+                            "retail": {"pass1_mean": score + 0.1},
+                        },
+                        "official": {"overall": {"avg_reward": score}},
+                    }
+                )
+            )
+
+    fake_repo = tmp_path / "fake_repo"
+    sweeper = fake_repo / "scripts" / "ailab" / "checkpoint_stage_sweeper.sh"
+    sweeper.parent.mkdir(parents=True)
+    sweeper.write_text(
+        "#!/usr/bin/env bash\n"
+        "echo '[stage-sweeper] QUEUED COPY_ONLY (critic): epoch23epochstep4globalstep119'\n"
+        "echo '[stage-sweeper] finalize done'\n",
+        encoding="utf-8",
+    )
+    sweeper.chmod(0o755)
+    monkeypatch.setattr(tau2_prune, "REPO_ROOT", fake_repo)
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys; from pathlib import Path; "
+                "from scripts.eval import prune_tau2_ckpts_best_latest as m; "
+                f"m.REPO_ROOT = Path({str(fake_repo)!r}); "
+                f"m.main(['--run-root', {str(run_root)!r}, '--tau2-out', {str(tau2_out)!r}, "
+                "'--finalize-staging', '--print-selected-ckpts'])"
+            ),
+        ],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert proc.stdout.strip() == f"{arm}-step60,{arm}-step120"
+    assert "[stage-sweeper] QUEUED COPY_ONLY" in proc.stderr
 
 
 @pytest.mark.parametrize(
