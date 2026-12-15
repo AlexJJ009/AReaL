@@ -110,7 +110,7 @@ if [[ "${TRAIN_STEPS}" -ne 160 ]]; then
   STEP_TAG="-s${TRAIN_STEPS}"
 fi
 REWARD_MODE="${REWARD_MODE:-pass_frac}"
-REQUIRE_ANSWER_FORMAT="${REQUIRE_ANSWER_FORMAT:-0}"
+REQUIRE_ANSWER_FORMAT="${REQUIRE_ANSWER_FORMAT:-1}"
 case "${REQUIRE_ANSWER_FORMAT}" in
   1|true|True) REQUIRE_ANSWER_FORMAT=1; FMT_TAG="-fmt" ;;
   0|false|False) REQUIRE_ANSWER_FORMAT=0; FMT_TAG="" ;;
@@ -533,12 +533,12 @@ eval_and_prune_arm() {
   if [[ "$POST_TRAIN_EVAL_PRUNE" -ne 1 ]]; then
     return 0
   fi
-  if [[ -f "\${arm_root}/eval_curve_summary.json" ]] && python3 -c "import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if (d.get('latest_checkpoint') or {}).get('global_step', -1) >= int(sys.argv[2]) else 1)" "\${arm_root}/eval_curve_summary.json" "$FINAL_GLOBALSTEP" 2>/dev/null; then
+  if [[ -f "\${arm_root}/eval_curve_summary.json" ]] && python3 -c "import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if d.get('require_answer_format', False) is bool($REQUIRE_ANSWER_FORMAT) and (d.get('latest_checkpoint') or {}).get('global_step', -1) >= int(sys.argv[2]) else 1)" "\${arm_root}/eval_curve_summary.json" "$FINAL_GLOBALSTEP" 2>/dev/null; then
     if [[ "$POST_TRAIN_UNSEEN_EVAL" -eq 0 ]]; then
       echo "=== [Post-Train Eval] SKIP \${arm_root} (Stage-1 Seen summary already complete) ==="
       return 0
     fi
-    if [[ -f "\${arm_root}/unseen_eval_summary.json" ]] && python3 -c "import json,sys; sys.exit(0 if json.load(open(sys.argv[1])).get('complete') else 1)" "\${arm_root}/unseen_eval_summary.json" 2>/dev/null; then
+    if [[ -f "\${arm_root}/unseen_eval_summary.json" ]] && python3 -c "import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if d.get('require_answer_format', False) is bool($REQUIRE_ANSWER_FORMAT) and d.get('complete') else 1)" "\${arm_root}/unseen_eval_summary.json" 2>/dev/null; then
       echo "=== [Post-Train Eval] SKIP \${arm_root} (Stage-1 Seen + Stage-2 Unseen already complete) ==="
       return 0
     fi
@@ -637,7 +637,7 @@ eval_and_prune_arm() {
     return 1
   fi
 
-  local -a eval_fmt_args=()
+  local -a eval_fmt_args=(--no-require-answer-format)
   if [[ "$REQUIRE_ANSWER_FORMAT" -eq 1 ]]; then
     eval_fmt_args=(--require-answer-format)
   fi

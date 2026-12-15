@@ -146,7 +146,7 @@ def _eval_one_task(
     human_char_limit: int,
     unit_test_timeout: float,
     request_timeout: float,
-    require_answer_format: bool = False,
+    require_answer_format: bool = True,
 ) -> dict[str, Any]:
     problem_desc = str(task["problem_description"])
     hidden_info = str(task["ground_truth"])
@@ -279,7 +279,7 @@ def evaluate_seen_users_on_dedicated_server(
     request_timeout: float = 120.0,
     policy_api_key: str = "EMPTY",
     skip_weight_reload: bool = False,
-    require_answer_format: bool = False,
+    require_answer_format: bool = True,
 ) -> dict[str, Any]:
     """Reload checkpoint weights on GPU 0 and evaluate all Seen users in parallel."""
     t0 = time.time()

@@ -24,13 +24,14 @@ REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 source "${REPO_ROOT}/scripts/ailab/rjob_primitives.sh"
 
 DO_SUBMIT=0
+REQUIRE_ANSWER_FORMAT="${REQUIRE_ANSWER_FORMAT:-1}"
 NUM_GPUS="${NUM_GPUS:-4}"
 STAGE="${STAGE:-both}"
 ARM_NAME="${ARM_NAME:-}"
 CKPTS="${CKPTS:-}"
 USER_POOL="${USER_POOL:-all}"
 UNSEEN_POOL="${UNSEEN_POOL:-unseen5}"
-OUT_ROOT="${OUT_ROOT:-/root/phai-data/lgx/eval-runs/20261211-colbench-backend}"
+OUT_ROOT="${OUT_ROOT:-}"
 PRUNE_NON_BEST_LATEST="${PRUNE_NON_BEST_LATEST:-1}"
 BEST_METRIC="${BEST_METRIC:-eval/reward_mean}"
 WAIT_FINAL_GLOBALSTEP="${WAIT_FINAL_GLOBALSTEP:-159}"
@@ -52,6 +53,7 @@ Options:
   --ckpts CSV                      Standalone checkpoint names/specs (1-GPU or standalone mode)
   --user-pool POOL                 Standalone user pool: qwen|unseen|unseen5|unseen7|all|all_clean (default: all)
   --unseen-pool POOL               Stage-2 unseen pool for arm eval: unseen5|unseen7 (default: unseen5)
+  --require-answer-format 0|1      Require explicit submission (default: 1)
   --out-root PATH                  Output root for standalone (--ckpts / 1-GPU) mode
   --prune-non-best-latest 0|1      Prune non-best/latest ckpts after Stage-1 Seen-3 (default: 1)
   --best-metric KEY                Selection metric on Seen-3 macro (default: eval/reward_mean)
@@ -69,6 +71,7 @@ EOF
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --require-answer-format) REQUIRE_ANSWER_FORMAT="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     --submit) DO_SUBMIT=1; shift ;;
     --dry-run) DO_SUBMIT=0; shift ;;
@@ -92,6 +95,17 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+case "$REQUIRE_ANSWER_FORMAT" in
+  1) FORMAT_FLAG=--require-answer-format ;;
+  0) FORMAT_FLAG=--no-require-answer-format ;;
+  *) echo "ERROR: --require-answer-format must be 0 or 1" >&2; exit 2 ;;
+esac
+
+if [[ -z "$OUT_ROOT" ]]; then
+  OUT_ROOT="${RJOB_WORKSPACE_ROOT}/eval-runs/20261211-colbench-backend"
+  if [[ "$REQUIRE_ANSWER_FORMAT" == 1 ]]; then OUT_ROOT+="-fmt"; fi
+fi
+
 case "${NUM_GPUS}" in
   1|2|3|4) ;;
   *) echo "ERROR: --gpus must be 1, 2, 3, or 4 (got ${NUM_GPUS})" >&2; exit 2 ;;
@@ -104,7 +118,7 @@ esac
 
 # Arm-based 2/3/4-GPU pipeline delegates directly to the canonical fast two-stage runner.
 if [[ -n "${ARM_NAME}" && "${NUM_GPUS}" -ge 2 && -z "${CKPTS}" ]]; then
-  SUB_ARGS=(--arm "${ARM_NAME}" --gpus "${NUM_GPUS}" --priority "${PRIORITY}" --wait-final-globalstep "${WAIT_FINAL_GLOBALSTEP}" --unseen-pool "${UNSEEN_POOL}")
+  SUB_ARGS=(--require-answer-format "$REQUIRE_ANSWER_FORMAT" --arm "${ARM_NAME}" --gpus "${NUM_GPUS}" --priority "${PRIORITY}" --wait-final-globalstep "${WAIT_FINAL_GLOBALSTEP}" --unseen-pool "${UNSEEN_POOL}")
   if [[ -n "${NODE_TAG}" ]]; then SUB_ARGS+=(--node-tag "${NODE_TAG}"); fi
   if [[ "${STAGE}" == "seen" ]]; then SUB_ARGS+=(--skip-unseen); fi
   if [[ "${STAGE}" == "unseen" ]]; then SUB_ARGS+=(--unseen-only); fi
@@ -170,7 +184,7 @@ EVAL_GPUS="\$(IFS=','; echo "\${FREE_ARR[*]}")"
 echo "=== Running standalone ColBench eval on GPU(s) \$EVAL_GPUS (pool=${USER_POOL}, ckpts=${CKPTS}, conc=${CONC}) ==="
 
 \$REPO/.venv/bin/python -u \$REPO/scripts/benchmark/eval/eval_colbench_backend.py \
-  --out-root "$OUT_ROOT" \
+  "$FORMAT_FLAG" --out-root "$OUT_ROOT" \
   --user-pool "$USER_POOL" \
   --ckpts "$CKPTS" \
   --gpus "\$EVAL_GPUS" \
@@ -183,5 +197,5 @@ EOF
 rjob_build_submit_args \
   "$JOB_NAME" "$NUM_GPUS" "$NUM_CPUS" "$MEM_MIB" "$PRIORITY" "$PRIVILEGED" "$NODE_TAG"
 
-echo "[PLAN] colbench standalone eval: gpus=${NUM_GPUS} pool=${USER_POOL} ckpts=${CKPTS} conc=${CONC} out=${OUT_ROOT}"
+echo "[PLAN] colbench standalone eval: fmt_gate=${REQUIRE_ANSWER_FORMAT} gpus=${NUM_GPUS} pool=${USER_POOL} ckpts=${CKPTS} conc=${CONC} out=${OUT_ROOT}"
 rjob_exec_pod "$DO_SUBMIT" "$POD_CMD"

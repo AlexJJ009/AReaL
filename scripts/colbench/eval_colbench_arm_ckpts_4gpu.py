@@ -36,7 +36,7 @@ from examples.colbench.async_eval import (
     evaluate_seen_users_on_dedicated_server,
 )
 from examples.colbench.config import ColBenchEnvConfig
-from examples.colbench.env import HUMAN_RESPONSE_CHAR_LIMIT
+from examples.colbench.env import HUMAN_RESPONSE_CHAR_LIMIT, check_scoring_protocol
 from examples.colbench.train import load_colbench_jsonl
 from examples.tau2.user_memory import UserPoolEntry, normalize_user_pool
 
@@ -92,7 +92,9 @@ def discover_actor_checkpoints(run_root: Path) -> list[dict[str, Any]]:
     return [found[k] for k in sorted(found)]
 
 
-def load_completed_evidence(run_root: Path, global_step: int) -> dict[str, Any] | None:
+def load_completed_evidence(
+    run_root: Path, global_step: int, *, require_answer_format: bool = True
+) -> dict[str, Any] | None:
     ev_file = (
         run_root / "evidence" / "online-eval" / f"globalstep{global_step:05d}.json"
     )
@@ -104,6 +106,7 @@ def load_completed_evidence(run_root: Path, global_step: int) -> dict[str, Any] 
         return None
     if rec.get("status") != "completed" or not rec.get("online_eval_ran"):
         return None
+    check_scoring_protocol(rec, require_answer_format, ev_file)
     metrics = rec.get("metrics") or {}
     val = metrics.get("eval/reward_mean")
     if not isinstance(val, int | float) or isinstance(val, bool):
@@ -117,6 +120,7 @@ def write_evidence_atomic(
     meta: dict[str, Any],
     metrics: dict[str, float],
     num_critic_only_steps: int = 0,
+    require_answer_format: bool = True,
 ) -> Path:
     ev_dir = run_root / "evidence" / "online-eval"
     ev_dir.mkdir(parents=True, exist_ok=True)
@@ -143,6 +147,7 @@ def write_evidence_atomic(
         "epoch_step": int(meta["epoch_step"]),
         "online_eval_enabled": True,
         "online_eval_ran": True,
+        "require_answer_format": require_answer_format,
         "checkpoint_name": str(meta["checkpoint_name"]),
         "checkpoint_path": str(meta["checkpoint_path"]),
         "critic_checkpoint_path": meta["critic_checkpoint_path"],
@@ -248,6 +253,7 @@ def write_curve_summary(
     *,
     best_metric: str = "eval/reward_mean",
     seen_user_names: list[str] | None = None,
+    require_answer_format: bool = True,
 ) -> dict[str, Any]:
     ev_dir = run_root / "evidence" / "online-eval"
     records: list[dict[str, Any]] = []
@@ -258,6 +264,7 @@ def write_curve_summary(
             except Exception:
                 continue
             if rec.get("status") == "completed" and rec.get("online_eval_ran"):
+                check_scoring_protocol(rec, require_answer_format, jf)
                 records.append(rec)
     records.sort(key=lambda r: int(r.get("global_step", -1)))
 
@@ -307,6 +314,8 @@ def write_curve_summary(
             "best_metric": best_metric,
             "best_metric_value": mm.get(best_metric, mm.get("eval/reward_mean")),
             "eval/reward_mean": mm.get("eval/reward_mean"),
+            "eval/raw_strict_pass": mm.get("eval/raw_strict_pass"),
+            "eval/format_valid": mm.get("eval/format_valid"),
             "eval/strict_pass": mm.get("eval/strict_pass"),
             "eval/pass_frac": mm.get("eval/pass_frac"),
             "per_user": per_u,
@@ -316,6 +325,7 @@ def write_curve_summary(
         "run_root": str(run_root),
         "arm": run_root.name,
         "best_metric": best_metric,
+        "require_answer_format": require_answer_format,
         "seen_users": resolved_seen,
         "num_evaluated_checkpoints": len(records),
         "best_checkpoint": _pack_ckpt_info(best_rec),
@@ -340,6 +350,7 @@ def write_curve_summary(
         f"# ColBench Online {seen_label} Checkpoint Curve: `{run_root.name}`",
         "",
         f"- Seen users: `{', '.join(resolved_seen)}` (selection metric: `{best_metric}`)",
+        f"- Explicit submission required: {require_answer_format}",
         f"- Evaluated checkpoints: **{len(records)}**",
     ]
     if best_rec:
@@ -434,7 +445,7 @@ def evaluate_all_checkpoints(
     finalize_staging: bool = False,
     prune_non_best_latest: bool = False,
     prune_recover: bool = False,
-    require_answer_format: bool = False,
+    require_answer_format: bool = True,
 ) -> dict[str, Any]:
     if not policy_urls:
         raise ValueError("policy_urls must contain at least one SGLang server URL")
@@ -471,13 +482,21 @@ def evaluate_all_checkpoints(
     in_progress: set[int] = set()
     lock = threading.Lock()
 
+    def _completed(step: int) -> bool:
+        return (
+            load_completed_evidence(
+                run_root, step, require_answer_format=require_answer_format
+            )
+            is not None
+        )
+
     def _eval_worker(meta: dict[str, Any]) -> dict[str, Any] | None:
         gs = int(meta["global_step"])
-        if load_completed_evidence(run_root, gs) is not None:
+        if _completed(gs):
             return None
         purl = url_pool.get()
         try:
-            if load_completed_evidence(run_root, gs) is not None:
+            if _completed(gs):
                 return None
             print(
                 f"[4GPU-CkptEval] START step={meta['step_num']} ({meta['checkpoint_name']}) on {purl}",
@@ -505,6 +524,7 @@ def evaluate_all_checkpoints(
                 meta=meta,
                 metrics=res["metrics"],
                 num_critic_only_steps=int(settings["num_critic_only_steps"]),
+                require_answer_format=require_answer_format,
             )
             print(
                 f"[4GPU-CkptEval] DONE  step={meta['step_num']} ({meta['checkpoint_name']}) on {purl} "
@@ -537,7 +557,7 @@ def evaluate_all_checkpoints(
                 gs = int(meta["global_step"])
                 with lock:
                     busy = gs in in_progress
-                if busy or load_completed_evidence(run_root, gs) is not None:
+                if busy or _completed(gs):
                     continue
                 pending_metas.append(meta)
 
@@ -552,9 +572,7 @@ def evaluate_all_checkpoints(
                 has_final = any(
                     int(m["global_step"]) >= wait_final_globalstep for m in ckpts
                 )
-                final_ready = has_final and (
-                    load_completed_evidence(run_root, wait_final_globalstep) is not None
-                )
+                final_ready = has_final and (_completed(wait_final_globalstep))
 
             if not active_futures and not pending_metas and final_ready:
                 break
@@ -574,7 +592,10 @@ def evaluate_all_checkpoints(
                 time.sleep(poll_interval_sec)
 
     summary = write_curve_summary(
-        run_root, best_metric=best_metric, seen_user_names=seen_user_names
+        run_root,
+        best_metric=best_metric,
+        seen_user_names=seen_user_names,
+        require_answer_format=require_answer_format,
     )
 
     if prune_non_best_latest:
@@ -646,7 +667,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--prune-recover", action="store_true")
     parser.add_argument(
         "--require-answer-format",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
+        default=True,
         help="Require explicit 'I WANT TO ANSWER:' tag in offline Seen eval (0.0 if missing).",
     )
     args = parser.parse_args(argv)

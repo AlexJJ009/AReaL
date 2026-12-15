@@ -15,7 +15,7 @@
 #   total_train_epochs=3 (234 available steps), total_train_steps=160 -> 20,480 episodes (~2.05 epochs).
 #   Evaluation slice: official test.jsonl[:1000] every 20 steps (T=0.0, n=1); checkpoints saved every 10 steps.
 experiment_name: colbench-user-aware-ppo
-trial_name: ${oc.env:COLBENCH_TRIAL_NAME,colbench-base-1user-27b-whiten}
+trial_name: ${oc.env:COLBENCH_TRIAL_NAME,colbench-base-1user-27b-whiten-fmt}
 seed: 42
 enable_offload: false
 total_train_epochs: 3
@@ -267,7 +267,7 @@ econfig:
   num_train_tasks: 10000
   num_eval_tasks: 1000
   reward_mode: pass_frac
-  require_answer_format: false
+  require_answer_format: true
   prompt_format: chat
   max_steps: 10
   max_completion_tokens: 1024

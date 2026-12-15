@@ -680,6 +680,7 @@ class ColBenchPPOTrainer(PPOTrainer):
                 getattr(self.config, "online_eval_enabled", True)
             ),
             "online_eval_ran": bool(eval_ran),
+            "require_answer_format": self.config.econfig.require_answer_format,
             "checkpoint_name": str(meta["checkpoint_name"]),
             "checkpoint_path": str(meta["checkpoint_path"]),
             "critic_checkpoint_path": meta["critic_checkpoint_path"],

@@ -43,7 +43,7 @@ Key environment toggles:
   CHECKPOINT_EVERY             [default: 20]
   ONLINE_EVAL_ENABLED          [default: 0]
   REWARD_MODE                  [default: pass_frac]
-  REQUIRE_ANSWER_FORMAT        [default: 0]
+  REQUIRE_ANSWER_FORMAT        [default: 1]
   VAPO_CRITIC_INPUT            blind (default) or memory_scenario (3 users, format gate)
 EOF
 }
@@ -131,7 +131,7 @@ if [[ "${TRAIN_STEPS}" -ne 160 ]]; then
   STEP_TAG="-s${TRAIN_STEPS}"
 fi
 REWARD_MODE="${REWARD_MODE:-pass_frac}"
-REQUIRE_ANSWER_FORMAT="${REQUIRE_ANSWER_FORMAT:-0}"
+REQUIRE_ANSWER_FORMAT="${REQUIRE_ANSWER_FORMAT:-1}"
 case "${REQUIRE_ANSWER_FORMAT}" in
   1|true|True) REQUIRE_ANSWER_FORMAT=1; REQUIRE_FMT_BOOL="true"; FMT_TAG="-fmt" ;;
   0|false|False) REQUIRE_ANSWER_FORMAT=0; REQUIRE_FMT_BOOL="false"; FMT_TAG="" ;;

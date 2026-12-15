@@ -17,7 +17,7 @@ defaults:
   - _self_
 
 experiment_name: colbench-grpo-baseline
-trial_name: ${oc.env:COLBENCH_TRIAL_NAME,colbench-grpo-3user-groupmixed}
+trial_name: ${oc.env:COLBENCH_TRIAL_NAME,colbench-grpo-3user-groupmixed-fmt}
 algorithm: grpo
 total_train_epochs: 1
 total_train_steps: 160

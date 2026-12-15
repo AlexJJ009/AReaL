@@ -593,6 +593,7 @@ def test_parallel_4gpu_ckpt_curve_evaluator_skips_done_and_finalizes(
                         "epoch_step": 9,
                         "online_eval_enabled": True,
                         "online_eval_ran": True,
+                        "require_answer_format": True,
                         "checkpoint_name": name,
                         "checkpoint_path": str(def_dir / name),
                         "critic_checkpoint_path": str(cri_dir / name),
@@ -617,6 +618,8 @@ def test_parallel_4gpu_ckpt_curve_evaluator_skips_done_and_finalizes(
         + "\n"
     )
 
+    with pytest.raises(ValueError, match="require_answer_format"):
+        mod.load_completed_evidence(run_root, 9, require_answer_format=False)
     eval_calls: list[tuple[str, str]] = []
 
     def fake_eval_server(*, checkpoint_path, policy_base_url, **kwargs):
@@ -655,6 +658,7 @@ def test_parallel_4gpu_ckpt_curve_evaluator_skips_done_and_finalizes(
     )
 
     called_ckpts = {c for c, _ in eval_calls}
+    assert summary["require_answer_format"] is True
     assert "epoch0epochstep9globalstep9" not in called_ckpts
     assert called_ckpts == {
         "epoch0epochstep19globalstep19",
@@ -672,6 +676,7 @@ def test_parallel_4gpu_ckpt_curve_evaluator_skips_done_and_finalizes(
 
 def test_run_colbench_ppo_nowarm_presets_ignore_existing_warmup_artifacts(
     tmp_path: Path,
+    monkeypatch,
 ):
     """Regression: when warmup-uacritic-3user-colbench-s20 already exists on GPFS,
     *_nowarm presets must still resolve cold-start critic_path==actor_path,
@@ -684,6 +689,7 @@ def test_run_colbench_ppo_nowarm_presets_ignore_existing_warmup_artifacts(
 
     repo_root = Path(__file__).resolve().parents[1]
     study_root = tmp_path / "colbench-user-aware-ppo"
+    monkeypatch.setenv("REQUIRE_ANSWER_FORMAT", "0")
     warmup_dir = study_root / "warmup-uacritic-3user-colbench-s20"
     fake_critic_ckpt = (
         warmup_dir
@@ -915,7 +921,8 @@ def test_3epoch_230step_ckpt10_cli_isolation_and_23ckpt_prune(
         return yaml.safe_load(clean_out[clean_out.index(marker) + len(marker) :])
 
     base_230 = _resolve_230("3user_whiten")
-    assert base_230["trial_name"] == "colbench-base-3user-whiten-s230"
+    assert base_230["trial_name"] == "colbench-base-3user-whiten-fmt-s230"
+    assert base_230["require_answer_format"] is True
     assert base_230["total_train_epochs"] == 3
     assert base_230["total_train_steps"] == 230
     assert base_230["effective_episodes"] == 29440
@@ -925,7 +932,7 @@ def test_3epoch_230step_ckpt10_cli_isolation_and_23ckpt_prune(
     assert base_230["user_loss_agg_mode"] == "none"
 
     tmean_230 = _resolve_230("uacritic_turn_mean_nowarm")
-    assert tmean_230["trial_name"] == "colbench-m1-uacritic-turnmean64-nowarm-s230"
+    assert tmean_230["trial_name"] == "colbench-m1-uacritic-turnmean64-nowarm-fmt-s230"
     assert tmean_230["total_train_epochs"] == 3
     assert tmean_230["total_train_steps"] == 230
     assert tmean_230["effective_episodes"] == 29440
@@ -1206,7 +1213,7 @@ def test_require_answer_format_turn10_gate_cli_and_dedup(tmp_path: Path, monkeyp
         (unformatted_turn10_draft, True)
     ]
 
-    # (a) Default require_answer_format=False -> Turn-10 unformatted fallback gets 1.0:
+    # (a) Explicit legacy require_answer_format=False -> Turn-10 unformatted fallback gets 1.0:
     wf_legacy = ColBenchRolloutWorkflow(
         econfig={**base_econfig, "require_answer_format": False},
         gconfig={"max_new_tokens": 256, "temperature": 1.0},
@@ -1219,7 +1226,7 @@ def test_require_answer_format_turn10_gate_cli_and_dedup(tmp_path: Path, monkeyp
 
     # (b) Training with require_answer_format=True -> Turn-10 unformatted fallback gets 0.0!
     wf_gated = ColBenchRolloutWorkflow(
-        econfig={**base_econfig, "require_answer_format": True},
+        econfig=base_econfig,
         gconfig={"max_new_tokens": 256, "temperature": 1.0},
         tokenizer_path=tok,
     )
@@ -1230,7 +1237,7 @@ def test_require_answer_format_turn10_gate_cli_and_dedup(tmp_path: Path, monkeyp
 
     # (c) Inline evaluation follows the same submission rule as training.
     wf_eval = ColBenchRolloutWorkflow(
-        econfig={**base_econfig, "require_answer_format": True},
+        econfig=base_econfig,
         gconfig={"max_new_tokens": 256, "temperature": 0.0},
         tokenizer_path=tok,
         evaluation=True,
@@ -1632,6 +1639,7 @@ def test_colbench_grpo_3user_groupmixed_recipe_and_launchers(tmp_path: Path) -> 
         check=True,
     )
     assert "arm=grpo_3user_groupmixed" in sub.stdout
+    assert "fmt_gate=1" in sub.stdout
     assert "epochs=1 steps=160 ckpt_every=20" in sub.stdout
     assert "--privileged" not in sub.stdout
 
@@ -1694,6 +1702,7 @@ def test_colbench_vapo_standalone_recipe_seed_isolation_and_launchers(
     sched = bind_schedule_and_episodes(cfg, len(train_ds_vapo))
 
     assert cfg.algorithm == "vapo"
+    assert cfg.econfig.require_answer_format is True
     assert cfg.critic is not None and cfg.critic.is_critic
     assert cfg.seed == 42
     assert cfg.train_batch_episodes == 128
@@ -1800,12 +1809,12 @@ def test_colbench_vapo_standalone_recipe_seed_isolation_and_launchers(
     study_root = tmp_path / "colbench-user-aware-ppo"
     ck_3u = (
         study_root
-        / "warmup-vapo-3user-colbench-s30"
+        / "warmup-vapo-3user-colbench-s30-fmt"
         / "checkpoints/root/colbench-user-aware-ppo/w3u/critic/epoch0epochstep29globalstep29"
     )
     ck_1u = (
         study_root
-        / "warmup-vapo-1user-27b-colbench-s30"
+        / "warmup-vapo-1user-27b-colbench-s30-fmt"
         / "checkpoints/root/colbench-user-aware-ppo/w1u/critic/epoch0epochstep29globalstep29"
     )
     ck_3u.mkdir(parents=True)
@@ -1831,7 +1840,8 @@ def test_colbench_vapo_standalone_recipe_seed_isolation_and_launchers(
         return yaml.safe_load(clean_out[clean_out.index(marker) + len(marker) :])
 
     w3 = _check_vapo_preset("warmup_3user")
-    assert w3["trial_name"] == "warmup-vapo-3user-colbench-s30"
+    assert w3["trial_name"] == "warmup-vapo-3user-colbench-s30-fmt"
+    assert w3["require_answer_format"] is True
     assert w3["seed"] == 10042
     assert w3["total_train_steps"] == 30
     assert w3["num_critic_only_steps"] == 30
@@ -1839,7 +1849,7 @@ def test_colbench_vapo_standalone_recipe_seed_isolation_and_launchers(
     assert w3["critic_head_bias_init"] == 0.4753
 
     w1 = _check_vapo_preset("warmup_1user_27b")
-    assert w1["trial_name"] == "warmup-vapo-1user-27b-colbench-s30"
+    assert w1["trial_name"] == "warmup-vapo-1user-27b-colbench-s30-fmt"
     assert w1["seed"] == 10042
     assert w1["total_train_steps"] == 30
     assert w1["num_critic_only_steps"] == 30
@@ -1847,7 +1857,7 @@ def test_colbench_vapo_standalone_recipe_seed_isolation_and_launchers(
     assert w1["critic_head_bias_init"] == 0.4767
 
     m3 = _check_vapo_preset("3user_ensemble")
-    assert m3["trial_name"] == "colbench-vapo-3user-w30"
+    assert m3["trial_name"] == "colbench-vapo-3user-w30-fmt"
     assert m3["seed"] == 42
     assert m3["total_train_steps"] == 160
     assert m3["num_critic_only_steps"] == 0
@@ -1855,7 +1865,7 @@ def test_colbench_vapo_standalone_recipe_seed_isolation_and_launchers(
     assert len(m3["user_pool"]) == 3
 
     m1 = _check_vapo_preset("1user_27b")
-    assert m1["trial_name"] == "colbench-vapo-1user-27b-w30"
+    assert m1["trial_name"] == "colbench-vapo-1user-27b-w30-fmt"
     assert m1["seed"] == 42
     assert m1["total_train_steps"] == 160
     assert m1["num_critic_only_steps"] == 0
@@ -1947,10 +1957,15 @@ def test_colbench_vapo_standalone_recipe_seed_isolation_and_launchers(
 
     # End-to-end RJob submitter dry-runs for both `3user_ensemble` and `1user_27b` on `0111`:
     for arm_name, exp_target, exp_unseen, exp_metric in (
-        ("3user_ensemble", "colbench-vapo-3user-w30", "unseen5", "eval/reward_mean"),
+        (
+            "3user_ensemble",
+            "colbench-vapo-3user-w30-fmt",
+            "unseen5",
+            "eval/reward_mean",
+        ),
         (
             "1user_27b",
-            "colbench-vapo-1user-27b-w30",
+            "colbench-vapo-1user-27b-w30-fmt",
             "unseen7",
             "eval/qwen38-27b/pass_frac",
         ),
@@ -2034,7 +2049,6 @@ def test_colbench_offline_eval_require_answer_format_and_vapo_fmt_isolation(
         user_api_key="k",
         user_disable_thinking=True,
         max_steps=1,
-        require_answer_format=True,
     )
     assert rec_raw["strict_pass"] == 1.0 and rec_raw["has_answer_format"] is False
     assert (
@@ -2128,7 +2142,6 @@ def test_colbench_offline_eval_require_answer_format_and_vapo_fmt_isolation(
         human_char_limit=400,
         unit_test_timeout=5.0,
         request_timeout=10.0,
-        require_answer_format=True,
     )
     assert (
         s1_fmt["strict_pass"] == 0.0

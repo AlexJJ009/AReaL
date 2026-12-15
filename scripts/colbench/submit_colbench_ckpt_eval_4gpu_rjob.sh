@@ -21,7 +21,8 @@ REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 source "${REPO_ROOT}/scripts/ailab/rjob_primitives.sh"
 
 DO_SUBMIT=0
-ARM_NAME="${ARM_NAME:-colbench-base-3user-whiten}"
+REQUIRE_ANSWER_FORMAT="${REQUIRE_ANSWER_FORMAT:-1}"
+ARM_NAME="${ARM_NAME:-}"
 PRIORITY="${PRIORITY:-5}"
 NODE_TAG="${NODE_TAG:-}"
 NUM_GPUS="${NUM_GPUS:-4}"
@@ -35,6 +36,7 @@ UNSEEN_ONLY="${UNSEEN_ONLY:-0}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --require-answer-format) REQUIRE_ANSWER_FORMAT="$2"; shift 2 ;;
     --submit)
       DO_SUBMIT=1
       shift
@@ -77,11 +79,17 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     *)
-      echo "Usage: $0 [--arm <arm_dir_name>] [--gpus 2|4] [--priority 5] [--node-tag <tag>] [--wait-final-globalstep 159] [--dry-run|--submit]" >&2
+      echo "Usage: $0 [--arm <arm_dir_name>] [--require-answer-format 0|1] [--gpus 2|4] [--priority 5] [--node-tag <tag>] [--wait-final-globalstep 159] [--dry-run|--submit]" >&2
       exit 2
       ;;
   esac
 done
+
+case "$REQUIRE_ANSWER_FORMAT" in
+  1) FORMAT_FLAG=--require-answer-format; ARM_NAME="${ARM_NAME:-colbench-base-3user-whiten-fmt}" ;;
+  0) FORMAT_FLAG=--no-require-answer-format; ARM_NAME="${ARM_NAME:-colbench-base-3user-whiten}" ;;
+  *) echo "ERROR: --require-answer-format must be 0 or 1" >&2; exit 2 ;;
+esac
 
 if (( NUM_GPUS < 2 || NUM_GPUS > 4 )); then
   echo "ERROR: --gpus must be between 2 and 4 (got ${NUM_GPUS})" >&2
@@ -259,7 +267,7 @@ if [[ "${UNSEEN_ONLY}" -eq 0 ]]; then
     PRUNE_FLAG+=(--prune-non-best-latest)
   fi
   \$REPO/.venv/bin/python -u \$REPO/scripts/colbench/eval_colbench_arm_ckpts_4gpu.py \
-    --run-root "$RUN_ROOT" \
+    "$FORMAT_FLAG" --run-root "$RUN_ROOT" \
     --policy-urls "\$POLICY_URLS_CSV" \
     --per-gpu-concurrency "$PER_GPU_CONCURRENCY" \
     --wait-final-globalstep "$WAIT_FINAL_GLOBALSTEP" \
@@ -282,7 +290,7 @@ if [[ "${RUN_UNSEEN_EVAL}" -eq 1 ]]; then
   fi
   echo "=== [3/3 Stage-2] Evaluating best+latest on Unseen pool (${UNSEEN_POOL}) under $RUN_ROOT (user_gpus=\$USER_GPUS_CSV, conc=\$STAGE2_CONC) ==="
   \$REPO/.venv/bin/python -u \$REPO/scripts/colbench/eval_colbench_arm_unseen.py \
-    --run-root "$RUN_ROOT" \
+    "$FORMAT_FLAG" --run-root "$RUN_ROOT" \
     --user-gpus "\$USER_GPUS_CSV" \
     --policy-urls "\$POLICY_URLS_CSV" \
     --user-pool "$UNSEEN_POOL" \

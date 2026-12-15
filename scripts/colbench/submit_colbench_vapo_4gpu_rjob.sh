@@ -44,7 +44,7 @@ Options:
   --train-steps <int>           Stage-B full Actor+Critic update steps [default: 160]
   --train-epochs <int>          Stage-B epoch cap [default: 3]
   --checkpoint-every <int>      Checkpoint save interval [default: 20]
-  --require-answer-format <0|1> Final-turn format gate [default: 0]
+  --require-answer-format <0|1> Submission gate for training and evaluation [default: 1]
   --priority <int>              Volcano RJob priority [default: 3]
   --node-tag <tag>              Host tag (`0111`, `1745`, or `node/gpu-lg-cmc-h-h200-...`) [default: empty]
   --job-name <name>             Optional explicit RJob name prefix
@@ -63,7 +63,7 @@ MAIN_SEED="${MAIN_SEED:-42}"
 TRAIN_STEPS="${TRAIN_STEPS:-160}"
 TRAIN_EPOCHS="${TRAIN_EPOCHS:-3}"
 CHECKPOINT_EVERY="${CHECKPOINT_EVERY:-20}"
-REQUIRE_ANSWER_FORMAT="${REQUIRE_ANSWER_FORMAT:-0}"
+REQUIRE_ANSWER_FORMAT="${REQUIRE_ANSWER_FORMAT:-1}"
 REWARD_MODE="${REWARD_MODE:-pass_frac}"
 PRIORITY="${PRIORITY:-3}"
 NODE_TAG="${NODE_TAG:-}"
@@ -386,12 +386,12 @@ eval_and_prune_vapo_arm() {
   if [[ "$POST_TRAIN_EVAL_PRUNE" -ne 1 ]]; then
     return 0
   fi
-  if [[ -f "\${arm_root}/eval_curve_summary.json" ]] && python3 -c "import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if (d.get('latest_checkpoint') or {}).get('global_step', -1) >= int(sys.argv[2]) else 1)" "\${arm_root}/eval_curve_summary.json" "$FINAL_GLOBALSTEP" 2>/dev/null; then
+  if [[ -f "\${arm_root}/eval_curve_summary.json" ]] && python3 -c "import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if d.get('require_answer_format', False) is bool($REQUIRE_ANSWER_FORMAT) and (d.get('latest_checkpoint') or {}).get('global_step', -1) >= int(sys.argv[2]) else 1)" "\${arm_root}/eval_curve_summary.json" "$FINAL_GLOBALSTEP" 2>/dev/null; then
     if [[ "$POST_TRAIN_UNSEEN_EVAL" -eq 0 ]]; then
       echo "=== [VAPO Post-Train Eval] SKIP \${arm_root} (Stage-1 Seen summary already complete) ==="
       return 0
     fi
-    if [[ -f "\${arm_root}/unseen_eval_summary.json" ]] && python3 -c "import json,sys; sys.exit(0 if json.load(open(sys.argv[1])).get('complete') else 1)" "\${arm_root}/unseen_eval_summary.json" 2>/dev/null; then
+    if [[ -f "\${arm_root}/unseen_eval_summary.json" ]] && python3 -c "import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if d.get('require_answer_format', False) is bool($REQUIRE_ANSWER_FORMAT) and d.get('complete') else 1)" "\${arm_root}/unseen_eval_summary.json" 2>/dev/null; then
       echo "=== [VAPO Post-Train Eval] SKIP \${arm_root} (Stage-1 Seen + Stage-2 Unseen already complete) ==="
       return 0
     fi
@@ -488,7 +488,7 @@ eval_and_prune_vapo_arm() {
     return 1
   fi
 
-  local -a eval_fmt_args=()
+  local -a eval_fmt_args=(--no-require-answer-format)
   if [[ "$REQUIRE_ANSWER_FORMAT" -eq 1 ]]; then
     eval_fmt_args=(--require-answer-format)
   fi

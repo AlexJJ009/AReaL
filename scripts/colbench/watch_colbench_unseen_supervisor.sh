@@ -115,11 +115,12 @@ PY
 }
 
 list_pending_arms() {
-  python3 - "${STUDY_ROOT}" <<'PY'
+  python3 - "${STUDY_ROOT}" "${REQUIRE_ANSWER_FORMAT:-1}" <<'PY'
 import json, sys
 from pathlib import Path
 
 study_root = Path(sys.argv[1])
+require_format = bool(int(sys.argv[2]))
 if not study_root.is_dir():
     sys.exit(0)
 
@@ -140,6 +141,8 @@ for arm_dir in sorted(study_root.iterdir()):
     try:
         s1 = json.loads(stage1.read_text(encoding="utf-8"))
     except Exception:
+        continue
+    if s1.get("require_answer_format", False) is not require_format:
         continue
     names = []
     for k in ("best_checkpoint", "latest_checkpoint"):
@@ -245,6 +248,7 @@ while true; do
       cmd=(
         bash "${SUBMIT_SCRIPT}"
         --arm "${arm}"
+        --require-answer-format "${REQUIRE_ANSWER_FORMAT:-1}"
         --unseen-only
         --unseen-pool "${UNSEEN_POOL}"
         --gpus "${NUM_GPUS}"

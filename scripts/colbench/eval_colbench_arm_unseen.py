@@ -39,6 +39,7 @@ if str(EVAL_BENCH_DIR) not in sys.path:
     sys.path.insert(0, str(EVAL_BENCH_DIR))
 
 from examples.colbench.async_eval import update_sglang_weights_from_disk  # noqa: E402
+from examples.colbench.env import check_scoring_protocol  # noqa: E402
 from examples.colbench.train import load_colbench_jsonl  # noqa: E402
 from scripts.colbench.eval_colbench_arm_ckpts_4gpu import (  # noqa: E402
     discover_actor_checkpoints,
@@ -152,7 +153,9 @@ def plan_unseen_user_gpu_waves(
     return waves
 
 
-def select_best_and_latest_targets(run_root: Path) -> list[dict[str, Any]]:
+def select_best_and_latest_targets(
+    run_root: Path, *, require_answer_format: bool = True
+) -> list[dict[str, Any]]:
     """Resolve deduplicated `best` and `latest` Actor checkpoints from Stage-1 summary."""
     summary_path = run_root / "eval_curve_summary.json"
     if not summary_path.is_file():
@@ -160,6 +163,7 @@ def select_best_and_latest_targets(run_root: Path) -> list[dict[str, Any]]:
             f"Stage-1 summary not found: {summary_path}. Run Seen-3 eval first."
         )
     summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    check_scoring_protocol(summary, require_answer_format, summary_path)
     by_name = {c["checkpoint_name"]: c for c in discover_actor_checkpoints(run_root)}
 
     targets: list[dict[str, Any]] = []
@@ -201,7 +205,9 @@ def select_best_and_latest_targets(run_root: Path) -> list[dict[str, Any]]:
     return targets
 
 
-def _load_done_task_ids(jsonl_path: Path) -> set[int]:
+def _load_done_task_ids(
+    jsonl_path: Path, *, require_answer_format: bool = True
+) -> set[int]:
     done: set[int] = set()
     if not jsonl_path.is_file():
         return done
@@ -209,9 +215,12 @@ def _load_done_task_ids(jsonl_path: Path) -> set[int]:
         if not ln.strip():
             continue
         try:
-            done.add(int(json.loads(ln)["task_idx"]))
-        except Exception:
+            row = json.loads(ln)
+            task_idx = int(row["task_idx"])
+        except (ValueError, KeyError, TypeError):
             continue
+        check_scoring_protocol(row, require_answer_format, jsonl_path)
+        done.add(task_idx)
     return done
 
 
@@ -228,6 +237,7 @@ def write_unseen_summary(
     import eval_colbench_backend as cb  # noqa: PLC0415
 
     out_dir = run_root / "evidence" / "unseen-eval"
+    require_answer_format = settings.get("require_answer_format", True)
     results_by_ckpt: list[dict[str, Any]] = []
     all_complete = True
 
@@ -244,6 +254,8 @@ def write_unseen_summary(
                             recs.append(json.loads(ln))
                         except Exception:
                             continue
+            for row in recs:
+                check_scoring_protocol(row, require_answer_format, jp)
             st = cb.summarize_records(recs)
             if not st or int(st.get("n", 0)) < num_tasks:
                 all_complete = False
@@ -260,6 +272,9 @@ def write_unseen_summary(
                 "avg_steps",
                 "asst_tok_mean",
                 "hit_max_steps_pct",
+                "format_valid_pct",
+                "raw_strict_pass",
+                "raw_pass_frac",
             ):
                 macro[metric_k] = sum(per_user[u][metric_k] for u in valid_users) / len(
                     valid_users
@@ -312,6 +327,7 @@ def write_unseen_summary(
         "run_root": str(run_root),
         "arm": run_root.name,
         "user_pool": user_pool,
+        "require_answer_format": require_answer_format,
         "user_order": list(user_order),
         "num_tasks": num_tasks,
         "temperature": float(settings["temperature"]),
@@ -335,30 +351,34 @@ def write_unseen_summary(
         f"- Eval settings: `n={num_tasks}`, `T={settings['temperature']}`, "
         f"`max_steps={settings['max_steps']}`, `max_tokens={settings['max_completion_tokens']}`, "
         f"`prompt_format={settings['prompt_format']}`",
+        f"- Explicit submission required: {require_answer_format}",
         f"- Complete: **{all_complete}**",
         "",
-        "| Checkpoint (Tags) | User | Done | Strict Pass@1 | Avg Test Frac | Avg Steps | Asst Tok | HitMax% |",
-        "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Checkpoint (Tags) | User | Done | Strict Pass@1 | Avg Test Frac | Avg Steps | Asst Tok | HitMax% | Raw Pass@1 | Submitted% |",
+        "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for item in results_by_ckpt:
         label = f"Step `{item['step_num']}` (`{','.join(item['tags'])}`)"
         for u in user_order:
             st = item["per_user"].get(u) or {}
             if not st:
-                lines.append(f"| {label} | `{u}` | 0/{num_tasks} | - | - | - | - | - |")
+                lines.append(
+                    f"| {label} | `{u}` | 0/{num_tasks} | - | - | - | - | - | - | - |"
+                )
                 continue
             lines.append(
                 f"| {label} | `{u}` | {int(st['n'])}/{num_tasks} "
                 f"| {st['strict_pass']:.4f} | {st['pass_frac']:.4f} "
                 f"| {st['avg_steps']:.2f} | {st['asst_tok_mean']:.0f} "
-                f"| {st['hit_max_steps_pct']:.1f}% |"
+                f"| {st['hit_max_steps_pct']:.1f}% | {st['raw_strict_pass']:.4f} | {st['format_valid_pct']:.1f}% |"
             )
         m = item["unseen_macro"]
         if m:
             lines.append(
                 f"| **{label}** | **Unseen Macro ({item['completed_users']}/{item['total_users']})** "
                 f"| {num_tasks}/{num_tasks} | **{m['strict_pass']:.4f}** | **{m['pass_frac']:.4f}** "
-                f"| {m['avg_steps']:.2f} | {m['asst_tok_mean']:.0f} | {m['hit_max_steps_pct']:.1f}% |"
+                f"| {m['avg_steps']:.2f} | {m['asst_tok_mean']:.0f} | {m['hit_max_steps_pct']:.1f}% | "
+                f"{m['raw_strict_pass']:.4f} | {m['format_valid_pct']:.1f}% |"
             )
         for slice_key, slice_title in (
             ("qwen3_macro", "Qwen-3 Macro (3-4B + 3.5-4B + 27B)"),
@@ -368,7 +388,7 @@ def write_unseen_summary(
             sm = item.get(slice_key)
             if isinstance(sm, dict):
                 lines.append(
-                    f"| **{label}** | **{slice_title}** | - | **{sm['strict_pass']:.4f}** | **{sm['pass_frac']:.4f}** | - | - | - |"
+                    f"| **{label}** | **{slice_title}** | - | **{sm['strict_pass']:.4f}** | **{sm['pass_frac']:.4f}** | - | - | - | - | - |"
                 )
     (run_root / "unseen_eval_summary.md").write_text(
         "\n".join(lines) + "\n", encoding="utf-8"
@@ -410,7 +430,7 @@ def evaluate_unseen_best_latest(
     per_gpu_concurrency: int = 192,
     test_file_override: str | None = None,
     num_eval_tasks_override: int | None = None,
-    require_answer_format: bool = False,
+    require_answer_format: bool = True,
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Run Stage-2 Unseen evaluation on Stage-1 `best` and `latest` Actor checkpoints."""
@@ -428,8 +448,11 @@ def evaluate_unseen_best_latest(
             "At least one user GPU (--user-gpu or --user-gpus) is required"
         )
 
-    targets = select_best_and_latest_targets(run_root)
+    targets = select_best_and_latest_targets(
+        run_root, require_answer_format=require_answer_format
+    )
     settings = resolve_run_eval_settings(run_root)
+    settings["require_answer_format"] = require_answer_format
     test_file = test_file_override or str(settings["test_file"])
     num_eval_tasks = int(num_eval_tasks_override or settings["num_eval_tasks"])
     user_order, user_specs = cb.get_user_pool_specs(user_pool)
@@ -482,7 +505,11 @@ def evaluate_unseen_best_latest(
             for tgt in targets:
                 for uname in wave_users:
                     jp = out_dir / f"{tgt['checkpoint_name']}__{uname}.jsonl"
-                    if len(_load_done_task_ids(jp)) < len(tasks):
+                    if len(
+                        _load_done_task_ids(
+                            jp, require_answer_format=require_answer_format
+                        )
+                    ) < len(tasks):
                         pending_users.add(uname)
             if not pending_users:
                 print(
@@ -534,7 +561,9 @@ def evaluate_unseen_best_latest(
                         if uname not in pending_users:
                             continue
                         jp = out_dir / f"{tgt['checkpoint_name']}__{uname}.jsonl"
-                        done_ids = _load_done_task_ids(jp)
+                        done_ids = _load_done_task_ids(
+                            jp, require_answer_format=require_answer_format
+                        )
                         done_counts[uname] = len(done_ids)
                         todo = [
                             (idx, t)
@@ -656,7 +685,9 @@ def evaluate_unseen_best_latest(
         ] = []
         for tgt in targets:
             jp = out_dir / f"{tgt['checkpoint_name']}__{uname}.jsonl"
-            done_ids = _load_done_task_ids(jp)
+            done_ids = _load_done_task_ids(
+                jp, require_answer_format=require_answer_format
+            )
             todo = [(idx, t) for idx, t in enumerate(tasks) if idx not in done_ids]
             if todo:
                 pending_ckpts.append((tgt, todo, done_ids, jp))
@@ -803,7 +834,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--num-eval-tasks", type=int, default=None)
     parser.add_argument(
         "--require-answer-format",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
+        default=True,
         help="Require explicit 'I WANT TO ANSWER:' tag in Stage-2 Unseen eval (0.0 if missing).",
     )
     parser.add_argument("--dry-run", action="store_true")

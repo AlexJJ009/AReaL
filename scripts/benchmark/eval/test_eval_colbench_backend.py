@@ -135,11 +135,16 @@ def test_summarize_records_and_write_summary(tmp_path):
     assert st["hit_max_steps_pct"] == 50.0
     assert st["empty_asst_pct"] == 50.0
 
+    with pytest.raises(ValueError, match="require_answer_format"):
+        cb.write_summary(
+            tmp_path, [{"name": "base-sft-step0"}], ("ministral-3-3b",), 1000
+        )
     sp = cb.write_summary(
         tmp_path,
         [{"name": "base-sft-step0"}],
         ("ministral-3-3b", "gemma-4-e4b", "glm-4.7-flash"),
         num_tasks=1000,
+        require_answer_format=False,
     )
     txt = sp.read_text()
     assert "0.5000" in txt

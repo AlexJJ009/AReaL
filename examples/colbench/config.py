@@ -116,7 +116,7 @@ class ColBenchEnvConfig:
         },
     )
     require_answer_format: bool = field(
-        default=False,
+        default=True,
         metadata={
             "help": "When True, require an explicit uppercase "
             "'I WANT TO ANSWER:' tag on the final turn "

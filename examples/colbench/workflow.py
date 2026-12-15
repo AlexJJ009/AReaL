@@ -141,7 +141,7 @@ class ColBenchRolloutWorkflow(RolloutWorkflow):
         self.enable_thinking = bool(self.econfig.get("enable_thinking", False))
         self.reward_mode = str(self.econfig.get("reward_mode", "pass_frac"))
         self.require_answer_format = bool(
-            self.econfig.get("require_answer_format", False)
+            self.econfig.get("require_answer_format", True)
         )
         self.prompt_format = str(self.econfig.get("prompt_format", "chat"))
         if self.prompt_format != "chat":

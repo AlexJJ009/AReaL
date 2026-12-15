@@ -20,7 +20,7 @@ defaults:
   - _self_
 
 algorithm: vapo
-trial_name: ${oc.env:COLBENCH_TRIAL_NAME,colbench-vapo-3user-w30}
+trial_name: ${oc.env:COLBENCH_TRIAL_NAME,colbench-vapo-3user-w30-fmt}
 
 critic_user_memory: false
 critic_user_scenario: false

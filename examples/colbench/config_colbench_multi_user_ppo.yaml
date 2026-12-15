@@ -18,7 +18,7 @@ defaults:
   - config_colbench_ppo
   - _self_
 
-trial_name: ${oc.env:COLBENCH_TRIAL_NAME,colbench-m1-uacritic-userseq128-w20mem}
+trial_name: ${oc.env:COLBENCH_TRIAL_NAME,colbench-m1-uacritic-userseq128-w20mem-fmt}
 
 # Default adv_norm in multi-user config is uncentered RMS (mean_level=null);
 # the 3user_whiten preset overrides actor.adv_norm.mean_level=batch explicitly.

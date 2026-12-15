@@ -8,7 +8,10 @@ import os
 import subprocess
 from pathlib import Path
 
+import pytest
+
 from scripts.colbench.eval_colbench_arm_unseen import (
+    _load_done_task_ids,
     plan_unseen_user_gpu_slots,
     select_best_and_latest_targets,
     write_unseen_summary,
@@ -38,6 +41,7 @@ def test_select_best_latest_dedup_and_unseen_summary(tmp_path: Path):
     (arm1 / "eval_curve_summary.json").write_text(
         json.dumps(
             {
+                "require_answer_format": True,
                 "best_checkpoint": {
                     "step_num": 160,
                     "global_step": 159,
@@ -58,6 +62,8 @@ def test_select_best_latest_dedup_and_unseen_summary(tmp_path: Path):
         ),
         encoding="utf-8",
     )
+    with pytest.raises(ValueError, match="require_answer_format"):
+        select_best_and_latest_targets(arm1, require_answer_format=False)
     targets = select_best_and_latest_targets(arm1)
     assert len(targets) == 1
     assert targets[0]["checkpoint_name"] == c160
@@ -68,6 +74,7 @@ def test_select_best_latest_dedup_and_unseen_summary(tmp_path: Path):
     ev_dir.mkdir(parents=True)
     rec = {
         "task_idx": 0,
+        "require_answer_format": True,
         "strict_pass": 1.0,
         "pass_frac": 1.0,
         "steps": 2,
@@ -109,6 +116,14 @@ def test_select_best_latest_dedup_and_unseen_summary(tmp_path: Path):
         settings=settings,
     )
     assert s_full["complete"] is True
+    assert s_full["require_answer_format"] is True
+    path = ev_dir / f"{c160}__gemma-4-e4b.jsonl"
+    assert _load_done_task_ids(path) == {0}
+    with path.open("a") as f:
+        f.write(json.dumps({"task_idx": 1}) + "\n")
+    with pytest.raises(ValueError, match="require_answer_format"):
+        _load_done_task_ids(path)
+    assert s_full["checkpoints"][0]["unseen_macro"]["raw_strict_pass"] == 0.5
     assert s_full["checkpoints"][0]["unseen_macro"]["strict_pass"] == 0.5
     assert s_full["checkpoints"][0]["unseen_macro"]["pass_frac"] == 0.75
     assert (arm1 / "unseen_eval_summary.md").is_file()
@@ -126,17 +141,35 @@ def test_unseen_supervisor_dedup_concurrency_and_retry(tmp_path: Path):
     arm_done = study / "colbench-already-done"
     _make_actor_ckpt(arm_done, c160)
     (arm_done / "eval_curve_summary.json").write_text(
-        json.dumps({"best_checkpoint": {"checkpoint_name": c160}}), encoding="utf-8"
+        json.dumps(
+            {
+                "require_answer_format": True,
+                "best_checkpoint": {"checkpoint_name": c160},
+            }
+        ),
+        encoding="utf-8",
     )
     (arm_done / "unseen_eval_summary.json").write_text(
-        json.dumps({"complete": True}), encoding="utf-8"
+        json.dumps({"complete": True, "require_answer_format": True}), encoding="utf-8"
     )
+    old = study / "colbench-000-legacy"
+    _make_actor_ckpt(old, c160)
+    (old / "eval_curve_summary.json").write_text(
+        json.dumps({"best_checkpoint": {"checkpoint_name": c160}})
+    )
+
     # 4 & 5. Two arms ready for Stage-2
     for name in ("colbench-arm-a", "colbench-arm-b"):
         ad = study / name
         _make_actor_ckpt(ad, c160)
         (ad / "eval_curve_summary.json").write_text(
-            json.dumps({"best_checkpoint": {"checkpoint_name": c160}}), encoding="utf-8"
+            json.dumps(
+                {
+                    "require_answer_format": True,
+                    "best_checkpoint": {"checkpoint_name": c160},
+                }
+            ),
+            encoding="utf-8",
         )
 
     rjob_state = tmp_path / "rjob_state.json"

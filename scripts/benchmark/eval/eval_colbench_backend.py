@@ -41,6 +41,7 @@ from examples.colbench.env import (
     apply_answer_format_gate,
     build_agent_messages,
     build_user_simulator_messages,
+    check_scoring_protocol,
     extract_explicit_answer_tag,
     extract_python_code,
     format_dialogue_history,
@@ -531,7 +532,7 @@ def run_single_episode(
     temperature: float = 0.0,
     prompt_format: str = "chat",
     agent_max_tokens: int = 2048,
-    require_answer_format: bool = False,
+    require_answer_format: bool = True,
 ) -> dict:
     """Run one ColBench-Backend episode (up to max_steps turns) and grade unit tests."""
     if prompt_format not in VALID_PROMPT_FORMATS:
@@ -669,6 +670,12 @@ def summarize_records(records: list[dict]) -> dict[str, float]:
         "n": float(n),
         "strict_pass": sum(r["strict_pass"] for r in records) / n,
         "pass_frac": sum(r["pass_frac"] for r in records) / n,
+        "raw_strict_pass": sum(
+            r.get("raw_strict_pass", r["strict_pass"]) for r in records
+        )
+        / n,
+        "raw_pass_frac": sum(r.get("raw_pass_frac", r["pass_frac"]) for r in records)
+        / n,
         "format_valid_pct": 100.0 * sum(1 for r in records if _has_fmt(r)) / n,
         "format_strict_pass": sum(
             r["strict_pass"] if _has_fmt(r) else 0.0 for r in records
@@ -694,10 +701,12 @@ def write_summary(
     num_tasks: int,
     *,
     prompt_format: str = "chat",
+    require_answer_format: bool = True,
 ) -> Path:
     lines = [
         f"# ColBench-Backend Offline Evaluation Summary (n={num_tasks} tasks, T=0, max_steps=10, prompt_format={prompt_format})",
         "",
+        f"Explicit submission required: {require_answer_format}",
         f"Updated: {time.strftime('%Y-%m-%d %H:%M:%S')}",
         "",
         "| Checkpoint | User | Done | Strict Pass@1 | Avg Test Frac | Avg Steps | Asst Tok (All / W / L / L:W) | User Chars | HitMax% | Empty% |",
@@ -712,6 +721,8 @@ def write_summary(
                 )
                 continue
             recs = [json.loads(ln) for ln in jp.read_text().splitlines() if ln.strip()]
+            for row in recs:
+                check_scoring_protocol(row, require_answer_format, jp)
             st = summarize_records(recs)
             if not st:
                 continue
@@ -769,7 +780,10 @@ def main() -> None:
     install_handlers()
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--dataset", type=Path, default=DEFAULT_DATASET)
-    ap.add_argument("--out-root", type=Path, default=DEFAULT_OUT_ROOT)
+    ap.add_argument("--out-root", type=Path)
+    ap.add_argument(
+        "--require-answer-format", action=argparse.BooleanOptionalAction, default=True
+    )
     ap.add_argument(
         "--ckpts",
         default="base-sft-step0",
@@ -828,6 +842,12 @@ def main() -> None:
     )
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
+    if args.out_root is None:
+        args.out_root = (
+            DEFAULT_OUT_ROOT.with_name(DEFAULT_OUT_ROOT.name + "-fmt")
+            if args.require_answer_format
+            else DEFAULT_OUT_ROOT
+        )
 
     gpus = [int(x) for x in args.gpus.split(",") if x.strip()]
     user_order, user_specs = get_user_pool_specs(args.user_pool)
@@ -840,7 +860,7 @@ def main() -> None:
     unique_ckpts, ckpt_aliases = deduplicate_checkpoints(all_ckpts)
 
     ev.log(
-        f"ColBench-Backend plan: pool={args.user_pool} num_tasks={args.num_tasks} "
+        f"ColBench-Backend plan: require_answer_format={args.require_answer_format} pool={args.user_pool} num_tasks={args.num_tasks} "
         f"max_steps={args.max_steps} T={args.temperature} fmt={args.prompt_format} "
         f"conc={args.concurrency} layout={layout}"
     )
@@ -930,7 +950,11 @@ def main() -> None:
                 if out_jsonl.exists():
                     for ln in out_jsonl.read_text().splitlines():
                         if ln.strip():
-                            done_ids.add(int(json.loads(ln)["task_idx"]))
+                            record = json.loads(ln)
+                            check_scoring_protocol(
+                                record, args.require_answer_format, out_jsonl
+                            )
+                            done_ids.add(int(record["task_idx"]))
                 todo = [(idx, t) for idx, t in enumerate(tasks) if idx not in done_ids]
                 if todo:
                     pending_users.append((u, todo, done_ids, out_jsonl))
@@ -1013,6 +1037,7 @@ def main() -> None:
                                     temperature=args.temperature,
                                     prompt_format=args.prompt_format,
                                     agent_max_tokens=args.agent_max_tokens,
+                                    require_answer_format=args.require_answer_format,
                                 ): idx
                                 for idx, t in todo
                             }
@@ -1034,6 +1059,7 @@ def main() -> None:
                                         all_ckpts,
                                         user_order,
                                         len(tasks),
+                                        require_answer_format=args.require_answer_format,
                                         prompt_format=args.prompt_format,
                                     )
                         _sync_aliases(c["name"])
@@ -1042,6 +1068,7 @@ def main() -> None:
                             all_ckpts,
                             user_order,
                             len(tasks),
+                            require_answer_format=args.require_answer_format,
                             prompt_format=args.prompt_format,
                         )
                     finally:
@@ -1066,6 +1093,7 @@ def main() -> None:
             all_ckpts,
             user_order,
             len(tasks),
+            require_answer_format=args.require_answer_format,
             prompt_format=args.prompt_format,
         )
         ev.log(f"ALL DONE. Summary written to {sp_path}")

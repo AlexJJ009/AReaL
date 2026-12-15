@@ -333,6 +333,16 @@ def grade_python_solution(
     return frac, (correct == total)
 
 
+def check_scoring_protocol(
+    record: Mapping[str, Any], required: bool, source: object
+) -> None:
+    """Never count untagged historical evidence as format-gated."""
+    if record.get("require_answer_format", False) is not required:
+        raise ValueError(
+            f"{source}: cached scores incompatible with require_answer_format={required}. Use a separate output directory or the original scoring protocol."
+        )
+
+
 def apply_answer_format_gate(
     pass_frac: float,
     strict_pass: bool,

@@ -967,6 +967,7 @@ def test_colbench_1user_27b_dedicated_gpu0_seen1_selection_and_unseen7(
                     {
                         "task_idx": 0,
                         "strict_pass": sc,
+                        "require_answer_format": True,
                         "pass_frac": sc + 0.05,
                         "steps": 5,
                         "asst_tokens": 250,
@@ -1204,3 +1205,35 @@ def test_serve_local_users_gpu_guard_non_zero_device_and_smi_fallback(
     )
     assert r_nogpu.returncode == 2, r_nogpu.stderr
     assert "no GPU here; run on a GPU worker" in r_nogpu.stderr
+
+
+@pytest.mark.parametrize("gpus", [1, 4])
+@pytest.mark.parametrize("legacy", [False, True])
+def test_colbench_eval_default_and_explicit_legacy(
+    tmp_path: Path, gpus: int, legacy: bool
+):
+    stub = tmp_path / "rjob"
+    stub.write_text(
+        '#!/usr/bin/env bash\nset -eu\nbash -n <<< "${@: -1}"\nprintf "%s\\n" "${@: -1}"\n'
+    )
+    stub.chmod(0o755)
+    env = dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}")
+    env.pop("REQUIRE_ANSWER_FORMAT", None)
+    args = [
+        "bash",
+        str(REPO_ROOT / "scripts/eval/submit_colbench_eval.sh"),
+        "--dry-run",
+        "--gpus",
+        str(gpus),
+    ]
+    if gpus == 4:
+        args.extend(["--arm", "colbench-test"])
+    if legacy:
+        args.extend(["--require-answer-format", "0"])
+    pod = subprocess.run(
+        args, env=env, check=True, capture_output=True, text=True
+    ).stdout
+    flag = "--no-require-answer-format" if legacy else "--require-answer-format"
+    assert pod.count(f'"{flag}" --') == (2 if gpus == 4 else 1)
+    if gpus == 1:
+        assert ("colbench-backend-fmt" in pod) is not legacy

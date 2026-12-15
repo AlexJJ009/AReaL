@@ -426,7 +426,9 @@ def test_prune_non_best_latest_keeps_only_seen3_best_and_latest(tmp_path: Path):
     _write_eval_json(ev_dir, 59, c60, 0.61)
     _write_eval_json(ev_dir, 79, c80, 0.62)
 
-    summary = write_curve_summary(run_root, best_metric="eval/reward_mean")
+    summary = write_curve_summary(
+        run_root, best_metric="eval/reward_mean", require_answer_format=False
+    )
     assert summary["best_checkpoint"]["checkpoint_name"] == c40
     assert summary["latest_checkpoint"]["checkpoint_name"] == c80
 

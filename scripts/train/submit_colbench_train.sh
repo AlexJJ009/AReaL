@@ -36,7 +36,7 @@ PRIVILEGED="${PRIVILEGED:-0}"
 CHECKPOINT_EVERY="${CHECKPOINT_EVERY:-20}"
 TRAIN_STEPS="${TRAIN_STEPS:-160}"
 TRAIN_EPOCHS="${TRAIN_EPOCHS:-}"
-REQUIRE_ANSWER_FORMAT="${REQUIRE_ANSWER_FORMAT:-0}"
+REQUIRE_ANSWER_FORMAT="${REQUIRE_ANSWER_FORMAT:-1}"
 ONLINE_EVAL_ENABLED="${ONLINE_EVAL_ENABLED:-0}"
 POST_TRAIN_EVAL_PRUNE="${POST_TRAIN_EVAL_PRUNE:-1}"
 POST_TRAIN_UNSEEN_EVAL="${POST_TRAIN_UNSEEN_EVAL:-1}"
@@ -69,7 +69,7 @@ Options:
   --checkpoint-every N         Save cadence in steps (default: 20)
   --train-steps N              Total training steps (default: 160; 3 full epochs ~= 230-234)
   --train-epochs N             Total training epochs (default: 3, auto-scaled if steps > 234)
-  --require-answer-format 0|1  Require explicit 'I want to answer:' tag in training reward (default: 0; appends -fmt)
+  --require-answer-format 0|1  Require 'I WANT TO ANSWER:' for training and evaluation (default: 1, appends -fmt)
   --online-eval 0|1            Enable in-training online eval (default: 0)
   --post-train-eval 0|1        Run fast 3+1 Seen-3 eval + prune best+latest (default: 1)
   --unseen-eval 0|1            Run Stage-2 Unseen eval on best+latest (default: 1)
