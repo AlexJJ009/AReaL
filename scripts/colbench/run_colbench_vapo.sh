@@ -32,7 +32,10 @@ Presets:
   1user_27b          Stage B: 160-step VAPO + Single User (MAIN_SEED=42, initialized from warmup_1user_27b Critic)
 
   --actor-gae-lambda 1.0  Formal three-user or single-27B fmt main-training ablation. Requires a completed warmup.
-  --no-adv-center         Skip actor advantage centering only. Requires a completed blind three-user fmt warmup.
+  --critic-input <name>   blind (default) or memory_scenario (3 users, format gate)
+  --actor-gae-alpha 1.5   Use SAO actor GAE with a completed blind three-user fmt warmup.
+  --no-adv-center         Skip actor advantage centering only. Reuse the matching three-user fmt warmup.
+  --defer-memory          With memory_scenario, warm up on Scenario only and start main training with empty memory.
 
 Key environment toggles:
   COLBENCH_PPO_ARTIFACT_ROOT   [default: /root/phai-data/lgx/ppo-runs]
@@ -40,7 +43,7 @@ Key environment toggles:
   COLBENCH_TRAIN_GPUS          [default: 1,2,3]
   WARMUP_STEPS                 [default: 30]
   WARMUP_SEED                  [default: 10042] (distinct shuffle seed for Stage A Value-Pretraining)
-  MAIN_SEED                    [default: 42]    (other seeds require a completed warmup for formal 3user_ensemble)
+  MAIN_SEED                    [default: 42]    (other seeds require a completed warmup for formal 3user_ensemble unless --defer-memory is set)
   TRAIN_STEPS                  [default: 160]
   TRAIN_EPOCHS                 [default: 3]
   CHECKPOINT_EVERY             [default: 20]
@@ -94,10 +97,32 @@ fi
 
 IS_CHECK_CONFIG=0
 LAMBDA_TAG=""
+SAO_TAG=""
+DEFER_TAG=""
 NO_CENTER_TAG=""
 PASSTHROUGH=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --critic-input)
+      if [[ -z "${2:-}" ]]; then
+        echo "ERROR: --critic-input requires blind or memory_scenario" >&2
+        exit 2
+      fi
+      VAPO_CRITIC_INPUT="$2"
+      shift 2
+      ;;
+    --defer-memory)
+      DEFER_TAG="-defermem"
+      shift
+      ;;
+    --actor-gae-alpha)
+      if [[ "${2:-}" != 1.5 ]]; then
+        echo "ERROR: --actor-gae-alpha accepts 1.5" >&2
+        exit 2
+      fi
+      SAO_TAG="-sao"
+      shift 2
+      ;;
     --no-adv-center)
       NO_CENTER_TAG="-nocenter"
       shift
@@ -165,11 +190,25 @@ if [[ -n "${LAMBDA_TAG}" && ( "${PRESET}" == warmup_* || "${MODE}" != formal || 
   exit 2
 fi
 VAPO_CRITIC_INPUT="${VAPO_CRITIC_INPUT:-blind}"
-if [[ -n "${NO_CENTER_TAG}" ]]; then
-  if [[ -n "${LAMBDA_TAG}" || "${PRESET}" != 3user_ensemble || "${MODE}" != formal || "${VAPO_CRITIC_INPUT}" != blind || "${REQUIRE_ANSWER_FORMAT}" != 1 ]]; then
-    echo "ERROR: --no-adv-center requires formal 3user_ensemble with blind critic, format gate and no --actor-gae-lambda override" >&2
-    exit 2
-  fi
+if [[ ( -n "${NO_CENTER_TAG}" && -n "${LAMBDA_TAG}${SAO_TAG}${DEFER_TAG}" ) ||
+      ( -n "${SAO_TAG}" && -n "${LAMBDA_TAG}${DEFER_TAG}" ) ||
+      ( -n "${DEFER_TAG}" && -n "${LAMBDA_TAG}" ) ]]; then
+  echo "ERROR: choose only one of --no-adv-center, --actor-gae-lambda, --actor-gae-alpha and --defer-memory" >&2
+  exit 2
+fi
+if [[ -n "${NO_CENTER_TAG}" && ( "${PRESET}" != 3user_ensemble || "${MODE}" != formal || "${REQUIRE_ANSWER_FORMAT}" != 1 ) ]]; then
+  echo "ERROR: --no-adv-center requires formal 3user_ensemble with format gate" >&2
+  exit 2
+fi
+if [[ -n "${SAO_TAG}" && ( "${PRESET}" != 3user_ensemble || "${MODE}" != formal ||
+      "${REQUIRE_ANSWER_FORMAT}" != 1 || "${VAPO_CRITIC_INPUT}" != blind ) ]]; then
+  echo "ERROR: --actor-gae-alpha 1.5 requires formal blind 3user_ensemble with format gate" >&2
+  exit 2
+fi
+if [[ -n "${DEFER_TAG}" && ( "${PRESET}" == *1user* || "${MODE}" != formal ||
+      "${REQUIRE_ANSWER_FORMAT}" != 1 || "${VAPO_CRITIC_INPUT}" != memory_scenario ) ]]; then
+  echo "ERROR: --defer-memory requires formal three-user memory_scenario with format gate" >&2
+  exit 2
 fi
 if ! [[ "${MAIN_SEED}" =~ ^(0|[1-9][0-9]*)$ ]]; then
   echo "ERROR: MAIN_SEED must be a non-negative integer" >&2
@@ -179,9 +218,10 @@ SEED_TAG=""
 if [[ "${MAIN_SEED}" != 42 ]]; then
   SEED_TAG="-seed${MAIN_SEED}"
 fi
-MAIN_TAG="${SEED_TAG}${LAMBDA_TAG}${NO_CENTER_TAG}"
+MAIN_TAG="${SEED_TAG}${LAMBDA_TAG}${NO_CENTER_TAG}${SAO_TAG}${DEFER_TAG}"
+# Deferred memory has its own Scenario warmup, which can be created in this job.
 REUSE_ONLY=""
-if [[ -n "${LAMBDA_TAG}" || ( "${PRESET}" == 3user_ensemble && "${MODE}" == formal && -n "${MAIN_TAG}" ) ]]; then
+if [[ -n "${LAMBDA_TAG}" || ( "${PRESET}" == 3user_ensemble && "${MODE}" == formal && -n "${MAIN_TAG}" && -z "${DEFER_TAG}" ) ]]; then
   REUSE_ONLY=1
 fi
 SUFFIX_TAG="${FMT_TAG}${STEP_TAG}"
@@ -209,7 +249,11 @@ ONLINE_EVAL_ENABLED="${ONLINE_EVAL_ENABLED:-0}"
 PRUNE_CRITIC_DURING_TRAIN="${PRUNE_CRITIC_DURING_TRAIN:-1}"
 CRITIC_IN_TRAIN_KEEP="${CRITIC_IN_TRAIN_KEEP:-1}"
 
-WARMUP_3USER_ARM="${WARMUP_3USER_ARM:-warmup-vapo-3user${CRITIC_TAG}-colbench-s${WARMUP_STEPS}${FMT_TAG}}"
+WARMUP_CRITIC_TAG="${CRITIC_TAG}"
+if [[ -n "${DEFER_TAG}" ]]; then
+  WARMUP_CRITIC_TAG="-scenario"
+fi
+WARMUP_3USER_ARM="${WARMUP_3USER_ARM:-warmup-vapo-3user${WARMUP_CRITIC_TAG}-colbench-s${WARMUP_STEPS}${FMT_TAG}}"
 WARMUP_1USER_ARM="${WARMUP_1USER_ARM:-warmup-vapo-1user-27b-colbench-s${WARMUP_STEPS}${FMT_TAG}}"
 ARM_VAPO_3USER="${ARM_VAPO_3USER:-colbench-vapo-3user${CRITIC_TAG}-w${WARMUP_STEPS}${SUFFIX_TAG}}"
 ARM_VAPO_1USER="${ARM_VAPO_1USER:-colbench-vapo-1user-27b-w${WARMUP_STEPS}${SUFFIX_TAG}}"
@@ -235,7 +279,7 @@ require_stage_a_critic_ckpt() {
   local warmup_dir="${STUDY_ROOT}/${warmup_arm_name}"
   local warmup_critic
   warmup_critic="$(resolve_latest_critic_ckpt "${warmup_dir}")"
-  if [[ -n "${REUSE_ONLY}" ]]; then
+  if [[ -n "${REUSE_ONLY}" || ( -n "${DEFER_TAG}" && "${IS_CHECK_CONFIG}" == 0 ) ]]; then
     if [[ "${warmup_critic}" != *globalstep$(( WARMUP_STEPS - 1 )) || ! -s "${warmup_critic}/config.json" ||
           ( ! -s "${warmup_critic}/model.safetensors" && ! -s "${warmup_critic}/model.safetensors.index.json" ) ]]; then
       echo "ERROR: ${MAIN_TAG#-} requires a completed Stage-A VAPO Critic checkpoint under ${warmup_dir}." >&2
@@ -247,7 +291,7 @@ require_stage_a_critic_ckpt() {
       exit 1
     fi
   fi
-  if [[ "${VAPO_CRITIC_INPUT}" == memory_scenario ]]; then
+  if [[ "${VAPO_CRITIC_INPUT}" == memory_scenario && -z "${DEFER_TAG}" ]]; then
     local memory_path="${warmup_dir}/user_memory_state.json"
     if [[ "${IS_CHECK_CONFIG}" == 0 || -n "${REUSE_ONLY}" ]]; then
       if [[ "${warmup_critic}" != *globalstep$(( WARMUP_STEPS - 1 )) || ! -s "${warmup_critic}/config.json" || ! -s "${memory_path}" ]]; then
@@ -327,11 +371,24 @@ esac
 
 if [[ -n "${LAMBDA_TAG}" ]]; then
   PRESET_OVRS+=("+vapo_actor_lambda1=true" "actor.gae_lambda=1.0")
+elif [[ -n "${SAO_TAG}" ]]; then
+  PRESET_OVRS+=(
+    "+vapo_actor_sao=true"
+    "actor.gae_lambda=areal.trainer.ppo.lambda_fn.sao_length_adaptive_gae"
+    "actor.gae_lambda_kwargs.alpha=1.5"
+  )
 elif [[ -n "${NO_CENTER_TAG}" ]]; then
   PRESET_OVRS+=("+actor.center_advantages=false")
 fi
 if [[ "${VAPO_CRITIC_INPUT}" == memory_scenario ]]; then
-  PRESET_OVRS+=("critic_user_memory=true" "critic_user_scenario=true")
+  if [[ -n "${DEFER_TAG}" ]]; then
+    PRESET_OVRS+=("+vapo_defer_memory=true")
+  fi
+  if [[ -n "${DEFER_TAG}" && "${IS_WARMUP_STAGE}" == 1 ]]; then
+    PRESET_OVRS+=("critic_user_memory=false" "critic_user_scenario=true")
+  else
+    PRESET_OVRS+=("critic_user_memory=true" "critic_user_scenario=true")
+  fi
 fi
 
 MODE_OVRS=()
