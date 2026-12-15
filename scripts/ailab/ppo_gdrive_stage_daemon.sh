@@ -91,7 +91,7 @@ if [[ -n "${RELAY}" ]]; then
   GD_CMD+=(--relay "${RELAY}")
 fi
 
-mkdir -p "${STAGING_ROOT}" "${STATE_DIR}/checksums"
+mkdir -p "${STAGING_ROOT}" "${STATE_DIR}/checksums" "${STATE_DIR}/locks"
 MANIFEST_TSV="${STATE_DIR}/moved.tsv"
 if [[ ! -f "${MANIFEST_TSV}" ]]; then
   printf 'timestamp_utc\tmode\trel_path\tremote_path\tbytes\tfiles\tsha256_file\tgpfs_avail_after\n' > "${MANIFEST_TSV}"
@@ -312,7 +312,7 @@ PY
   done <<< "${parsed}"
 
   local src_dir="${staged_path}"
-  if [[ "${mode}" == "copy_only" ]]; then
+  if [[ "${mode}" == "copy_only" || "${mode}" == "move_inplace" ]]; then
     src_dir="${orig_path}"
   fi
   local orig_parent
@@ -320,64 +320,84 @@ PY
   local breadcrumb="${orig_parent}/.ARCHIVED_${ckpt_name}.txt"
   local synced_marker="${orig_parent}/.SYNCED_GDRIVE_${ckpt_name}.txt"
 
-  if [[ ! -d "${src_dir}" ]]; then
-    if [[ "${mode}" == "move" && -f "${breadcrumb}" ]]; then
-      log "CLEANUP stale manifest (already archived): ${rel}"
-      rm -f -- "${mfile}"
-      return 0
-    fi
-    log "WARN missing source dir ${src_dir} for ${mfile}; skipping"
-    return 1
-  fi
-
-  local bytes fcount gib
-  bytes="$(du -sb "${src_dir}" | awk '{print $1}')"
-  fcount="$(find "${src_dir}" -type f | wc -l | tr -d ' ')"
-  if [[ "${fcount}" -eq 0 ]]; then
-    log "WARN empty checkpoint dir ${src_dir}; skipping"
-    return 1
-  fi
-  gib="$(python3 -c "print(f'{${bytes} / (1024**3):.2f}')")"
-
-  if [[ "${DRY_RUN}" -eq 1 ]]; then
-    log "DRY-RUN [${mode}] ${rel} (${gib} GiB, ${fcount} files)"
-    return 0
-  fi
-
-  local safe_id sha_file dst
+  local safe_id sha_file dst lock_file
   safe_id="$(echo "${rel}" | tr '/' '__')"
   sha_file="${STATE_DIR}/checksums/${safe_id}.sha256"
   dst="${REMOTE_ROOT}/${rel}"
+  lock_file="${STATE_DIR}/locks/${safe_id}.lock"
 
-  log "SHA256 [${mode}] ${rel} (${gib} GiB, ${fcount} files)"
-  (cd "${src_dir}" && find . -maxdepth 3 -type f -print0 | sort -z | xargs -0 sha256sum) > "${sha_file}.part"
-  mv -f "${sha_file}.part" "${sha_file}"
+  (
+    flock -x 8
+    [[ -f "${mfile}" ]] || exit 0
 
-  log "UPLOAD [${mode}] ${src_dir} -> gdrive:${dst}"
-  if ! "${GD_CMD[@]}" put "${src_dir}" "${dst}" \
-    --drive-chunk-size 128M \
-    --transfers "${TRANSFERS}" \
-    --drive-stop-on-upload-limit \
-    --stats 60s --stats-one-line --progress=false; then
-    log "ERROR gd put failed for ${rel}; keeping staged files intact for retry"
-    return 1
-  fi
+    if [[ ! -d "${src_dir}" ]]; then
+      if [[ ( "${mode}" == "move" || "${mode}" == "move_inplace" ) && -f "${breadcrumb}" ]]; then
+        log "CLEANUP stale manifest (already archived): ${rel}"
+        rm -f -- "${mfile}"
+        exit 0
+      fi
+      log "WARN missing source dir ${src_dir} for ${mfile}; skipping"
+      exit 1
+    fi
 
-  log "CHECK [${mode}] ${src_dir} vs gdrive:${dst}"
-  if ! "${GD_CMD[@]}" rclone check "${src_dir}" "gdrive:${dst}" --one-way --checkers 8; then
-    log "ERROR gd rclone check FAILED for ${rel}; refusing to delete ${src_dir}"
-    return 1
-  fi
+    local bytes fcount gib
+    bytes="$(du -sb "${src_dir}" | awk '{print $1}')"
+    fcount="$(find "${src_dir}" -type f | wc -l | tr -d ' ')"
+    if [[ "${fcount}" -eq 0 ]]; then
+      log "WARN empty checkpoint dir ${src_dir}; skipping"
+      exit 1
+    fi
+    gib="$(python3 -c "print(f'{${bytes} / (1024**3):.2f}')")"
 
-  "${GD_CMD[@]}" put "${sha_file}" "${REMOTE_ROOT}/_manifests/checksums" --progress=false --stats=0
+    if [[ "${DRY_RUN}" -eq 1 ]]; then
+      log "DRY-RUN [${mode}] ${rel} (${gib} GiB, ${fcount} files)"
+      exit 0
+    fi
 
-  local ts_utc avail_after
-  ts_utc="$(date -u -Is)"
-  avail_after="$(df -h "${LOCAL_ROOT}" 2>/dev/null | awk 'NR==2{print $4}' || echo unknown)"
+    local fast_verified=0
+    if [[ "${mode}" == "move_inplace" && -f "${synced_marker}" ]]; then
+      log "FAST-CHECK [${mode}] ${src_dir} vs gdrive:${dst}"
+      if "${GD_CMD[@]}" rclone check "${src_dir}" "gdrive:${dst}" --one-way --checkers 4; then
+        fast_verified=1
+      else
+        log "WARN fast check failed for ${rel}; falling back to full upload + check"
+      fi
+    fi
 
-  if [[ "${mode}" == "move" ]]; then
-    mkdir -p "${orig_parent}"
-    cat > "${breadcrumb}.tmp" <<EOF
+    if [[ "${fast_verified}" -eq 0 ]]; then
+      log "SHA256 [${mode}] ${rel} (${gib} GiB, ${fcount} files)"
+      (cd "${src_dir}" && find . -maxdepth 3 -type f -print0 | sort -z | xargs -0 sha256sum) > "${sha_file}.part"
+      mv -f "${sha_file}.part" "${sha_file}"
+
+      log "UPLOAD [${mode}] ${src_dir} -> gdrive:${dst}"
+      if ! "${GD_CMD[@]}" put "${src_dir}" "${dst}" \
+        --drive-chunk-size 128M \
+        --transfers "${TRANSFERS}" \
+        --drive-stop-on-upload-limit \
+        --stats 60s --stats-one-line --progress=false; then
+        log "ERROR gd put failed for ${rel}; keeping files intact for retry"
+        exit 1
+      fi
+
+      log "CHECK [${mode}] ${src_dir} vs gdrive:${dst}"
+      if ! "${GD_CMD[@]}" rclone check "${src_dir}" "gdrive:${dst}" --one-way --checkers 4; then
+        log "ERROR gd rclone check FAILED for ${rel}; refusing to delete ${src_dir}"
+        exit 1
+      fi
+    elif [[ ! -s "${sha_file}" ]]; then
+      log "SHA256 [${mode}] ${rel} (${gib} GiB, ${fcount} files)"
+      (cd "${src_dir}" && find . -maxdepth 3 -type f -print0 | sort -z | xargs -0 sha256sum) > "${sha_file}.part"
+      mv -f "${sha_file}.part" "${sha_file}"
+    fi
+
+    "${GD_CMD[@]}" put "${sha_file}" "${REMOTE_ROOT}/_manifests/checksums" --progress=false --stats=0
+
+    local ts_utc avail_after
+    ts_utc="$(date -u -Is)"
+
+    if [[ "${mode}" == "move" || "${mode}" == "move_inplace" ]]; then
+      mkdir -p "${orig_parent}"
+      cat > "${breadcrumb}.tmp" <<EOF
 Archived to Google Drive on ${ts_utc}
 Original path: ${orig_path}
 Remote path:   gdrive:${dst}
@@ -385,31 +405,37 @@ Bytes:         ${bytes} (${gib} GiB, ${fcount} files)
 SHA256 file:   gdrive:${REMOTE_ROOT}/_manifests/checksums/${safe_id}.sha256
 Restore cmd:   ${RESTORE_CMD_PATH} '${rel}'
 EOF
-    mv -f "${breadcrumb}.tmp" "${breadcrumb}"
-    rm -rf -- "${staged_path}"
-    rm -f -- "${mfile}"
-  else
-    mkdir -p "${orig_parent}"
-    cat > "${synced_marker}.tmp" <<EOF
+      mv -f "${breadcrumb}.tmp" "${breadcrumb}"
+      rm -rf -- "${src_dir}"
+      rm -f -- "${synced_marker}"
+      rm -f -- "${mfile}"
+      if [[ "${mode}" == "move_inplace" ]]; then
+        rm -f -- "${mfile%.MOVE_INPLACE.json}.COPY_ONLY.json"
+      fi
+    else
+      mkdir -p "${orig_parent}"
+      cat > "${synced_marker}.tmp" <<EOF
 Backed up in-place checkpoint to Google Drive on ${ts_utc}
 Local path:  ${orig_path} (retained on GPFS)
 Remote path: gdrive:${dst}
 Bytes:       ${bytes} (${gib} GiB, ${fcount} files)
 SHA256 file: gdrive:${REMOTE_ROOT}/_manifests/checksums/${safe_id}.sha256
 EOF
-    mv -f "${synced_marker}.tmp" "${synced_marker}"
-    rm -f -- "${mfile}"
-  fi
+      mv -f "${synced_marker}.tmp" "${synced_marker}"
+      rm -f -- "${mfile}"
+    fi
 
-  (
-    flock -x 9
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-      "${ts_utc}" "${mode}" "${rel}" "gdrive:${dst}" "${bytes}" "${fcount}" "${safe_id}.sha256" "${avail_after}" >> "${MANIFEST_TSV}"
-    "${GD_CMD[@]}" put "${MANIFEST_TSV}" "${REMOTE_ROOT}/_manifests" --progress=false --stats=0 || true
-    regenerate_run_readme "${run_root}" "${study}" "${arm}"
-  ) 9>"${STATE_DIR}/.meta.lock"
-  log "DONE [${mode}] ${rel} (${gib} GiB, gpfs_avail=${avail_after})"
-  return 0
+    avail_after="$(df -h "${LOCAL_ROOT}" 2>/dev/null | awk 'NR==2{print $4}' || echo unknown)"
+    (
+      flock -x 9
+      printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+        "${ts_utc}" "${mode}" "${rel}" "gdrive:${dst}" "${bytes}" "${fcount}" "${safe_id}.sha256" "${avail_after}" >> "${MANIFEST_TSV}"
+      "${GD_CMD[@]}" put "${MANIFEST_TSV}" "${REMOTE_ROOT}/_manifests" --progress=false --stats=0 || true
+      regenerate_run_readme "${run_root}" "${study}" "${arm}"
+    ) 9>"${STATE_DIR}/.meta.lock"
+    log "DONE [${mode}] ${rel} (${gib} GiB, gpfs_avail=${avail_after})"
+  ) 8>"${lock_file}"
+  return $?
 }
 
 run_pass() {
@@ -417,13 +443,17 @@ run_pass() {
   local -a critic_manifests=()
   local -a other_manifests=()
   while IFS= read -r -d '' mf; do
+    if [[ "${mf}" == *.COPY_ONLY.json && -f "${mf%.COPY_ONLY.json}.MOVE_INPLACE.json" ]]; then
+      rm -f -- "${mf}"
+      continue
+    fi
     if [[ "${mf}" == */critic/* ]]; then
       critic_manifests+=("${mf}")
     else
       other_manifests+=("${mf}")
     fi
   done < <(
-    find "${STAGING_ROOT}" -type f \( -name '*.READY.json' -o -name '*.COPY_ONLY.json' \) -not -name '.*' -print0 2>/dev/null | sort -z
+    find "${STAGING_ROOT}" -type f \( -name '*.READY.json' -o -name '*.MOVE_INPLACE.json' -o -name '*.COPY_ONLY.json' \) -not -name '.*' -print0 2>/dev/null | sort -z
   )
   # Prioritize Critic checkpoints ahead of Actor checkpoints so unused Critic weights
   # leave GPFS first while Actor weights finish offline evaluation.

@@ -806,6 +806,52 @@ def evaluate_unseen_best_latest(
     )
 
 
+def queue_post_eval_archive(
+    run_root: Path,
+    archive_mode: str,
+    *,
+    sweeper_script: Path | None = None,
+) -> bool:
+    """Queue post-eval Google Drive archive (`move` -> finalize-move, `copy_only` -> finalize)."""
+    if archive_mode == "none":
+        return False
+    if archive_mode not in ("move", "copy_only"):
+        raise ValueError(f"Unsupported archive_mode: {archive_mode!r}")
+    if run_root.name.startswith(("warmup-", "mixed-warmup-")):
+        print(
+            f"[Stage2-Unseen] SKIP post-eval archive for warmup arm: {run_root.name}",
+            flush=True,
+        )
+        return False
+    sweeper = sweeper_script or (
+        Path(__file__).resolve().parents[1] / "ailab/checkpoint_stage_sweeper.sh"
+    )
+    if not sweeper.is_file():
+        print(
+            f"[Stage2-Unseen] WARN sweeper not found at {sweeper}; skipping archive ({archive_mode})",
+            flush=True,
+        )
+        return False
+    action = "finalize-move" if archive_mode == "move" else "finalize"
+    env = {**os.environ, "REQUIRE_EVAL_EVIDENCE": "0"}
+    res = subprocess.run(
+        ["bash", str(sweeper), action, str(run_root)],
+        env=env,
+        check=False,
+    )
+    if res.returncode != 0:
+        print(
+            f"[Stage2-Unseen] WARN sweeper {action} exited rc={res.returncode} for {run_root}",
+            flush=True,
+        )
+        return False
+    print(
+        f"[Stage2-Unseen] Queued post-eval archive ({archive_mode} -> {action}) for {run_root}",
+        flush=True,
+    )
+    return True
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -838,6 +884,12 @@ def main(argv: list[str] | None = None) -> None:
         default=True,
         help="Require explicit 'I WANT TO ANSWER:' tag in Stage-2 Unseen eval (0.0 if missing).",
     )
+    parser.add_argument(
+        "--archive-mode",
+        choices=("move", "copy_only", "none"),
+        default=os.environ.get("POST_EVAL_ARCHIVE_MODE", "move"),
+        help="Post-eval Google Drive archive mode once complete=True (default: env POST_EVAL_ARCHIVE_MODE or move).",
+    )
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
 
@@ -847,8 +899,9 @@ def main(argv: list[str] | None = None) -> None:
         if args.user_gpus
         else ([args.user_gpu] if args.user_gpu is not None else None)
     )
+    run_root = Path(args.run_root).resolve()
     summary = evaluate_unseen_best_latest(
-        run_root=Path(args.run_root).resolve(),
+        run_root=run_root,
         user_gpus=ugpus,
         policy_urls=urls,
         policy_model_name=args.policy_model_name,
@@ -859,6 +912,8 @@ def main(argv: list[str] | None = None) -> None:
         require_answer_format=args.require_answer_format,
         dry_run=args.dry_run,
     )
+    if not args.dry_run and summary.get("complete") is True:
+        queue_post_eval_archive(run_root, args.archive_mode)
     print(json.dumps(summary, indent=2), flush=True)
 
 

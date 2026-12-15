@@ -39,6 +39,9 @@ if cmd == "put":
     dst_rel = pos[1].lstrip("/")
     dst = CLOUD / dst_rel
     if src.is_dir():
+        if os.environ.get("FAKE_GD_FAIL_DIR_PUT") == "1":
+            print("Unexpected dir re-upload:", src, file=sys.stderr)
+            sys.exit(1)
         if dst.exists():
             shutil.rmtree(dst)
         shutil.copytree(src, dst)
@@ -554,3 +557,216 @@ def test_sweeper_ignores_online_eval_ran_false_stub(tmp_path: Path):
         )
         assert (critic_dir / cname).is_dir()
     assert not list(staging.rglob("*.READY.json"))
+
+
+def test_finalize_move_inplace_fast_path_dedup_failure_guard_and_restore(
+    tmp_path: Path,
+):
+    """End-to-end test for race-free post-eval finalize-move (fast path, dedup, failure guard, restore)."""
+    repo_root = Path(__file__).resolve().parents[1]
+    sweeper = repo_root / "scripts/ailab/checkpoint_stage_sweeper.sh"
+    daemon = repo_root / "scripts/ailab/ppo_gdrive_stage_daemon.sh"
+    restore = repo_root / "scripts/ailab/ppo_gdrive_restore.sh"
+
+    ppo_runs = tmp_path / "ppo-runs"
+    staging = ppo_runs / "_gdrive_staging"
+    state_dir = ppo_runs / "_gdrive_archive"
+    cloud = tmp_path / "fake_gdrive_cloud"
+    fake_gd = tmp_path / "gd"
+    _write_fake_gd(fake_gd, cloud)
+
+    study = "colbench-user-aware-ppo"
+    arm = "colbench-vapo-3user-w30-fmt"
+    run_root = ppo_runs / study / arm
+    default_dir = run_root / "checkpoints" / "root" / study / arm / "default"
+    critic_dir = run_root / "checkpoints" / "root" / study / arm / "critic"
+
+    c140 = "epoch1epochstep61globalstep139"  # already synced via Stage-1 COPY_ONLY
+    c160 = "epoch2epochstep3globalstep159"  # still pending COPY_ONLY when Stage-2 ends
+    _make_ckpt(default_dir, c140, "actor-140-best")
+    _make_ckpt(default_dir, c160, "actor-160-latest")
+    _make_ckpt(critic_dir, c160, "critic-160-latest")
+
+    common_env = {
+        **os.environ,
+        "GD_BIN": str(fake_gd),
+        "PPO_RUNS_ROOT": str(ppo_runs),
+        "LOCAL_ROOT": str(ppo_runs),
+        "STAGING_ROOT": str(staging),
+        "STATE_DIR": str(state_dir),
+        "REMOTE_ROOT": "research/multi-user-ppo/runs",
+        "RESTORE_CMD_PATH": str(restore),
+        "REQUIRE_EVAL_EVIDENCE": "0",
+    }
+
+    # 1. Stage-1 emits COPY_ONLY and daemon uploads ONLY c140 first (simulate partial overlap)
+    subprocess.run(
+        ["bash", str(sweeper), "finalize", str(run_root)], env=common_env, check=True
+    )
+    # Remove c160 manifests temporarily so daemon only syncs c140 in this pass
+    c160_manifests = [p for p in staging.rglob("*.COPY_ONLY.json") if c160 in p.name]
+    assert len(c160_manifests) == 2
+    saved_c160 = [(p, p.read_text(encoding="utf-8")) for p in c160_manifests]
+    for p, _ in saved_c160:
+        p.unlink()
+
+    subprocess.run(["bash", str(daemon), "--once"], env=common_env, check=True)
+    assert (default_dir / f".SYNCED_GDRIVE_{c140}.txt").is_file()
+    assert (default_dir / c140).is_dir()
+
+    # Re-create c160 COPY_ONLY manifests (simulating Stage-1 COPY_ONLY still in queue when Stage-2 ends)
+    for p, txt in saved_c160:
+        p.write_text(txt, encoding="utf-8")
+
+    # 2. Stage-2 finishes -> finalize-move queues MOVE_INPLACE for all 3 retained checkpoints
+    subprocess.run(
+        ["bash", str(sweeper), "finalize-move", str(run_root)],
+        env=common_env,
+        check=True,
+    )
+    move_manifests = sorted(staging.rglob("*.MOVE_INPLACE.json"))
+    assert len(move_manifests) == 3
+
+    # 3. Failure guard: simulated rclone check failure MUST refuse to delete any local dir
+    fail_res = subprocess.run(
+        ["bash", str(daemon), "--once"],
+        env={**common_env, "FAKE_GD_FAIL_CHECK": "1"},
+        check=False,
+    )
+    assert fail_res.returncode != 0
+    assert (default_dir / c140).is_dir()
+    assert (default_dir / c160).is_dir()
+    assert (critic_dir / c160).is_dir()
+
+    # 4. Fast path test on c140: forbid directory re-upload (FAKE_GD_FAIL_DIR_PUT=1);
+    # keep only c140 MOVE_INPLACE manifest to prove fast-check deletes without re-uploading!
+    c160_move = [p for p in staging.rglob("*.MOVE_INPLACE.json") if c160 in p.name]
+    saved_c160_move = [(p, p.read_text(encoding="utf-8")) for p in c160_move]
+    for p, _ in saved_c160_move:
+        p.unlink()
+    subprocess.run(
+        ["bash", str(daemon), "--once"],
+        env={**common_env, "FAKE_GD_FAIL_DIR_PUT": "1"},
+        check=True,
+    )
+    assert not (default_dir / c140).exists()
+    assert not (default_dir / f".SYNCED_GDRIVE_{c140}.txt").exists()
+    assert (default_dir / f".ARCHIVED_{c140}.txt").is_file()
+
+    # 5. Dedup + full upload path on c160 (both COPY_ONLY and MOVE_INPLACE present)
+    for p, txt in saved_c160_move:
+        p.write_text(txt, encoding="utf-8")
+    subprocess.run(["bash", str(daemon), "--once"], env=common_env, check=True)
+    assert not (default_dir / c160).exists()
+    assert not (critic_dir / c160).exists()
+    assert (default_dir / f".ARCHIVED_{c160}.txt").is_file()
+    assert (critic_dir / f".ARCHIVED_{c160}.txt").is_file()
+    assert not list(staging.rglob("*.json"))
+
+    # 6. Restore roundtrip verifies MD5 + SHA256 and clears breadcrumbs
+    subprocess.run(
+        [
+            "bash",
+            str(restore),
+            "--arm",
+            f"{study}/{arm}",
+            "--step",
+            "160",
+            "--with-critic",
+        ],
+        env=common_env,
+        check=True,
+    )
+    assert (default_dir / c160 / "model.safetensors").read_text(
+        encoding="utf-8"
+    ) == "actor-160-latest"
+    assert (critic_dir / c160 / "model.safetensors").read_text(
+        encoding="utf-8"
+    ) == "critic-160-latest"
+    assert not (default_dir / f".ARCHIVED_{c160}.txt").exists()
+    assert not (critic_dir / f".ARCHIVED_{c160}.txt").exists()
+
+
+def test_finalize_move_skips_warmup_arms(tmp_path: Path):
+    """finalize-move must never queue deletion for warmup-* or mixed-warmup-* runs."""
+    repo_root = Path(__file__).resolve().parents[1]
+    sweeper = repo_root / "scripts/ailab/checkpoint_stage_sweeper.sh"
+    ppo_runs = tmp_path / "ppo-runs"
+    staging = ppo_runs / "_gdrive_staging"
+
+    for study, arm in (
+        ("colbench-user-aware-ppo", "warmup-vapo-3user-colbench-s30-fmt"),
+        ("user-aware-ppo", "mixed-warmup-uacritic-3user-s30"),
+    ):
+        run_root = ppo_runs / study / arm
+        critic_dir = run_root / "checkpoints" / "root" / study / arm / "critic"
+        _make_ckpt(critic_dir, "epoch0epochstep29globalstep29", "warmup-critic")
+        subprocess.run(
+            ["bash", str(sweeper), "finalize-move", str(run_root)],
+            env={
+                **os.environ,
+                "PPO_RUNS_ROOT": str(ppo_runs),
+                "STAGING_ROOT": str(staging),
+                "REQUIRE_EVAL_EVIDENCE": "0",
+            },
+            check=True,
+        )
+        assert (critic_dir / "epoch0epochstep29globalstep29").is_dir()
+    assert not list(staging.rglob("*.MOVE_INPLACE.json"))
+
+
+def test_post_eval_archive_mode_in_submit_scripts():
+    """Submit scripts validate --post-eval-archive-mode and pass --archive-mode to unseen eval."""
+    repo_root = Path(__file__).resolve().parents[1]
+    for rel_sh in (
+        "scripts/colbench/submit_colbench_vapo_4gpu_rjob.sh",
+        "scripts/colbench/submit_colbench_4gpu_rjob.sh",
+        "scripts/tau2/submit_tau2_vapo_6gpu_rjob.sh",
+    ):
+        subprocess.run(["bash", "-n", str(repo_root / rel_sh)], check=True)
+
+    # Verify default move and explicit copy_only / none in dry-run output
+    for mode in ("move", "copy_only", "none"):
+        out_vapo = subprocess.check_output(
+            [
+                "bash",
+                str(repo_root / "scripts/colbench/submit_colbench_vapo_4gpu_rjob.sh"),
+                "--arm",
+                "3user_ensemble",
+                "--post-eval-archive-mode",
+                mode,
+                "--dry-run",
+            ],
+            text=True,
+        )
+        assert f"archive_mode={mode}" in out_vapo
+
+        out_tau2 = subprocess.check_output(
+            [
+                "bash",
+                str(repo_root / "scripts/tau2/submit_tau2_vapo_6gpu_rjob.sh"),
+                "--domain",
+                "retail",
+                "--post-eval-archive-mode",
+                mode,
+                "--dry-run",
+            ],
+            text=True,
+        )
+        assert f"archive_mode={mode}" in out_tau2
+
+    bad = subprocess.run(
+        [
+            "bash",
+            str(repo_root / "scripts/colbench/submit_colbench_vapo_4gpu_rjob.sh"),
+            "--arm",
+            "3user_ensemble",
+            "--post-eval-archive-mode",
+            "bogus",
+            "--dry-run",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad.returncode != 0

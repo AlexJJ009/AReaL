@@ -52,6 +52,10 @@ while [[ $# -gt 0 ]]; do
       SUBMIT_3JOBS=1
       shift
       ;;
+    --post-eval-archive-mode)
+      POST_EVAL_ARCHIVE_MODE="$2"
+      shift 2
+      ;;
     *)
       echo "Usage: $0 [--arm all|custom|gigpo_3user_groupmixed|grpo_3user_groupmixed|grpo_3user_promptfixed|grpo_1user_27b|3user_whiten_w20|warmup_blind|uacritic_3arms|uacritic_turn_2arms|uacritic_userwhiten_2arms|1user_whiten|uacritic_userseq128|uacritic_emalen|uacritic_bal|uacritic_turn_mean|uacritic_turn_sqrt|uacritic_userwhiten_bal|uacritic_userwhiten_turn_mean|uacritic_userwhiten_turn_sqrt|3user_whiten|warmup|*_nowarm] [--submit-3jobs] [--dry-run|--submit]" >&2
       exit 2
@@ -128,6 +132,14 @@ CHECKPOINT_KEEP="${CHECKPOINT_KEEP:-2}"
 ONLINE_EVAL_ENABLED="${ONLINE_EVAL_ENABLED:-0}"
 POST_TRAIN_EVAL_PRUNE="${POST_TRAIN_EVAL_PRUNE:-1}"
 POST_TRAIN_UNSEEN_EVAL="${POST_TRAIN_UNSEEN_EVAL:-1}"
+POST_EVAL_ARCHIVE_MODE="${POST_EVAL_ARCHIVE_MODE:-move}"
+case "${POST_EVAL_ARCHIVE_MODE}" in
+  move|copy_only|none) ;;
+  *)
+    echo "ERROR: --post-eval-archive-mode must be move|copy_only|none (got ${POST_EVAL_ARCHIVE_MODE})" >&2
+    exit 2
+    ;;
+esac
 POST_TRAIN_UNSEEN_POOL="${POST_TRAIN_UNSEEN_POOL:-auto}"
 EVAL_BEST_METRIC="${EVAL_BEST_METRIC:-auto}"
 PER_GPU_EVAL_CONCURRENCY="${PER_GPU_EVAL_CONCURRENCY:-160}"
@@ -652,6 +664,10 @@ eval_and_prune_arm() {
   if [[ "$REQUIRE_ANSWER_FORMAT" -eq 1 ]]; then
     eval_fmt_args=(--require-answer-format)
   fi
+  local -a stage1_finalize_args=()
+  if [[ "$POST_EVAL_ARCHIVE_MODE" != "none" ]]; then
+    stage1_finalize_args=(--finalize-staging)
+  fi
   local eval_rc=0
   \$REPO/.venv/bin/python -u \$REPO/scripts/colbench/eval_colbench_arm_ckpts_4gpu.py \
     --run-root "\${arm_root}" \
@@ -662,7 +678,7 @@ eval_and_prune_arm() {
     \${arm_seen_args[@]+"\${arm_seen_args[@]}"} \
     \${eval_fmt_args[@]+"\${eval_fmt_args[@]}"} \
     --prune-non-best-latest \
-    --finalize-staging \
+    \${stage1_finalize_args[@]+"\${stage1_finalize_args[@]}"} \
     --prune-recover \
     2>&1 | tee -a "\${arm_root}/launch/post_train_eval_3gpu.log" || eval_rc=\$?
   stop_seen_users
@@ -674,6 +690,7 @@ eval_and_prune_arm() {
       --policy-urls "http://127.0.0.1:30091" \
       --user-pool "\${arm_unseen_pool}" \
       --per-gpu-concurrency "$STAGE2_EVAL_CONCURRENCY" \
+      --archive-mode "$POST_EVAL_ARCHIVE_MODE" \
       \${eval_fmt_args[@]+"\${eval_fmt_args[@]}"} \
       2>&1 | tee -a "\${arm_root}/launch/post_train_unseen_eval.log" || eval_rc=\$?
   fi

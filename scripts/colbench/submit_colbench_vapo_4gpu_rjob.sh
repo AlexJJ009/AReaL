@@ -54,6 +54,7 @@ Options:
   --node-tag <tag>              Host tag (`auto`, `0111`, `1745`, or `node/gpu-lg-cmc-h-h200-...`) [default: auto]
   --job-name <name>             Optional explicit RJob name prefix
   --post-unseen-eval <0|1>      Run Stage-2 unseen eval after Stage-1 prune [default: 1]
+  --post-eval-archive-mode <m>  Post-eval GDrive archive mode (`move`|`copy_only`|`none`) [default: move]
   --dry-run                     Validate config + render RJob command without submitting (default)
   --submit                      Submit non-privileged 4-GPU RJob to cluster
 EOF
@@ -82,6 +83,7 @@ NODE_TAG="${NODE_TAG:-}"
 JOB_NAME="${JOB_NAME:-}"
 POST_TRAIN_EVAL_PRUNE="${POST_TRAIN_EVAL_PRUNE:-1}"
 POST_TRAIN_UNSEEN_EVAL="${POST_TRAIN_UNSEEN_EVAL:-1}"
+POST_EVAL_ARCHIVE_MODE="${POST_EVAL_ARCHIVE_MODE:-move}"
 PER_GPU_EVAL_CONCURRENCY="${PER_GPU_EVAL_CONCURRENCY:-160}"
 STAGE2_EVAL_CONCURRENCY="${STAGE2_EVAL_CONCURRENCY:-192}"
 MIN_FREE_GIB="${MIN_FREE_GIB:-45}"
@@ -185,6 +187,10 @@ while [[ $# -gt 0 ]]; do
       POST_TRAIN_UNSEEN_EVAL="$2"
       shift 2
       ;;
+    --post-eval-archive-mode)
+      POST_EVAL_ARCHIVE_MODE="$2"
+      shift 2
+      ;;
     *)
       echo "ERROR: Unknown argument '$1'" >&2
       usage >&2
@@ -198,6 +204,13 @@ if [[ -z "${TARGET_ARM}" ]]; then
   usage >&2
   exit 2
 fi
+case "${POST_EVAL_ARCHIVE_MODE}" in
+  move|copy_only|none) ;;
+  *)
+    echo "ERROR: --post-eval-archive-mode must be move|copy_only|none (got ${POST_EVAL_ARCHIVE_MODE})" >&2
+    exit 2
+    ;;
+esac
 
 case "${TARGET_ARM}" in
   3user_ensemble|3user-ensemble|vapo_3user|vapo-3user)
@@ -397,7 +410,7 @@ echo "  arm             : ${CANON_ARM} (users=${USERS_MODE})"
 echo "  stage_a_warmup  : ${WARMUP_DIR} (steps=${WARMUP_STEPS}, warmup_seed=${WARMUP_SEED}, ${WARMUP_CRITIC_INPUT} critic${REUSE_ONLY:+, reuse-only})"
 echo "  stage_b_vapo    : ${TARGET_DIR} (epochs=${TRAIN_EPOCHS}, steps=${TRAIN_STEPS}, main_seed=${MAIN_SEED}, ckpt_every=${CHECKPOINT_EVERY}, fmt_gate=${REQUIRE_ANSWER_FORMAT})"
 echo "  stage_1_seen    : best_metric=${BEST_METRIC} -> prune to best+latest"
-echo "  stage_2_unseen  : pool=${UNSEEN_POOL} (enabled=${POST_TRAIN_UNSEEN_EVAL})"
+echo "  stage_2_unseen  : pool=${UNSEEN_POOL} (enabled=${POST_TRAIN_UNSEEN_EVAL}, archive_mode=${POST_EVAL_ARCHIVE_MODE})"
 echo "  rjob_spec       : job=${JOB_NAME} gpu=${NUM_GPUS} priority=${PRIORITY} privileged=${PRIVILEGED} node_tag=${NODE_TAG:-<any>}"
 
 POD_CMD=$(cat <<EOF
@@ -608,6 +621,10 @@ eval_and_prune_vapo_arm() {
   if [[ "$REQUIRE_ANSWER_FORMAT" -eq 1 ]]; then
     eval_fmt_args=(--require-answer-format)
   fi
+  local -a stage1_finalize_args=()
+  if [[ "$POST_EVAL_ARCHIVE_MODE" != "none" ]]; then
+    stage1_finalize_args=(--finalize-staging)
+  fi
   local eval_rc=0
   \$REPO/.venv/bin/python -u \$REPO/scripts/colbench/eval_colbench_arm_ckpts_4gpu.py \
     --run-root "\${arm_root}" \
@@ -618,7 +635,7 @@ eval_and_prune_vapo_arm() {
     \${arm_seen_args[@]+"\${arm_seen_args[@]}"} \
     \${eval_fmt_args[@]+"\${eval_fmt_args[@]}"} \
     --prune-non-best-latest \
-    --finalize-staging \
+    \${stage1_finalize_args[@]+"\${stage1_finalize_args[@]}"} \
     --prune-recover \
     2>&1 | tee -a "\${arm_root}/launch/post_train_eval_3gpu.log" || eval_rc=\$?
   stop_seen_users
@@ -630,6 +647,7 @@ eval_and_prune_vapo_arm() {
       --policy-urls "http://127.0.0.1:30091" \
       --user-pool "\${arm_unseen_pool}" \
       --per-gpu-concurrency "$STAGE2_EVAL_CONCURRENCY" \
+      --archive-mode "$POST_EVAL_ARCHIVE_MODE" \
       \${eval_fmt_args[@]+"\${eval_fmt_args[@]}"} \
       2>&1 | tee -a "\${arm_root}/launch/post_train_unseen_eval.log" || eval_rc=\$?
   fi

@@ -20,11 +20,11 @@
 #      `best` + `latest` ready for immediate evaluation.
 #
 # Usage:
-#   checkpoint_stage_sweeper.sh <sweep-once|finalize> <run_root>
+#   checkpoint_stage_sweeper.sh <sweep-once|finalize|finalize-move> <run_root>
 set -euo pipefail
 
 if [[ $# -lt 2 ]]; then
-  echo "Usage: $0 <sweep-once|finalize> <run_root>" >&2
+  echo "Usage: $0 <sweep-once|finalize|finalize-move> <run_root>" >&2
   exit 2
 fi
 
@@ -32,9 +32,9 @@ ACTION="$1"
 RUN_ROOT="$2"
 
 case "${ACTION}" in
-  sweep-once|finalize) ;;
+  sweep-once|finalize|finalize-move) ;;
   *)
-    echo "Unknown action: ${ACTION} (expected sweep-once or finalize)" >&2
+    echo "Unknown action: ${ACTION} (expected sweep-once, finalize, or finalize-move)" >&2
     exit 2
     ;;
 esac
@@ -182,6 +182,13 @@ def write_manifest(manifest_path: Path, payload: dict) -> None:
     tmp.replace(manifest_path)
 
 
+if action == "finalize-move" and arm_name.startswith(("warmup-", "mixed-warmup-")):
+    print(
+        f"[stage-sweeper] SKIP finalize-move for warmup arm: {study_name}/{arm_name}",
+        flush=True,
+    )
+    sys.exit(0)
+
 for engine_dir in sorted(ckpt_base.rglob("*")):
     if not engine_dir.is_dir() or engine_dir.name not in ("default", "critic"):
         continue
@@ -203,64 +210,67 @@ for engine_dir in sorted(ckpt_base.rglob("*")):
         entries.append((gs, child))
     entries.sort(key=lambda x: x[0])
 
-    keep_names: set[str] = set()
-    if role_keep <= 0:
-        keep_names = set()
-    elif len(entries) <= role_keep:
-        keep_names = {p.name for _, p in entries}
-    else:
-        present_names = {p.name for _, p in entries}
-        if best_name and best_name in present_names and role_keep >= 2:
-            keep_names.add(best_name)
-        for _, p in reversed(entries):
-            if len(keep_names) >= role_keep:
-                break
-            keep_names.add(p.name)
+    if action in ("sweep-once", "finalize"):
+        keep_names: set[str] = set()
+        if role_keep <= 0:
+            keep_names = set()
+        elif len(entries) <= role_keep:
+            keep_names = {p.name for _, p in entries}
+        else:
+            present_names = {p.name for _, p in entries}
+            if best_name and best_name in present_names and role_keep >= 2:
+                keep_names.add(best_name)
+            for _, p in reversed(entries):
+                if len(keep_names) >= role_keep:
+                    break
+                keep_names.add(p.name)
 
-    for gs, cdir in entries:
-        cname = cdir.name
-        if cname in keep_names:
-            continue
-        if role_eval_gate and cname not in completed_by_name:
-            # Wait until evaluation completes for this checkpoint step.
-            continue
+        for gs, cdir in entries:
+            cname = cdir.name
+            if cname in keep_names:
+                continue
+            if role_eval_gate and cname not in completed_by_name:
+                # Wait until evaluation completes for this checkpoint step.
+                continue
 
-        rel_path = rel_to_runs_root(cdir)
-        staged_dir = staging_root / rel_path
-        ready_manifest = staging_root / f"{rel_path}.READY.json"
-        staged_dir.parent.mkdir(parents=True, exist_ok=True)
-        if staged_dir.exists():
-            # Avoid collision if a stale staged folder already exists.
-            continue
-        os.replace(cdir, staged_dir)
-        rec = completed_by_name.get(cname) or {}
-        write_manifest(
-            ready_manifest,
-            {
-                "mode": "move",
-                "study": study_name,
-                "arm": arm_name,
-                "engine": engine_role,
-                "checkpoint_name": cname,
-                "global_step": gs,
-                "step_num": gs + 1,
-                "is_best": bool(best_name and cname == best_name),
-                "rel_path": rel_path,
-                "orig_path": str(cdir),
-                "staged_path": str(staged_dir),
-                "run_root": str(run_root),
-                "metrics": rec.get("metrics") or {},
-                "staged_at_utc": datetime.now(timezone.utc).isoformat(),
-            },
-        )
-        print(
-            f"[stage-sweeper] STAGED ({engine_role}): {cname} -> {staged_dir}",
-            flush=True,
-        )
+            rel_path = rel_to_runs_root(cdir)
+            staged_dir = staging_root / rel_path
+            ready_manifest = staging_root / f"{rel_path}.READY.json"
+            staged_dir.parent.mkdir(parents=True, exist_ok=True)
+            if staged_dir.exists():
+                # Avoid collision if a stale staged folder already exists.
+                continue
+            os.replace(cdir, staged_dir)
+            rec = completed_by_name.get(cname) or {}
+            write_manifest(
+                ready_manifest,
+                {
+                    "mode": "move",
+                    "study": study_name,
+                    "arm": arm_name,
+                    "engine": engine_role,
+                    "checkpoint_name": cname,
+                    "global_step": gs,
+                    "step_num": gs + 1,
+                    "is_best": bool(best_name and cname == best_name),
+                    "rel_path": rel_path,
+                    "orig_path": str(cdir),
+                    "staged_path": str(staged_dir),
+                    "run_root": str(run_root),
+                    "metrics": rec.get("metrics") or {},
+                    "staged_at_utc": datetime.now(timezone.utc).isoformat(),
+                },
+            )
+            print(
+                f"[stage-sweeper] STAGED ({engine_role}): {cname} -> {staged_dir}",
+                flush=True,
+            )
 
-    if action == "finalize":
-        # Re-scan retained in-place best/latest checkpoints and queue non-destructive
-        # COPY_ONLY backups so Google Drive also stores best & latest.
+    if action in ("finalize", "finalize-move"):
+        # Re-scan retained in-place checkpoints:
+        # - `finalize`: queue non-destructive COPY_ONLY backups (retained on GPFS).
+        # - `finalize-move`: queue race-free MOVE_INPLACE archive (daemon verifies
+        #   on Google Drive and deletes GPFS copy after all evaluations finish).
         retained: list[tuple[int, Path]] = []
         for child in engine_dir.iterdir():
             if not child.is_dir():
@@ -270,20 +280,30 @@ for engine_dir in sorted(ckpt_base.rglob("*")):
                 retained.append((gs, child))
         retained.sort(key=lambda x: x[0])
         latest_name = retained[-1][1].name if retained else ""
+        is_move = action == "finalize-move"
         for gs, cdir in retained:
             cname = cdir.name
-            if role_eval_gate and cname not in completed_by_name:
+            if not is_move and role_eval_gate and cname not in completed_by_name:
                 continue
             synced_marker = engine_dir / f".SYNCED_GDRIVE_{cname}.txt"
             rel_path = rel_to_runs_root(cdir)
-            copy_manifest = staging_root / f"{rel_path}.COPY_ONLY.json"
-            if synced_marker.is_file() or copy_manifest.is_file():
-                continue
+            if is_move:
+                manifest = staging_root / f"{rel_path}.MOVE_INPLACE.json"
+                if manifest.is_file():
+                    continue
+                mode_str = "move_inplace"
+                tag_str = "MOVE_INPLACE"
+            else:
+                manifest = staging_root / f"{rel_path}.COPY_ONLY.json"
+                if synced_marker.is_file() or manifest.is_file():
+                    continue
+                mode_str = "copy_only"
+                tag_str = "COPY_ONLY"
             rec = completed_by_name.get(cname) or {}
             write_manifest(
-                copy_manifest,
+                manifest,
                 {
-                    "mode": "copy_only",
+                    "mode": mode_str,
                     "study": study_name,
                     "arm": arm_name,
                     "engine": engine_role,
@@ -301,7 +321,7 @@ for engine_dir in sorted(ckpt_base.rglob("*")):
                 },
             )
             print(
-                f"[stage-sweeper] QUEUED COPY_ONLY ({engine_role}): {cname}",
+                f"[stage-sweeper] QUEUED {tag_str} ({engine_role}): {cname}",
                 flush=True,
             )
 PY

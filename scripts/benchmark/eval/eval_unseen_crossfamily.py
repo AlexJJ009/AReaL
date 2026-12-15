@@ -2133,6 +2133,12 @@ def main() -> None:
         default=None,
         help="Optional JSON path (plus sibling .md) to record self-contained run summary.",
     )
+    ap.add_argument(
+        "--archive-mode",
+        choices=("move", "copy_only", "none"),
+        default=os.environ.get("POST_EVAL_ARCHIVE_MODE", "move"),
+        help="Post-eval Google Drive archive mode when --arm-run-root and --summary-json complete (default: move).",
+    )
     ap.add_argument("--skip-tau2", action="store_true")
     ap.add_argument("--skip-nb", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
@@ -2879,6 +2885,45 @@ def main() -> None:
 
         sp = sync_summary()
         ev.log(f"ALL DONE. Summary written to {sp}")
+        if (
+            not args.dry_run
+            and args.arm_run_root is not None
+            and args.summary_json is not None
+            and not args.skip_tau2
+            and args.archive_mode != "none"
+        ):
+            arm_root = args.arm_run_root.resolve()
+            if arm_root.name.startswith(("warmup-", "mixed-warmup-")):
+                ev.log(
+                    f"[Archive] SKIP post-eval archive for warmup arm: {arm_root.name}"
+                )
+            else:
+                try:
+                    summary_payload = json.loads(
+                        args.summary_json.read_text(encoding="utf-8")
+                    )
+                except Exception as exc:
+                    summary_payload = {}
+                    ev.log(f"[Archive] WARN failed reading {args.summary_json}: {exc}")
+                if summary_payload.get("complete") is True:
+                    sweeper = REPO / "scripts/ailab/checkpoint_stage_sweeper.sh"
+                    action = (
+                        "finalize-move" if args.archive_mode == "move" else "finalize"
+                    )
+                    if sweeper.is_file():
+                        res = subprocess.run(
+                            ["bash", str(sweeper), action, str(arm_root)],
+                            env={**os.environ, "REQUIRE_EVAL_EVIDENCE": "0"},
+                            check=False,
+                        )
+                        if res.returncode == 0:
+                            ev.log(
+                                f"[Archive] Queued post-eval archive ({args.archive_mode} -> {action}) for {arm_root}"
+                            )
+                        else:
+                            ev.log(
+                                f"[Archive] WARN sweeper {action} exited rc={res.returncode} for {arm_root}"
+                            )
     finally:
         if judge_proxy is not None:
             judge_proxy.stop()

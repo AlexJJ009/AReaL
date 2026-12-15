@@ -48,6 +48,7 @@ Options:
   --judge-url <url>              External Judge base URL [default: http://100.96.66.174:23010/v1]
   --priority <int>               Volcano RJob priority [default: 2]
   --node-tag <tag>               Host tag (`0111`, `1745`, or `node/gpu-lg-cmc-h-h200-...`) [default: empty]
+  --post-eval-archive-mode <m>   Post-eval GDrive archive mode (`move`|`copy_only`|`none`) [default: move]
   --job-name <name>              Optional explicit RJob name prefix
   --dry-run                      Validate CLI + render RJob command without submitting (default)
   --submit                       Submit non-privileged 6-GPU RJob to cluster
@@ -63,6 +64,7 @@ MAIN_SEED="${MAIN_SEED:-42}"
 CHECKPOINT_EVERY="${CHECKPOINT_EVERY:-20}"
 POST_TRAIN_EVAL="${POST_TRAIN_EVAL:-1}"
 UNSEEN_EVAL="${UNSEEN_EVAL:-1}"
+POST_EVAL_ARCHIVE_MODE="${POST_EVAL_ARCHIVE_MODE:-move}"
 RUN_NB="${RUN_NB:-0}"
 JUDGE_MODE="${JUDGE_MODE:-external}"
 JUDGE_URL="${JUDGE_URL:-http://100.96.66.174:23010/v1}"
@@ -100,6 +102,7 @@ while [[ $# -gt 0 ]]; do
     --judge-path) JUDGE_PATH="$2"; shift 2 ;;
     --priority) PRIORITY="$2"; shift 2 ;;
     --node-tag) NODE_TAG="$2"; shift 2 ;;
+    --post-eval-archive-mode) POST_EVAL_ARCHIVE_MODE="$2"; shift 2 ;;
     --job-name) JOB_NAME="$2"; shift 2 ;;
     *) echo "ERROR: Unknown option '$1'" >&2; usage >&2; exit 2 ;;
   esac
@@ -153,6 +156,10 @@ case "${RUN_NB}" in
   0|1) ;;
   *) echo "ERROR: --run-nb must be 0|1 (got ${RUN_NB})" >&2; exit 2 ;;
 esac
+case "${POST_EVAL_ARCHIVE_MODE}" in
+  move|copy_only|none) ;;
+  *) echo "ERROR: --post-eval-archive-mode must be move|copy_only|none (got ${POST_EVAL_ARCHIVE_MODE})" >&2; exit 2 ;;
+esac
 case "${JUDGE_MODE}" in
   external|local-fp8|local-8b) ;;
   *) echo "ERROR: --judge-mode must be external|local-fp8|local-8b (got ${JUDGE_MODE})" >&2; exit 2 ;;
@@ -200,7 +207,7 @@ echo "  domain / arm    : ${DOMAIN} / ${CANON_ARM} (3 Seen Qwen users stratified
 echo "  stage_a_warmup  : ${WARMUP_DIR} (steps=${WARMUP_STEPS}, warmup_seed=${WARMUP_SEED}, bias_init=${WARMUP_BIAS_INIT}, blind critic)"
 echo "  stage_b_vapo    : ${TARGET_DIR} (epochs=${MAIN_EPOCHS}, steps=${TOTAL_MAIN_STEPS}, main_seed=${MAIN_SEED}, ckpt_every=${CHECKPOINT_EVERY})"
 echo "  phase_2_seen3   : enabled=${POST_TRAIN_EVAL} (judge_mode=${JUDGE_MODE}, url=${JUDGE_URL}) -> prune best+latest"
-echo "  phase_3_unseen4 : enabled=${UNSEEN_EVAL} (run_nb=${RUN_NB})"
+echo "  phase_3_unseen4 : enabled=${UNSEEN_EVAL} (run_nb=${RUN_NB}, archive_mode=${POST_EVAL_ARCHIVE_MODE})"
 echo "  rjob_spec       : job=${JOB_NAME} gpu=${NUM_GPUS} priority=${PRIORITY} privileged=${PRIVILEGED} node_tag=${NODE_TAG:-<any>}"
 
 POD_CMD=$(cat <<EOF
@@ -326,13 +333,17 @@ echo "=== [Phase 2/3] Evaluating ALL saved checkpoints of ${TARGET_DIR} on Seen-
   2>&1 | tee -a "\$RUN_ROOT/launch/post_train_seen_tau2.log"
 
 echo "=== [Phase 2/3] Selecting Seen-3 best + latest, pruning intermediate ckpts, finalizing Drive staging ==="
+STAGE1_FINALIZE_ARGS=()
+if [[ "${POST_EVAL_ARCHIVE_MODE}" != "none" ]]; then
+  STAGE1_FINALIZE_ARGS=(--finalize-staging)
+fi
 SELECTED_CKPTS="\$(
   \$REPO/.venv/bin/python -u \$REPO/scripts/eval/prune_tau2_ckpts_best_latest.py \
     --run-root "\$RUN_ROOT" \
     --tau2-out "$SEEN_OUT/tau2" \
     --prune-non-best-latest \
     --prune-recover \
-    --finalize-staging \
+    \${STAGE1_FINALIZE_ARGS[@]+"\${STAGE1_FINALIZE_ARGS[@]}"} \
     --print-selected-ckpts
 )"
 echo "=== Selected best+latest checkpoints: \$SELECTED_CKPTS ==="
@@ -364,6 +375,7 @@ if [[ "${UNSEEN_EVAL}" -eq 1 ]]; then
     --user-max-tokens-map "glm-4.7-flash:512" \
     --user-out-roots "ministral-3-3b=$BATCH1_OUT,gemma-4-e4b=$BATCH1_OUT,gemma-4-12b=$EXTRA3_OUT,glm-4.7-flash=$GLM_OUT" \
     --summary-json "\$RUN_ROOT/unseen_eval_summary.json" \
+    --archive-mode "${POST_EVAL_ARCHIVE_MODE}" \
     --gpus "\$EVAL_6_GPUS" \
     "\${EVAL_JUDGE_ARGS[@]}" \
     "\${UNSEEN_NB_ARGS[@]}" \
