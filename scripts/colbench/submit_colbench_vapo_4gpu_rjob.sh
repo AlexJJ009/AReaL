@@ -39,6 +39,7 @@ Options:
   --arm <name>                  VAPO arm: 3user_ensemble (VAPO + Ensemble Users) or 1user_27b (VAPO + Single User)
   --critic-input <name>         blind (default) or memory_scenario (3 users, format gate)
   --actor-gae-lambda 1.0        Three-user fmt main-training ablation. Reuse a completed warmup.
+  --no-adv-center               Skip actor advantage centering only. Requires a completed blind three-user fmt warmup.
   --warmup-steps <int>          Stage-A Value-Pretraining steps [default: 30]
   --warmup-seed <int>           Stage-A randomized task shuffle seed [default: 10042] (must != --seed)
   --seed <int>                  Stage-B main RL task seed [default: 42]
@@ -59,6 +60,7 @@ DO_SUBMIT=0
 TARGET_ARM=""
 VAPO_CRITIC_INPUT="${VAPO_CRITIC_INPUT:-blind}"
 LAMBDA_TAG=""
+NO_CENTER_TAG=""
 VAPO_MAIN_ARGS=()
 WARMUP_STEPS="${WARMUP_STEPS:-30}"
 WARMUP_SEED="${WARMUP_SEED:-10042}"
@@ -98,6 +100,10 @@ while [[ $# -gt 0 ]]; do
     --critic-input)
       VAPO_CRITIC_INPUT="$2"
       shift 2
+      ;;
+    --no-adv-center)
+      NO_CENTER_TAG="-nocenter"
+      shift
       ;;
     --actor-gae-lambda)
       if [[ "${2:-}" != 1.0 ]]; then
@@ -217,7 +223,15 @@ if [[ -n "${LAMBDA_TAG}" && ( "${CANON_ARM}" != 3user_ensemble || "${REQUIRE_ANS
   echo "ERROR: --actor-gae-lambda 1.0 requires --arm 3user_ensemble --require-answer-format 1" >&2
   exit 2
 fi
+if [[ -n "${NO_CENTER_TAG}" ]]; then
+  if [[ -n "${LAMBDA_TAG}" || "${CANON_ARM}" != 3user_ensemble || "${VAPO_CRITIC_INPUT}" != blind || "${REQUIRE_ANSWER_FORMAT}" != 1 ]]; then
+    echo "ERROR: --no-adv-center requires formal 3user_ensemble with blind critic, format gate and no --actor-gae-lambda override" >&2
+    exit 2
+  fi
+  VAPO_MAIN_ARGS=(--no-adv-center)
+fi
 
+MAIN_TAG="${LAMBDA_TAG}${NO_CENTER_TAG}"
 CRITIC_TAG=""
 case "${VAPO_CRITIC_INPUT}" in
   blind) ;;
@@ -256,7 +270,7 @@ ARM_VAPO_1USER="colbench-vapo-1user-27b-w${WARMUP_STEPS}${SUFFIX_TAG}"
 
 if [[ "${CANON_ARM}" == "3user_ensemble" ]]; then
   WARMUP_DIR="${WARMUP_3USER_ARM}"
-  TARGET_DIR="${ARM_VAPO_3USER}${LAMBDA_TAG}"
+  TARGET_DIR="${ARM_VAPO_3USER}${MAIN_TAG}"
 else
   WARMUP_DIR="${WARMUP_1USER_ARM}"
   TARGET_DIR="${ARM_VAPO_1USER}"
@@ -272,19 +286,24 @@ fi
 BETWEEN_ARM_MIN_FREE_GIB="${BETWEEN_ARM_MIN_FREE_GIB:-${AUTO_BETWEEN_GIB}}"
 GPFS_WAIT_MAX_SEC="${GPFS_WAIT_MAX_SEC:-14400}"
 
-if [[ -n "${LAMBDA_TAG}" ]]; then
+if [[ -n "${MAIN_TAG}" ]]; then
   DEFAULT_JOB_BASE="${DEFAULT_JOB_BASE/-3user-/-3u-}"
 fi
 DEFAULT_JOB_NAME="${DEFAULT_JOB_BASE%-4gpu}${LAMBDA_TAG}-w${WARMUP_STEPS}${SUFFIX_TAG}-4gpu"
 DEFAULT_JOB_NAME="${DEFAULT_JOB_NAME:0:46}"
 DEFAULT_JOB_NAME="${DEFAULT_JOB_NAME%-}"
 JOB_NAME="${JOB_NAME:-${DEFAULT_JOB_NAME}}"
+if [[ -n "${NO_CENTER_TAG}" ]]; then
+  JOB_NAME="${JOB_NAME%-nocenter}"
+  JOB_NAME="${JOB_NAME:0:46-${#NO_CENTER_TAG}}"
+  JOB_NAME="${JOB_NAME%-}${NO_CENTER_TAG}"
+fi
 
 # Optional host-side Python `--check-config` (OFF by default so RJob submission on the
 # 3-core/6GiB shared AiLab dev host stays pure-Bash <0.1s without importing PyTorch/Arrow
 # over GPFS; `POD_CMD` always runs `--check-config` on the 32-core GPU worker at pod start).
 if [[ "${CHECK_CONFIG_ON_SUBMIT:-0}" == "1" ]]; then
-  if [[ -z "${LAMBDA_TAG}" ]]; then
+  if [[ -z "${MAIN_TAG}" ]]; then
     WARMUP_STEPS="${WARMUP_STEPS}" WARMUP_SEED="${WARMUP_SEED}" MAIN_SEED="${MAIN_SEED}" \
     TRAIN_STEPS="${TRAIN_STEPS}" TRAIN_EPOCHS="${TRAIN_EPOCHS}" CHECKPOINT_EVERY="${CHECKPOINT_EVERY}" \
     REQUIRE_ANSWER_FORMAT="${REQUIRE_ANSWER_FORMAT}" REWARD_MODE="${REWARD_MODE}" ONLINE_EVAL_ENABLED=0 \
@@ -299,7 +318,7 @@ fi
 
 echo "=== [ColBench VAPO 4-GPU Plan] ==="
 echo "  arm             : ${CANON_ARM} (users=${USERS_MODE})"
-echo "  stage_a_warmup  : ${WARMUP_DIR} (steps=${WARMUP_STEPS}, warmup_seed=${WARMUP_SEED}, ${VAPO_CRITIC_INPUT} critic${LAMBDA_TAG:+, reuse-only})"
+echo "  stage_a_warmup  : ${WARMUP_DIR} (steps=${WARMUP_STEPS}, warmup_seed=${WARMUP_SEED}, ${VAPO_CRITIC_INPUT} critic${MAIN_TAG:+, reuse-only})"
 echo "  stage_b_vapo    : ${TARGET_DIR} (epochs=${TRAIN_EPOCHS}, steps=${TRAIN_STEPS}, main_seed=${MAIN_SEED}, ckpt_every=${CHECKPOINT_EVERY}, fmt_gate=${REQUIRE_ANSWER_FORMAT})"
 echo "  stage_1_seen    : best_metric=${BEST_METRIC} -> prune to best+latest"
 echo "  stage_2_unseen  : pool=${UNSEEN_POOL} (enabled=${POST_TRAIN_UNSEEN_EVAL})"
@@ -569,12 +588,12 @@ VAPO_MAIN_ARGS=(${VAPO_MAIN_ARGS[*]})
 (
   flock -n 9 || { echo "ERROR: Lock held for $TARGET_DIR" >&2; exit 1; }
   echo "=== [Precheck] Verifying Stage-A and Stage-B VAPO configs inside GPU pod ==="
-  if [[ -z "${LAMBDA_TAG}" ]]; then
+  if [[ -z "${MAIN_TAG}" ]]; then
     env "\${VAPO_ENV[@]}" bash "\$REPO/scripts/colbench/run_colbench_vapo.sh" "$WARMUP_PRESET" formal --check-config >/dev/null
   fi
   env "\${VAPO_ENV[@]}" bash "\$REPO/scripts/colbench/run_colbench_vapo.sh" "$MAIN_PRESET" formal --check-config "\${VAPO_MAIN_ARGS[@]}" >/dev/null
 
-  if [[ -n "${LAMBDA_TAG}" ]]; then
+  if [[ -n "${MAIN_TAG}" ]]; then
     echo "=== Reusing completed Stage-A VAPO Value-Pretraining ($WARMUP_DIR globalstep${WARMUP_FINAL_GLOBALSTEP}) ==="
   elif find "\$STUDY_ROOT/$WARMUP_DIR/checkpoints" -type d -path "*/critic/*globalstep${WARMUP_FINAL_GLOBALSTEP}" 2>/dev/null | grep -q .; then
     if [[ "$VAPO_CRITIC_INPUT" == memory_scenario && ! -s "\$STUDY_ROOT/$WARMUP_DIR/user_memory_state.json" ]]; then

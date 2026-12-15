@@ -32,6 +32,7 @@ Presets:
   1user_27b          Stage B: 160-step VAPO + Single User (MAIN_SEED=42, initialized from warmup_1user_27b Critic)
 
   --actor-gae-lambda 1.0  Formal three-user fmt main-training ablation. Requires a completed warmup.
+  --no-adv-center         Skip actor advantage centering only. Requires a completed blind three-user fmt warmup.
 
 Key environment toggles:
   COLBENCH_PPO_ARTIFACT_ROOT   [default: /root/phai-data/lgx/ppo-runs]
@@ -93,9 +94,14 @@ fi
 
 IS_CHECK_CONFIG=0
 LAMBDA_TAG=""
+NO_CENTER_TAG=""
 PASSTHROUGH=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --no-adv-center)
+      NO_CENTER_TAG="-nocenter"
+      shift
+      ;;
     --actor-gae-lambda)
       if [[ "${2:-}" != 1.0 ]]; then
         echo "ERROR: --actor-gae-lambda accepts 1.0" >&2
@@ -158,8 +164,15 @@ if [[ -n "${LAMBDA_TAG}" && ( "${PRESET}" != 3user_ensemble || "${MODE}" != form
   echo "ERROR: --actor-gae-lambda 1.0 requires formal 3user_ensemble with REQUIRE_ANSWER_FORMAT=1" >&2
   exit 2
 fi
-SUFFIX_TAG="${FMT_TAG}${STEP_TAG}"
 VAPO_CRITIC_INPUT="${VAPO_CRITIC_INPUT:-blind}"
+if [[ -n "${NO_CENTER_TAG}" ]]; then
+  if [[ -n "${LAMBDA_TAG}" || "${PRESET}" != 3user_ensemble || "${MODE}" != formal || "${VAPO_CRITIC_INPUT}" != blind || "${REQUIRE_ANSWER_FORMAT}" != 1 ]]; then
+    echo "ERROR: --no-adv-center requires formal 3user_ensemble with blind critic, format gate and no --actor-gae-lambda override" >&2
+    exit 2
+  fi
+fi
+MAIN_TAG="${LAMBDA_TAG}${NO_CENTER_TAG}"
+SUFFIX_TAG="${FMT_TAG}${STEP_TAG}"
 CRITIC_TAG=""
 case "${VAPO_CRITIC_INPUT}" in
   blind) ;;
@@ -210,10 +223,10 @@ require_stage_a_critic_ckpt() {
   local warmup_dir="${STUDY_ROOT}/${warmup_arm_name}"
   local warmup_critic
   warmup_critic="$(resolve_latest_critic_ckpt "${warmup_dir}")"
-  if [[ -n "${LAMBDA_TAG}" ]]; then
+  if [[ -n "${MAIN_TAG}" ]]; then
     if [[ "${warmup_critic}" != *globalstep$(( WARMUP_STEPS - 1 )) || ! -s "${warmup_critic}/config.json" ||
           ( ! -s "${warmup_critic}/model.safetensors" && ! -s "${warmup_critic}/model.safetensors.index.json" ) ]]; then
-      echo "ERROR: --actor-gae-lambda 1.0 requires a completed Stage-A VAPO Critic checkpoint under ${warmup_dir}." >&2
+      echo "ERROR: ${MAIN_TAG#-} requires a completed Stage-A VAPO Critic checkpoint under ${warmup_dir}." >&2
       exit 1
     fi
   elif [[ "${IS_CHECK_CONFIG}" -eq 0 && "${MODE}" == "formal" ]]; then
@@ -224,7 +237,7 @@ require_stage_a_critic_ckpt() {
   fi
   if [[ "${VAPO_CRITIC_INPUT}" == memory_scenario ]]; then
     local memory_path="${warmup_dir}/user_memory_state.json"
-    if [[ "${IS_CHECK_CONFIG}" == 0 || -n "${LAMBDA_TAG}" ]]; then
+    if [[ "${IS_CHECK_CONFIG}" == 0 || -n "${MAIN_TAG}" ]]; then
       if [[ "${warmup_critic}" != *globalstep$(( WARMUP_STEPS - 1 )) || ! -s "${warmup_critic}/config.json" || ! -s "${memory_path}" ]]; then
         echo "ERROR: expected matching final Memory + Scenario critic and user_memory_state.json under ${warmup_dir}. Restore the pair from the same warmup before retrying." >&2
         exit 1
@@ -276,7 +289,7 @@ case "${PRESET}" in
     )
     ;;
   3user_ensemble)
-    ARM="${COLBENCH_ARM_NAME:-${ARM_VAPO_3USER}}${LAMBDA_TAG}"
+    ARM="${COLBENCH_ARM_NAME:-${ARM_VAPO_3USER}}${MAIN_TAG}"
     PRESET_OVRS=(
       "seed=${MAIN_SEED}"
       "total_train_epochs=${TRAIN_EPOCHS}"
@@ -286,6 +299,8 @@ case "${PRESET}" in
     )
     if [[ -n "${LAMBDA_TAG}" ]]; then
       PRESET_OVRS+=("+vapo_actor_lambda1=true" "actor.gae_lambda=1.0")
+    elif [[ -n "${NO_CENTER_TAG}" ]]; then
+      PRESET_OVRS+=("+actor.center_advantages=false")
     fi
     require_stage_a_critic_ckpt "${WARMUP_3USER_ARM}" "warmup_3user"
     ;;

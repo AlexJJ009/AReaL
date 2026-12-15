@@ -75,6 +75,7 @@ class ColBenchActorConfig(PPOActorConfig):
 
     per_episode_microbatching: bool = False
     user_adv_norm: bool = False
+    center_advantages: bool = True
 
 
 @dataclass
@@ -384,6 +385,8 @@ class ColBenchPPOConfig(PPOConfig):
             or self.user_grad_cosine_freq < 0
         ):
             raise ValueError("user_grad_cosine_freq must be a non-negative integer")
+        if not isinstance(self.actor.center_advantages, bool):
+            raise ValueError("actor.center_advantages must be a bool")
         if not isinstance(self.actor.user_adv_norm, bool):
             raise ValueError("actor.user_adv_norm must be a bool")
         if self.algorithm == "grpo" and self.critic is not None:

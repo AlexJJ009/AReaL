@@ -437,7 +437,12 @@ class PPOActor:
         elif self.adv_norm is not None:
             # Use the same actual trajectory group sizes as reward normalization;
             # ignored when adv_norm is batch-level.
-            advantages = self.adv_norm(advantages, loss_mask, group_sizes=group_sizes)
+            advantages = self.adv_norm(
+                advantages,
+                loss_mask,
+                group_sizes=group_sizes,
+                center=getattr(self.config, "center_advantages", True),
+            )
 
         # Reliability is an actor-only multiplier, after advantage whitening.
         # Returns and critic eligibility above must never depend on it.

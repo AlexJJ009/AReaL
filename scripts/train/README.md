@@ -27,6 +27,35 @@ primitives:
 
 ______________________________________________________________________
 
+## VAPO training and evaluation
+
+Use the existing VAPO submitters for the full run. Each launches the post-training
+evaluators by default. Use the [standalone evaluation scripts](../eval/README.md) only
+when a separate evaluation is needed.
+
+| Benchmark        | Train and evaluate                                          | Standalone evaluation                       |
+| ---------------- | ----------------------------------------------------------- | ------------------------------------------- |
+| ColBench-Backend | [4-GPU VAPO](../colbench/submit_colbench_vapo_4gpu_rjob.sh) | [ColBench](../eval/submit_colbench_eval.sh) |
+| τ² Retail        | [6-GPU VAPO](../tau2/submit_tau2_vapo_6gpu_rjob.sh)         | [τ²](../eval/submit_tau2_nb_eval.sh)        |
+
+For the ColBench three-user actor ablation, the following command previews the run and
+its output directory. Remove `--no-adv-center` to preview the baseline.
+
+```bash
+bash scripts/colbench/submit_colbench_vapo_4gpu_rjob.sh \
+  --arm 3user_ensemble --critic-input blind --require-answer-format 1 \
+  --warmup-steps 30 --train-steps 160 --checkpoint-every 20 \
+  --no-adv-center --dry-run
+```
+
+The `-nocenter` trial reuses the completed blind warmup. Its actor divides each raw
+advantage by the same masked batch sample standard deviation plus epsilon as the
+baseline. Keep `mean_level=batch` to compute that standard deviation. Setting
+`mean_level=null` would change the denominator. This comparison keeps length-adaptive
+GAE and cannot be combined with `--actor-gae-lambda 1.0`. The main run, lock, and
+evaluation outputs are separate from the baseline. For a standalone evaluation, pass the
+full trial name `colbench-vapo-3user-w30-fmt-nocenter` to `--arm`.
+
 ## Recipes (default is `--dry-run`; append `--submit` after approval)
 
 ### ColBench-Backend (`submit_colbench_train.sh`)

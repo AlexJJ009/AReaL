@@ -151,3 +151,31 @@ def test_default_none_preserves_actor_lambda_returns():
         rtol=0.0,
         atol=1.0e-6,
     )
+
+
+def test_no_center_uses_same_batch_std_and_critic_returns():
+    """Removing centering preserves the sample std and the unwhitened critic target."""
+    norm = NormConfig(
+        mean_level="batch", std_level="batch", std_unbiased=True, eps=1e-8
+    )
+    actor = _make_actor(gae_lambda=0.95, critic_gae_lambda=1.0, adv_norm=norm)
+    values = torch.tensor([[0.1, 0.2, 0.3, 0.0, 0.0]])
+    base = actor._compute_advantages(_terminal_batch(values.clone()))
+    actor.config.center_advantages = False
+    result = actor._compute_advantages(_terminal_batch(values.clone()))
+    raw = torch.tensor([0.82675, 0.765, 0.7])
+    scale = raw.std() + norm.eps
+    torch.testing.assert_close(base["advantages"][0, :3], (raw - raw.mean()) / scale)
+    torch.testing.assert_close(result["advantages"][0, :3], raw / scale)
+    assert result["advantages"][0, 3:].count_nonzero() == 0
+    torch.testing.assert_close(result["returns"], base["returns"], rtol=0, atol=0)
+
+
+def test_no_center_preserves_mask_and_differs_from_rms():
+    x = torch.tensor([[1.0, 999.0], [3.0, 0.0]])
+    mask = torch.tensor([[1.0, 0.0], [1.0, 0.0]])
+    batch = Normalization(NormConfig(eps=1e-8))
+    rms = Normalization(NormConfig(mean_level=None, eps=1e-8))
+    torch.testing.assert_close(batch(x, mask), (x - 2.0) * mask / (2.0**0.5))
+    torch.testing.assert_close(batch(x, mask, center=False), x * mask / (2.0**0.5))
+    torch.testing.assert_close(rms(x, mask), x * mask / (10.0**0.5))

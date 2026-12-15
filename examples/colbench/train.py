@@ -232,6 +232,25 @@ def validate_colbench_recipe(config: ColBenchPPOConfig) -> None:
     actor = config.actor
     critic = config.critic
 
+    if not actor.center_advantages or config.trial_name.endswith("-nocenter"):
+        if (
+            actor.center_advantages
+            or config.algorithm != "vapo"
+            or config.vapo_actor_lambda1
+            or config.critic_user_memory
+            or config.critic_user_scenario
+            or config.num_critic_only_steps != 0
+            or not econfig.require_answer_format
+            or len(econfig.user_pool or []) != 3
+            or config.experiment_mode != "formal"
+            or not config.trial_name.endswith("-nocenter")
+            or Path(config.cluster.fileroot).name != config.trial_name
+        ):
+            raise ValueError(
+                "actor.center_advantages=false requires a separate -nocenter trial "
+                "for formal three-user format-gated blind VAPO with adaptive GAE"
+            )
+
     if config.vapo_actor_lambda1 and (
         config.algorithm != "vapo"
         or config.num_critic_only_steps != 0
@@ -683,6 +702,11 @@ def colbench_config_summary(
         ),
         "reward_norm_group_size": (
             config.actor.reward_norm.group_size if config.actor.reward_norm else None
+        ),
+        "adv_norm_center": bool(
+            config.actor.center_advantages
+            and config.actor.adv_norm
+            and config.actor.adv_norm.mean_level is not None
         ),
         "adv_norm_mean_level": (
             config.actor.adv_norm.mean_level if config.actor.adv_norm else None
