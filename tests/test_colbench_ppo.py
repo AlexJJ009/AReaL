@@ -2005,9 +2005,17 @@ def test_colbench_vapo_standalone_recipe_seed_isolation_and_launchers(
 
 
 @pytest.mark.parametrize(
-    ("critic_input", "critic_tag"), [("blind", ""), ("memory_scenario", "-ms")]
+    ("critic_input", "critic_tag", "ablation"),
+    [
+        ("blind", "", "lambda1"),
+        ("memory_scenario", "-ms", "lambda1"),
+        ("blind", "", "nocenter"),
+    ],
 )
-def test_colbench_vapo_actor_lambda1_reuses_warmup(tmp_path, critic_input, critic_tag):
+def test_colbench_vapo_actor_ablation_reuses_warmup(
+    tmp_path: Path, critic_input: str, critic_tag: str, ablation: str
+) -> None:
+    """Each main-only ablation changes one actor setting and shares its control's critic."""
     import os
     import subprocess
     import sys
@@ -2018,7 +2026,7 @@ def test_colbench_vapo_actor_lambda1_reuses_warmup(tmp_path, critic_input, criti
     root = tmp_path / "colbench-user-aware-ppo"
     warmup = root / f"warmup-vapo-3user{critic_tag}-colbench-s30-fmt"
     critic = warmup / "checkpoints/test/critic/epoch0epochstep29globalstep29"
-    trial = f"colbench-vapo-3user{critic_tag}-w30-fmt-lambda1"
+    trial = f"colbench-vapo-3user{critic_tag}-w30-fmt-{ablation}"
     env = {
         **os.environ,
         "COLBENCH_PPO_ARTIFACT_ROOT": str(tmp_path),
@@ -2027,13 +2035,13 @@ def test_colbench_vapo_actor_lambda1_reuses_warmup(tmp_path, critic_input, criti
         "PYTHON_BIN": sys.executable,
     }
 
-    def check(*args, preset="3user_ensemble", **env_overrides):
+    def check(*args, preset="3user_ensemble", mode="formal", **env_overrides):
         return subprocess.run(
             [
                 "bash",
                 str(repo_root / "scripts/colbench/run_colbench_vapo.sh"),
                 preset,
-                "formal",
+                mode,
                 "--check-config",
                 *args,
             ],
@@ -2043,13 +2051,17 @@ def test_colbench_vapo_actor_lambda1_reuses_warmup(tmp_path, critic_input, criti
             text=True,
         )
 
-    option = ("--actor-gae-lambda", "1.0")
+    option = (
+        ("--actor-gae-lambda", "1.0") if ablation == "lambda1" else ("--no-adv-center",)
+    )
     missing = check(*option)
     assert missing.returncode and "completed Stage-A VAPO" in missing.stderr
     assert not warmup.exists()
 
     critic.mkdir(parents=True)
     (critic / "config.json").write_text("{}")
+    incomplete = check(*option)
+    assert incomplete.returncode and "completed Stage-A VAPO" in incomplete.stderr
     (critic / "model.safetensors").write_text("test")
     if critic_tag:
         state = warmup / "user_memory_state.json"
@@ -2076,7 +2088,12 @@ def test_colbench_vapo_actor_lambda1_reuses_warmup(tmp_path, critic_input, criti
 
     control = summary(check())
     result = summary(main)
-    assert result == {**control, "trial_name": trial, "gae_lambda": 1.0}
+    assert control["adv_norm_center"] is True
+    assert control["adv_norm_mean_level"] == control["adv_norm_std_level"] == "batch"
+    change = (
+        {"gae_lambda": 1.0} if ablation == "lambda1" else {"adv_norm_center": False}
+    )
+    assert result == {**control, "trial_name": trial, **change}
     assert result["critic_path"] == str(critic)
     assert result["user_memory_init_path"] == (
         str(warmup / "user_memory_state.json") if critic_tag else None
@@ -2090,7 +2107,15 @@ def test_colbench_vapo_actor_lambda1_reuses_warmup(tmp_path, critic_input, criti
         ("3user_ensemble", "0"),
     ):
         invalid = check(*option, preset=preset, REQUIRE_ANSWER_FORMAT=fmt)
-        assert invalid.returncode == 2 and "--actor-gae-lambda" in invalid.stderr
+        assert invalid.returncode == 2 and option[0] in invalid.stderr
+
+    if ablation == "nocenter":
+        for invalid in (
+            check(*option, mode="smoke"),
+            check(*option, VAPO_CRITIC_INPUT="memory_scenario"),
+            check(*option, "--actor-gae-lambda", "1.0"),
+        ):
+            assert invalid.returncode == 2 and option[0] in invalid.stderr
 
     stub_dir = tmp_path / "bin"
     stub_dir.mkdir()
@@ -2100,27 +2125,40 @@ def test_colbench_vapo_actor_lambda1_reuses_warmup(tmp_path, critic_input, criti
         'printf "%s\\n" "${@: -1}"\n'
     )
     rjob.chmod(0o755)
-    dry = subprocess.run(
-        [
-            "bash",
-            str(repo_root / "scripts/colbench/submit_colbench_vapo_4gpu_rjob.sh"),
-            "--arm",
-            "3user_ensemble",
-            "--critic-input",
-            critic_input,
-            *option,
-            "--dry-run",
-        ],
-        cwd=repo_root,
-        env={**os.environ, "PATH": f"{stub_dir}:{os.environ['PATH']}"},
-        capture_output=True,
-        text=True,
-        check=True,
-    )
+
+    def submit(*extra, arm="3user_ensemble"):
+        return subprocess.run(
+            [
+                "bash",
+                str(repo_root / "scripts/colbench/submit_colbench_vapo_4gpu_rjob.sh"),
+                "--arm",
+                arm,
+                *extra,
+                *option,
+                "--dry-run",
+            ],
+            cwd=repo_root,
+            env={**env, "PATH": f"{stub_dir}:{os.environ['PATH']}"},
+            capture_output=True,
+            text=True,
+        )
+
+    dry = submit("--critic-input", critic_input)
+    assert dry.returncode == 0, dry.stderr
+    if ablation == "nocenter":
+        assert "-nocenter --namespace" in dry.stdout
+        for invalid in (
+            submit(arm="1user_27b"),
+            submit("--critic-input", "memory_scenario"),
+            submit("--require-answer-format", "0"),
+            submit("--actor-gae-lambda", "1.0"),
+        ):
+            assert invalid.returncode == 2 and option[0] in invalid.stderr
     assert warmup.name in dry.stdout and trial in dry.stdout
     assert "reuse-only" in dry.stdout
     pod_cmd = dry.stdout.split("set -euo pipefail\n", maxsplit=1)[1]
-    assert "VAPO_MAIN_ARGS=(--actor-gae-lambda 1.0)" in pod_cmd
+    assert f"VAPO_MAIN_ARGS=({' '.join(option)})" in pod_cmd
+    assert f'eval_and_prune_vapo_arm "$STUDY_ROOT/{trial}"' in pod_cmd
     assert 'formal --check-config "${VAPO_MAIN_ARGS[@]}"' in pod_cmd
     assert 'formal "${VAPO_MAIN_ARGS[@]}"' in pod_cmd
     assert f".lock-{trial}" in pod_cmd

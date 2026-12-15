@@ -1519,7 +1519,10 @@ class Normalization:
         high_precision: bool = True,
         reduce_group=None,
         group_sizes: list[int] | None = None,
+        *,
+        center: bool = True,
     ) -> torch.Tensor:
+        """Scale using the configured statistics, optionally keeping the raw numerator."""
         bs = x.size(0)
         eps = self.eps
 
@@ -1578,11 +1581,10 @@ class Normalization:
         else:  # mean_level == "none"
             mean = torch.zeros_like(x)
 
-        # Subtract mean
-        x_centered = x - mean
-        # mask unrelevant elements as 0
+        # Keep the measured mean for the variance even if the actor skips centering.
+        numerator = x - mean if center else x
         if loss_mask is not None:
-            x_centered = x_centered * loss_mask
+            numerator = numerator * loss_mask
 
         # Step 2: Compute std
         if self.std_level == "batch":
@@ -1626,7 +1628,7 @@ class Normalization:
             eps = 0.0
 
         # Normalize
-        return (x_centered / (std + eps)).float()
+        return (numerator / (std + eps)).float()
 
     @staticmethod
     def _compute_mean(
