@@ -1668,6 +1668,66 @@ def test_colbench_grpo_3user_groupmixed_recipe_and_launchers(tmp_path: Path) -> 
     assert "--privileged" not in rjob_dry.stdout
 
 
+def test_colbench_vapo_nonorm_stops_on_invalid_updates(tmp_path: Path) -> None:
+    """Check the main batch only, including failures reported as skipped updates."""
+    from examples.colbench.trainer import ColBenchPPOTrainer
+
+    name = "colbench-vapo-3user-w30-fmt-nonorm"
+    config, _ = load_expr_config(
+        [
+            "--config",
+            str(
+                Path(__file__).resolve().parents[1]
+                / "examples/colbench/config_colbench_vapo.yaml"
+            ),
+            f"cluster.fileroot={tmp_path / name}",
+            f"trial_name={name}",
+            "actor.adv_norm=null",
+        ],
+        ColBenchPPOConfig,
+    )
+    validate_colbench_recipe(config)
+    assert config.actor.adv_norm is None
+    check = ColBenchPPOTrainer._check_nonorm_update
+    stats = {
+        "ppo_actor/advantages/avg": -0.03,
+        "ppo_actor/update/actor_loss/avg": 0.03,
+        "critic/ppo_critic/critic_loss/avg": 0.1,
+        "ppo_actor/update/grad_norm": 0.9,
+        "critic/ppo_critic/grad_norm": 1.1,
+        "ppo_actor/update/update_successful": 1.0,
+        "critic/ppo_critic/update_successful": 1.0,
+        "ppo_actor/adv_u2/avg": float("nan"),
+    }
+    check(config, stats, 0)
+    with pytest.raises(FloatingPointError, match="ppo_actor/advantages/avg"):
+        check(config, {}, 0)
+    for key in (
+        "ppo_actor/advantages/avg",
+        "ppo_actor/update/actor_loss/avg",
+        "critic/ppo_critic/critic_loss/avg",
+        "ppo_actor/update/grad_norm",
+        "critic/ppo_critic/grad_norm",
+    ):
+        with pytest.raises(FloatingPointError, match=key):
+            check(config, {**stats, key: float("inf")}, 0)
+    for key in (
+        "ppo_actor/update/update_successful",
+        "critic/ppo_critic/update_successful",
+    ):
+        with pytest.raises(FloatingPointError, match=key):
+            check(config, {**stats, key: 0.0}, 0)
+    config.actor.center_advantages = False
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        validate_colbench_recipe(config)
+    config.actor.center_advantages = True
+    config.trial_name = "control"
+    with pytest.raises(ValueError, match="matching trial"):
+        validate_colbench_recipe(config)
+    config.algorithm = "grpo"
+    check(config, {}, 0)
+
+
 def test_colbench_vapo_standalone_recipe_seed_isolation_and_launchers(
     tmp_path: Path,
 ) -> None:
@@ -2011,6 +2071,7 @@ def test_colbench_vapo_standalone_recipe_seed_isolation_and_launchers(
         ("blind", "1user-27b", "lambda1", 42),
         ("blind", "3user", "lambda1", 43),
         ("memory_scenario", "3user-ms", "lambda1", 42),
+        ("blind", "3user", "nonorm", 42),
         ("blind", "3user", "nocenter", 42),
         ("memory_scenario", "3user-ms", "nocenter", 42),
         ("blind", "3user", "sao", 42),
@@ -2062,6 +2123,7 @@ def test_colbench_vapo_actor_ablation_reuses_warmup(
 
     option = {
         "lambda1": ("--actor-gae-lambda", "1.0"),
+        "nonorm": ("--no-adv-norm",),
         "nocenter": ("--no-adv-center",),
         "sao": ("--actor-gae-alpha", "1.5"),
     }[ablation]
@@ -2107,6 +2169,11 @@ def test_colbench_vapo_actor_ablation_reuses_warmup(
     assert control["adv_norm_mean_level"] == control["adv_norm_std_level"] == "batch"
     change = {
         "lambda1": {"gae_lambda": 1.0},
+        "nonorm": {
+            "adv_norm_center": False,
+            "adv_norm_mean_level": None,
+            "adv_norm_std_level": None,
+        },
         "nocenter": {"adv_norm_center": False},
         "sao": {
             "gae_lambda": "areal.trainer.ppo.lambda_fn.sao_length_adaptive_gae",
@@ -2187,6 +2254,25 @@ def test_colbench_vapo_actor_ablation_reuses_warmup(
             submit("--no-adv-center"),
         ):
             assert invalid.returncode == 2
+    if ablation == "nonorm":
+        assert result["user_adv_norm"] is False
+        assert "-nonorm gpu=4" in dry.stdout
+        for invalid in (
+            check(*option, preset="1user_27b"),
+            check(*option, VAPO_CRITIC_INPUT="memory_scenario"),
+            submit(arm="1user_27b"),
+            submit("--critic-input", "memory_scenario"),
+            submit("--require-answer-format", "0"),
+        ):
+            assert invalid.returncode == 2 and option[0] in invalid.stderr
+        for conflict in (
+            ("--no-adv-center",),
+            ("--actor-gae-lambda", "1.0"),
+            ("--actor-gae-alpha", "1.5"),
+            ("--defer-memory",),
+        ):
+            for invalid in (check(*option, *conflict), submit(*conflict)):
+                assert invalid.returncode == 2 and option[0] in invalid.stderr
     if ablation == "nocenter":
         assert "nocenter" in dry.stdout
         for invalid in (

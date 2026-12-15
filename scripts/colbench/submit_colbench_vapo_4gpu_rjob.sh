@@ -41,6 +41,7 @@ Options:
   --actor-gae-lambda 1.0        Three-user or single-27B fmt main-training ablation. Reuse a completed warmup.
   --actor-gae-alpha 1.5         Use SAO actor GAE with a completed blind three-user fmt warmup.
   --no-adv-center               Skip actor advantage centering only. Reuse the matching three-user fmt warmup.
+  --no-adv-norm                 Disable actor advantage normalization. Reuse the completed blind three-user fmt warmup.
   --defer-memory                With memory_scenario, warm up on Scenario only and start main training with empty memory.
   --warmup-steps <int>          Stage-A Value-Pretraining steps [default: 30]
   --warmup-seed <int>           Stage-A randomized task shuffle seed [default: 10042] (must != --seed)
@@ -65,6 +66,7 @@ LAMBDA_TAG=""
 SAO_TAG=""
 DEFER_TAG=""
 NO_CENTER_TAG=""
+NO_NORM_TAG=""
 VAPO_WARMUP_ARGS=()
 VAPO_MAIN_ARGS=()
 WARMUP_STEPS="${WARMUP_STEPS:-30}"
@@ -121,6 +123,10 @@ while [[ $# -gt 0 ]]; do
       fi
       SAO_TAG="-sao"
       shift 2
+      ;;
+    --no-adv-norm)
+      NO_NORM_TAG="-nonorm"
+      shift
       ;;
     --no-adv-center)
       NO_CENTER_TAG="-nocenter"
@@ -244,10 +250,16 @@ if [[ -n "${LAMBDA_TAG}" && "${REQUIRE_ANSWER_FORMAT}" != 1 ]]; then
   echo "ERROR: --actor-gae-lambda 1.0 requires --require-answer-format 1" >&2
   exit 2
 fi
-if [[ ( -n "${NO_CENTER_TAG}" && -n "${LAMBDA_TAG}${SAO_TAG}${DEFER_TAG}" ) ||
+if [[ ( -n "${NO_NORM_TAG}" && -n "${NO_CENTER_TAG}${LAMBDA_TAG}${SAO_TAG}${DEFER_TAG}" ) ||
+      ( -n "${NO_CENTER_TAG}" && -n "${LAMBDA_TAG}${SAO_TAG}${DEFER_TAG}" ) ||
       ( -n "${SAO_TAG}" && -n "${LAMBDA_TAG}${DEFER_TAG}" ) ||
       ( -n "${DEFER_TAG}" && -n "${LAMBDA_TAG}" ) ]]; then
-  echo "ERROR: choose only one of --no-adv-center, --actor-gae-lambda, --actor-gae-alpha and --defer-memory" >&2
+  echo "ERROR: choose only one of --no-adv-norm, --no-adv-center, --actor-gae-lambda, --actor-gae-alpha and --defer-memory" >&2
+  exit 2
+fi
+if [[ -n "${NO_NORM_TAG}" && ( "${CANON_ARM}" != 3user_ensemble ||
+      "${REQUIRE_ANSWER_FORMAT}" != 1 || "${VAPO_CRITIC_INPUT}" != blind ) ]]; then
+  echo "ERROR: --no-adv-norm requires formal blind 3user_ensemble with format gate" >&2
   exit 2
 fi
 if [[ -n "${NO_CENTER_TAG}" && ( "${CANON_ARM}" != 3user_ensemble || "${REQUIRE_ANSWER_FORMAT}" != 1 ) ]]; then
@@ -269,6 +281,8 @@ if [[ -n "${DEFER_TAG}" ]]; then
   VAPO_MAIN_ARGS=(--defer-memory)
 elif [[ -n "${SAO_TAG}" ]]; then
   VAPO_MAIN_ARGS=(--actor-gae-alpha 1.5)
+elif [[ -n "${NO_NORM_TAG}" ]]; then
+  VAPO_MAIN_ARGS=(--no-adv-norm)
 elif [[ -n "${NO_CENTER_TAG}" ]]; then
   VAPO_MAIN_ARGS=(--no-adv-center)
 fi
@@ -280,7 +294,7 @@ SEED_TAG=""
 if [[ "${MAIN_SEED}" != 42 ]]; then
   SEED_TAG="-seed${MAIN_SEED}"
 fi
-MAIN_TAG="${SEED_TAG}${LAMBDA_TAG}${NO_CENTER_TAG}${SAO_TAG}${DEFER_TAG}"
+MAIN_TAG="${SEED_TAG}${LAMBDA_TAG}${NO_CENTER_TAG}${NO_NORM_TAG}${SAO_TAG}${DEFER_TAG}"
 # Deferred memory has its own Scenario warmup, which can be created in this job.
 REUSE_ONLY=""
 if [[ -n "${LAMBDA_TAG}" || ( "${CANON_ARM}" == 3user_ensemble && -n "${MAIN_TAG}" && -z "${DEFER_TAG}" ) ]]; then
@@ -354,7 +368,7 @@ DEFAULT_JOB_NAME="${DEFAULT_JOB_BASE%-4gpu}${SEED_TAG}${LAMBDA_TAG}-w${WARMUP_ST
 DEFAULT_JOB_NAME="${DEFAULT_JOB_NAME:0:46}"
 DEFAULT_JOB_NAME="${DEFAULT_JOB_NAME%-}"
 JOB_NAME="${JOB_NAME:-${DEFAULT_JOB_NAME}}"
-JOB_SUFFIX="${NO_CENTER_TAG}${SAO_TAG}${DEFER_TAG}"
+JOB_SUFFIX="${NO_CENTER_TAG}${NO_NORM_TAG}${SAO_TAG}${DEFER_TAG}"
 if [[ -n "${JOB_SUFFIX}" ]]; then
   JOB_NAME="${JOB_NAME%"${JOB_SUFFIX}"}"
   JOB_NAME="${JOB_NAME:0:46-${#JOB_SUFFIX}}"

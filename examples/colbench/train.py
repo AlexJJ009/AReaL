@@ -237,12 +237,15 @@ def validate_colbench_recipe(config: ColBenchPPOConfig) -> None:
     actor = config.actor
     critic = config.critic
 
+    vapo_no_norm = config.algorithm == "vapo" and actor.adv_norm is None
     ablations = {
         "-nocenter": not actor.center_advantages,
         "-lambda1": config.vapo_actor_lambda1,
         "-sao": config.vapo_actor_sao,
         "-defermem": config.vapo_defer_memory,
     }
+    if config.algorithm == "vapo":
+        ablations["-nonorm"] = vapo_no_norm
     active = [tag for tag, enabled in ablations.items() if enabled]
     if len(active) > 1:
         raise ValueError("ColBench VAPO ablations are mutually exclusive")
@@ -272,7 +275,7 @@ def validate_colbench_recipe(config: ColBenchPPOConfig) -> None:
                 and not (config.vapo_actor_lambda1 and single_27b)
             )
             or (
-                config.vapo_actor_sao
+                (config.vapo_actor_sao or vapo_no_norm)
                 and (config.critic_user_scenario or config.critic_user_memory)
             )
             or (config.vapo_defer_memory and not config.vapo_joint_critic)
@@ -280,7 +283,7 @@ def validate_colbench_recipe(config: ColBenchPPOConfig) -> None:
             raise ValueError(
                 "ColBench VAPO ablations require a separate matching trial for formal "
                 "three-user format-gated main training (also single-27B for -lambda1), "
-                "with a blind critic for -sao and Memory + Scenario for -defermem"
+                "with a blind critic for -sao or -nonorm and Memory + Scenario for -defermem"
             )
 
     if econfig.prompt_format != "chat":
@@ -587,7 +590,7 @@ def validate_colbench_recipe(config: ColBenchPPOConfig) -> None:
                 "no UA actor changes/KL/ref"
             )
         adv_norm = actor.adv_norm
-        if adv_norm is None or (
+        if adv_norm is not None and (
             adv_norm.mean_level,
             adv_norm.std_level,
             adv_norm.mean_leave1out,
@@ -596,7 +599,7 @@ def validate_colbench_recipe(config: ColBenchPPOConfig) -> None:
         ) != ("batch", "batch", False, True, 1e-8):
             raise ValueError(
                 "ColBench VAPO requires batch-whitened actor.adv_norm "
-                "(mean_level='batch', std_level='batch')"
+                "(mean_level='batch', std_level='batch') or null for -nonorm"
             )
         rejection = actor.rejection_sampling
         if not (

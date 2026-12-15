@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import json
+import math
 import os
 from collections import Counter
 from datetime import UTC, datetime
@@ -565,6 +566,37 @@ class ColBenchPPOTrainer(PPOTrainer):
             global_step,
         )
 
+    @staticmethod
+    def _check_nonorm_update(
+        config: ColBenchPPOConfig, stats: dict[str, float], global_step: int
+    ) -> None:
+        if not (
+            config.algorithm == "vapo"
+            and config.experiment_mode == "formal"
+            and config.num_critic_only_steps == 0
+            and config.actor.adv_norm is None
+        ):
+            return
+        # Only the full-batch metrics are required. Empty subgroups can report NaN.
+        for key in (
+            "ppo_actor/advantages/avg",
+            "ppo_actor/update/actor_loss/avg",
+            "ppo_actor/update/grad_norm",
+            "ppo_actor/update/update_successful",
+            "critic/ppo_critic/critic_loss/avg",
+            "critic/ppo_critic/grad_norm",
+            "critic/ppo_critic/update_successful",
+        ):
+            value = stats.get(key)
+            if (
+                value is None
+                or not math.isfinite(value)
+                or (key.endswith("/update_successful") and value != 1)
+            ):
+                raise FloatingPointError(
+                    f"ColBench VAPO -nonorm step {global_step + 1} failed: {key}={value}"
+                )
+
     def _export_and_commit_stats(
         self, epoch: int, epoch_step: int, global_step: int
     ) -> None:
@@ -577,6 +609,7 @@ class ColBenchPPOTrainer(PPOTrainer):
                     for key, value in self.critic.export_stats().items()
                 }
             )
+        self._check_nonorm_update(self.config, stats, global_step)
         stats.update(self.rollout.export_stats())
         if self.eval_rollout is not None:
             eval_raw = self.eval_rollout.export_stats()
