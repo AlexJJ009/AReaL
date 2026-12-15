@@ -2012,6 +2012,8 @@ def test_colbench_vapo_standalone_recipe_seed_isolation_and_launchers(
         ("blind", "3user", "lambda1", 43),
         ("memory_scenario", "3user-ms", "lambda1", 42),
         ("blind", "3user", "nocenter", 42),
+        ("memory_scenario", "3user-ms", "nocenter", 42),
+        ("blind", "3user", "sao", 42),
     ],
 )
 def test_colbench_vapo_actor_ablation_reuses_warmup(
@@ -2058,9 +2060,11 @@ def test_colbench_vapo_actor_ablation_reuses_warmup(
             text=True,
         )
 
-    option = (
-        ("--actor-gae-lambda", "1.0") if ablation == "lambda1" else ("--no-adv-center",)
-    )
+    option = {
+        "lambda1": ("--actor-gae-lambda", "1.0"),
+        "nocenter": ("--no-adv-center",),
+        "sao": ("--actor-gae-alpha", "1.5"),
+    }[ablation]
     missing = check(*option)
     assert missing.returncode and "completed Stage-A VAPO" in missing.stderr
     if seed != 42:
@@ -2101,9 +2105,14 @@ def test_colbench_vapo_actor_ablation_reuses_warmup(
     assert control["seed"] == seed
     assert control["adv_norm_center"] is True
     assert control["adv_norm_mean_level"] == control["adv_norm_std_level"] == "batch"
-    change = (
-        {"gae_lambda": 1.0} if ablation == "lambda1" else {"adv_norm_center": False}
-    )
+    change = {
+        "lambda1": {"gae_lambda": 1.0},
+        "nocenter": {"adv_norm_center": False},
+        "sao": {
+            "gae_lambda": "areal.trainer.ppo.lambda_fn.sao_length_adaptive_gae",
+            "gae_lambda_kwargs": {"alpha": 1.5},
+        },
+    }[ablation]
     assert result == {**control, "trial_name": trial, **change}
     assert result["critic_path"] == str(critic)
     assert result["user_memory_init_path"] == (
@@ -2133,7 +2142,7 @@ def test_colbench_vapo_actor_ablation_reuses_warmup(
     if ablation == "nocenter":
         for invalid in (
             check(*option, preset="1user_27b"),
-            check(*option, VAPO_CRITIC_INPUT="memory_scenario"),
+            check(*option, "--defer-memory"),
             check(*option, "--actor-gae-lambda", "1.0"),
         ):
             assert invalid.returncode == 2 and option[0] in invalid.stderr
@@ -2179,14 +2188,23 @@ def test_colbench_vapo_actor_ablation_reuses_warmup(
         ):
             assert invalid.returncode == 2
     if ablation == "nocenter":
-        assert "-nocenter --namespace" in dry.stdout
+        assert "nocenter" in dry.stdout
         for invalid in (
             submit(arm="1user_27b"),
-            submit("--critic-input", "memory_scenario"),
             submit("--require-answer-format", "0"),
             submit("--actor-gae-lambda", "1.0"),
         ):
             assert invalid.returncode == 2 and option[0] in invalid.stderr
+    if ablation == "sao":
+        for invalid in (
+            submit(arm="1user_27b"),
+            submit("--critic-input", "memory_scenario"),
+            submit("--require-answer-format", "0"),
+            submit("--no-adv-center"),
+            submit("--actor-gae-lambda", "1.0"),
+            submit(options=("--actor-gae-alpha", "0.2")),
+        ):
+            assert invalid.returncode == 2
     assert warmup.name in dry.stdout and trial in dry.stdout
     assert "reuse-only" in dry.stdout
     pod_cmd = dry.stdout.split("set -euo pipefail\n", maxsplit=1)[1]
@@ -2206,6 +2224,104 @@ def test_colbench_vapo_actor_ablation_reuses_warmup(
     assert 'formal "${VAPO_MAIN_ARGS[@]}"' in pod_cmd
     assert f".lock-{trial}" in pod_cmd
     subprocess.run(["bash", "-n"], input=pod_cmd, text=True, check=True)
+
+
+def test_colbench_vapo_defer_memory_starts_empty_after_scenario_warmup(
+    tmp_path: Path,
+) -> None:
+    import os
+    import re
+    import subprocess
+    import sys
+
+    import yaml
+
+    root = Path(__file__).resolve().parents[1]
+    scripts = root / "scripts/colbench"
+    env = {
+        **os.environ,
+        "COLBENCH_PPO_ARTIFACT_ROOT": str(tmp_path),
+        "REQUIRE_ANSWER_FORMAT": "1",
+        "VAPO_CRITIC_INPUT": "memory_scenario",
+        "PYTHON_BIN": sys.executable,
+    }
+
+    def check(preset):
+        proc = subprocess.run(
+            [
+                "bash",
+                str(scripts / "run_colbench_vapo.sh"),
+                preset,
+                "formal",
+                "--check-config",
+                "--defer-memory",
+            ],
+            cwd=root,
+            env=env,
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        text = re.sub(r"\x1b\[[0-9;]*m", "", proc.stdout)
+        return yaml.safe_load(text.split("ColBench PPO resolved summary:\n")[1])
+
+    warm = check("warmup_3user")
+    assert warm["trial_name"] == "warmup-vapo-3user-scenario-colbench-s30-fmt"
+    assert warm["num_critic_only_steps"] == 30
+    assert warm["critic_user_scenario"] and not warm["critic_user_memory"]
+    assert warm["user_memory_init_path"] is None
+
+    stage_a = tmp_path / "colbench-user-aware-ppo" / warm["trial_name"]
+    critic = stage_a / "checkpoints/test/critic/epoch0epochstep29globalstep29"
+    critic.mkdir(parents=True)
+    (critic / "config.json").write_text("{}")
+    (critic / "model.safetensors").write_text("test")
+    # A diagnostic state can exist on disk but must not seed the main critic.
+    (stage_a / "user_memory_state.json").write_text("invalid")
+    main = check("3user_ensemble")
+    assert main["trial_name"] == "colbench-vapo-3user-ms-w30-fmt-defermem"
+    assert main["critic_path"] == str(critic)
+    assert main["critic_user_scenario"] and main["critic_user_memory"]
+    assert main["user_memory_init_path"] is None
+    assert main["adv_norm_center"] and main["critic_gae_lambda"] == 1.0
+    assert main["gae_lambda_kwargs"] == {"alpha": 0.05}
+
+    def submit(*options, critic_input="memory_scenario", arm="3user_ensemble"):
+        return subprocess.run(
+            [
+                "bash",
+                str(scripts / "submit_colbench_vapo_4gpu_rjob.sh"),
+                "--arm",
+                arm,
+                "--critic-input",
+                critic_input,
+                "--defer-memory",
+                "--priority",
+                "2",
+                "--node-tag",
+                "auto",
+                *options,
+                "--dry-run",
+            ],
+            cwd=root,
+            env=env,
+            text=True,
+            capture_output=True,
+        )
+
+    plan = submit()
+    assert plan.returncode == 0, plan.stderr
+    assert "reuse-only" not in plan.stdout
+    assert warm["trial_name"] in plan.stdout and main["trial_name"] in plan.stdout
+    assert "--positive-tags auto" not in plan.stdout
+    for bad in (
+        submit(critic_input="blind"),
+        submit(arm="1user_27b"),
+        submit("--no-adv-center"),
+        submit("--actor-gae-lambda", "1.0"),
+        submit("--require-answer-format", "0"),
+    ):
+        assert bad.returncode == 2
 
 
 def test_colbench_offline_eval_require_answer_format_and_vapo_fmt_isolation(
