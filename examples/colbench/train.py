@@ -480,11 +480,14 @@ def validate_colbench_recipe(config: ColBenchPPOConfig) -> None:
             and not actor.overlong_reward_penalty
             and not config.gconfig.reward_normalization
             and config.critic_updates_before_actor == 0
-            and not config.critic_user_memory
-            and not config.critic_user_scenario
+            and (
+                config.vapo_joint_critic
+                or not (config.critic_user_memory or config.critic_user_scenario)
+            )
             and config.user_loss_agg_mode == "none"
             and not actor.user_adv_norm
-            and config.user_memory_init_path is None
+            and bool(config.user_memory_init_path)
+            == (config.critic_user_memory and config.num_critic_only_steps == 0)
             and not critic.freeze_critic_attention
             and not critic.use_lora
             and not critic.init_from_scratch
@@ -498,7 +501,7 @@ def validate_colbench_recipe(config: ColBenchPPOConfig) -> None:
                 "ColBench VAPO contract violated: expected eps_clip=0.2, "
                 "eps_clip_higher=0.28, token_mean loss, gamma=1.0, "
                 "vapo_length_adaptive_gae(alpha=0.05), critic_gae_lambda=1.0, "
-                "critic value clip=0.5, and zero UA-PPO extensions/KL/ref"
+                "critic value clip=0.5, blind or paired Memory + Scenario critic, no UA actor changes/KL/ref"
             )
         adv_norm = actor.adv_norm
         if adv_norm is None or (
@@ -750,7 +753,6 @@ def main(argv: list[str] | None = None) -> None:
 
     eval_econfig = dict(econfig_dict)
     eval_econfig["user_pool"] = []
-    eval_econfig["require_answer_format"] = False
     eval_workflow_kwargs: dict[str, Any] | None = (
         {
             "econfig": eval_econfig,

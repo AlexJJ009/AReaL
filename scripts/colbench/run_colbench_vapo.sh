@@ -8,7 +8,7 @@
 #
 # Two-stage execution per arm:
 #   Stage A (Value-Pretraining):
-#     - warmup_3user     : 30 pure blind-Critic steps on 3 Qwen users (seed=WARMUP_SEED=10042)
+#     - warmup_3user     : 30 critic-only steps on 3 Qwen users (seed=WARMUP_SEED=10042)
 #     - warmup_1user_27b : 30 pure blind-Critic steps on Qwen3.8-27B  (seed=WARMUP_SEED=10042)
 #   Stage B (Main VAPO Actor+Critic RL, 160 steps on canonical seed=MAIN_SEED=42):
 #     - 3user_ensemble   : VAPO + Ensemble Users (loads warmup_3user Critic weights)
@@ -26,7 +26,7 @@ Usage:
   run_colbench_vapo.sh <warmup_3user|warmup_1user_27b|3user_ensemble|1user_27b> [formal|smoke] [--check-config] [overrides...]
 
 Presets:
-  warmup_3user       Stage A: 30-step pure blind-Critic Value-Pretraining on 3 Qwen users (randomized WARMUP_SEED=10042)
+  warmup_3user       Stage A: 30-step Critic Value-Pretraining on 3 Qwen users (randomized WARMUP_SEED=10042)
   warmup_1user_27b   Stage A: 30-step pure blind-Critic Value-Pretraining on single 27B user (randomized WARMUP_SEED=10042)
   3user_ensemble     Stage B: 160-step VAPO + Ensemble Users (MAIN_SEED=42, initialized from warmup_3user Critic)
   1user_27b          Stage B: 160-step VAPO + Single User (MAIN_SEED=42, initialized from warmup_1user_27b Critic)
@@ -44,6 +44,7 @@ Key environment toggles:
   ONLINE_EVAL_ENABLED          [default: 0]
   REWARD_MODE                  [default: pass_frac]
   REQUIRE_ANSWER_FORMAT        [default: 0]
+  VAPO_CRITIC_INPUT            blind (default) or memory_scenario (3 users, format gate)
 EOF
 }
 
@@ -137,6 +138,23 @@ case "${REQUIRE_ANSWER_FORMAT}" in
   *) echo "ERROR: REQUIRE_ANSWER_FORMAT must be 0|1 (got ${REQUIRE_ANSWER_FORMAT})" >&2; exit 2 ;;
 esac
 SUFFIX_TAG="${FMT_TAG}${STEP_TAG}"
+VAPO_CRITIC_INPUT="${VAPO_CRITIC_INPUT:-blind}"
+CRITIC_TAG=""
+case "${VAPO_CRITIC_INPUT}" in
+  blind) ;;
+  memory_scenario)
+    if [[ "${REQUIRE_ANSWER_FORMAT}" != 1 || "${PRESET}" == *1user* ]]; then
+      echo "ERROR: memory_scenario requires 3 users and REQUIRE_ANSWER_FORMAT=1" >&2
+      exit 2
+    fi
+    CRITIC_TAG="-ms"
+    if [[ "${MODE}" == smoke ]]; then
+      CRITIC_TAG="-ms-smoke"
+      WARMUP_STEPS=2
+    fi
+    ;;
+  *) echo "ERROR: unknown VAPO_CRITIC_INPUT: ${VAPO_CRITIC_INPUT}" >&2; exit 2 ;;
+esac
 
 GRAD_COS_FREQ="${GRAD_COS_FREQ:-10}"
 CHECKPOINT_EVERY="${CHECKPOINT_EVERY:-20}"
@@ -145,9 +163,9 @@ ONLINE_EVAL_ENABLED="${ONLINE_EVAL_ENABLED:-0}"
 PRUNE_CRITIC_DURING_TRAIN="${PRUNE_CRITIC_DURING_TRAIN:-1}"
 CRITIC_IN_TRAIN_KEEP="${CRITIC_IN_TRAIN_KEEP:-1}"
 
-WARMUP_3USER_ARM="${WARMUP_3USER_ARM:-warmup-vapo-3user-colbench-s${WARMUP_STEPS}${FMT_TAG}}"
+WARMUP_3USER_ARM="${WARMUP_3USER_ARM:-warmup-vapo-3user${CRITIC_TAG}-colbench-s${WARMUP_STEPS}${FMT_TAG}}"
 WARMUP_1USER_ARM="${WARMUP_1USER_ARM:-warmup-vapo-1user-27b-colbench-s${WARMUP_STEPS}${FMT_TAG}}"
-ARM_VAPO_3USER="${ARM_VAPO_3USER:-colbench-vapo-3user-w${WARMUP_STEPS}${SUFFIX_TAG}}"
+ARM_VAPO_3USER="${ARM_VAPO_3USER:-colbench-vapo-3user${CRITIC_TAG}-w${WARMUP_STEPS}${SUFFIX_TAG}}"
 ARM_VAPO_1USER="${ARM_VAPO_1USER:-colbench-vapo-1user-27b-w${WARMUP_STEPS}${SUFFIX_TAG}}"
 
 resolve_latest_critic_ckpt() {
@@ -176,6 +194,24 @@ require_stage_a_critic_ckpt() {
       echo "ERROR: Missing Stage-A VAPO Value-Pretraining Critic checkpoint under ${warmup_dir} (run '${warmup_preset_hint}' first)." >&2
       exit 1
     fi
+  fi
+  if [[ "${VAPO_CRITIC_INPUT}" == memory_scenario ]]; then
+    local memory_path="${warmup_dir}/user_memory_state.json"
+    if [[ "${IS_CHECK_CONFIG}" == 0 ]]; then
+      if [[ "${warmup_critic}" != *globalstep$(( WARMUP_STEPS - 1 )) || ! -s "${warmup_critic}/config.json" || ! -s "${memory_path}" ]]; then
+        echo "ERROR: expected matching final Memory + Scenario critic and user_memory_state.json under ${warmup_dir}. Restore the pair from the same warmup before retrying." >&2
+        exit 1
+      fi
+      python3 - "${memory_path}" "${WARMUP_STEPS}" <<'PYTHON'
+import json, sys
+from pathlib import Path
+
+state = json.loads(Path(sys.argv[1]).read_text())
+if state.get("step") != int(sys.argv[2]) or set(state.get("states", {})) != {"0", "1", "2"}:
+    raise SystemExit("Incomplete Memory + Scenario warmup state")
+PYTHON
+    fi
+    PRESET_OVRS+=("user_memory_init_path=${memory_path}")
   fi
   if [[ -n "${warmup_critic}" && -d "${warmup_critic}" ]]; then
     PRESET_OVRS+=("critic.path=${warmup_critic}")
@@ -236,6 +272,10 @@ case "${PRESET}" in
     require_stage_a_critic_ckpt "${WARMUP_1USER_ARM}" "warmup_1user_27b"
     ;;
 esac
+
+if [[ "${VAPO_CRITIC_INPUT}" == memory_scenario ]]; then
+  PRESET_OVRS+=("critic_user_memory=true" "critic_user_scenario=true")
+fi
 
 MODE_OVRS=()
 case "${MODE}" in

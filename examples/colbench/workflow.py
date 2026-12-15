@@ -139,9 +139,8 @@ class ColBenchRolloutWorkflow(RolloutWorkflow):
         )
         self.enable_thinking = bool(self.econfig.get("enable_thinking", False))
         self.reward_mode = str(self.econfig.get("reward_mode", "pass_frac"))
-        self.require_answer_format = (
-            bool(self.econfig.get("require_answer_format", False))
-            and not self.evaluation
+        self.require_answer_format = bool(
+            self.econfig.get("require_answer_format", False)
         )
         self.prompt_format = str(self.econfig.get("prompt_format", "chat"))
         if self.prompt_format != "chat":
@@ -418,6 +417,12 @@ class ColBenchRolloutWorkflow(RolloutWorkflow):
             scalar_metrics[f"user_{user_name}/format_valid"] = format_valid_val
             scalar_metrics[f"user_{user_name}/num_turns"] = float(steps_taken)
             scalar_metrics[f"user_{user_name}/asst_tokens"] = float(asst_tokens)
+        if self.evaluation:
+            scalar_metrics["raw_pass_frac"] = float(pass_frac)
+            scalar_metrics["raw_strict_pass"] = strict_val
+            if self.require_answer_format and not has_answer_format:
+                scalar_metrics["pass_frac"] = 0.0
+                scalar_metrics["strict_pass"] = 0.0
         tracker.scalar(**scalar_metrics)
 
         if self.dump_dir:

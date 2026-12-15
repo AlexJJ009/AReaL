@@ -1169,18 +1169,18 @@ def test_require_answer_format_turn10_gate_cli_and_dedup(tmp_path: Path, monkeyp
     )
     assert out_gated["rewards"].item() == pytest.approx(0.0)
 
-    # (c) Evaluation mode ALWAYS forces require_answer_format=False for comparability:
+    # (c) Inline evaluation follows the same submission rule as training.
     wf_eval = ColBenchRolloutWorkflow(
         econfig={**base_econfig, "require_answer_format": True},
         gconfig={"max_new_tokens": 256, "temperature": 0.0},
         tokenizer_path=tok,
         evaluation=True,
     )
-    assert wf_eval.require_answer_format is False
+    assert wf_eval.require_answer_format is True
     out_eval = asyncio.run(
         wf_eval.arun_episode(FakeInferenceEngine(tok, ten_turns_unformatted), task)
     )
-    assert out_eval["rewards"].item() == pytest.approx(1.0)
+    assert out_eval["rewards"].item() == pytest.approx(0.0)
 
     # (d) Turn-10 explicit uppercase "I WANT TO ANSWER :" gets full reward under gate, while lowercase gets 0.0:
     formatted_turn10 = (
@@ -1307,6 +1307,8 @@ def test_require_answer_format_turn10_gate_cli_and_dedup(tmp_path: Path, monkeyp
         assert "fmt_gate=1" in sub.stdout
         assert 'REQUIRE_ANSWER_FORMAT="1"' in sub.stdout
         assert expected_trial in sub.stdout
+        assert "eval_fmt_args=(--require-answer-format)" in sub.stdout
+        assert sub.stdout.count("eval_fmt_args[@]+") == 2
 
 
 def test_critic_user_scenario_privileged_reference_prefix_and_isolation(
@@ -1750,7 +1752,7 @@ def test_colbench_vapo_standalone_recipe_seed_isolation_and_launchers(
     ck_3u.mkdir(parents=True)
     ck_1u.mkdir(parents=True)
 
-    def _check_vapo_preset(preset: str) -> dict:
+    def _check_vapo_preset(preset: str, **env: str) -> dict:
         proc = subprocess.run(
             [
                 "bash",
@@ -1760,7 +1762,7 @@ def test_colbench_vapo_standalone_recipe_seed_isolation_and_launchers(
                 "--check-config",
             ],
             cwd=str(repo_root),
-            env={**os.environ, "COLBENCH_PPO_ARTIFACT_ROOT": str(tmp_path)},
+            env={**os.environ, "COLBENCH_PPO_ARTIFACT_ROOT": str(tmp_path), **env},
             capture_output=True,
             text=True,
             check=True,
@@ -1800,6 +1802,89 @@ def test_colbench_vapo_standalone_recipe_seed_isolation_and_launchers(
     assert m1["num_critic_only_steps"] == 0
     assert m1["critic_path"] == str(ck_1u)
     assert len(m1["user_pool"]) == 1
+
+    settings = {"REQUIRE_ANSWER_FORMAT": "1", "VAPO_CRITIC_INPUT": "memory_scenario"}
+    warm = _check_vapo_preset("warmup_3user", **settings)
+    assert warm["trial_name"] == "warmup-vapo-3user-ms-colbench-s30-fmt"
+    assert warm["user_memory_init_path"] is None
+    assert warm["num_critic_only_steps"] == 30
+    warm_root = study_root / warm["trial_name"]
+    ck_ms = (
+        warm_root
+        / "checkpoints/root/colbench-user-aware-ppo/ms/critic/epoch0epochstep29globalstep29"
+    )
+    ck_ms.mkdir(parents=True)
+    main = _check_vapo_preset("3user_ensemble", **settings)
+    assert main["trial_name"] == "colbench-vapo-3user-ms-w30-fmt"
+    assert main["critic_path"] == str(ck_ms)
+    assert main["user_memory_init_path"] == str(warm_root / "user_memory_state.json")
+    for stage, ref in ((warm, w3), (main, m3)):
+        assert stage["require_answer_format"]
+        assert stage["critic_user_memory"] and stage["critic_user_scenario"]
+        for key in (
+            "seed",
+            "total_train_steps",
+            "user_pool",
+            "eps_clip_higher",
+            "gae_lambda",
+            "critic_gae_lambda",
+            "user_loss_agg_mode",
+            "adv_norm_mean_level",
+            "user_adv_norm",
+        ):
+            assert stage[key] == ref[key]
+
+    (ck_ms / "config.json").write_text("{}")
+    (warm_root / "user_memory_state.json").write_text('{"step": 29, "states": {}}')
+    stale = subprocess.run(
+        [
+            "bash",
+            str(repo_root / "scripts/colbench/run_colbench_vapo.sh"),
+            "3user_ensemble",
+            "formal",
+        ],
+        cwd=repo_root,
+        env={
+            **os.environ,
+            **settings,
+            "COLBENCH_PPO_ARTIFACT_ROOT": str(tmp_path),
+            "PYTHON_BIN": "/bin/false",
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert stale.returncode and "Incomplete Memory + Scenario" in stale.stderr
+
+    submit = repo_root / "scripts/colbench/submit_colbench_vapo_4gpu_rjob.sh"
+    for arm, fmt in [
+        ("3user_ensemble", "1"),
+        ("1user_27b", "1"),
+        ("3user_ensemble", "0"),
+    ]:
+        plan = subprocess.run(
+            [
+                "bash",
+                str(submit),
+                "--arm",
+                arm,
+                "--critic-input",
+                "memory_scenario",
+                "--require-answer-format",
+                fmt,
+                "--dry-run",
+            ],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+        )
+        if arm == "3user_ensemble" and fmt == "1":
+            assert plan.returncode == 0, plan.stderr
+            assert (
+                warm["trial_name"] in plan.stdout and main["trial_name"] in plan.stdout
+            )
+            assert "pool=unseen5" in plan.stdout
+        else:
+            assert plan.returncode == 2 and "memory_scenario" in plan.stderr
 
     # End-to-end RJob submitter dry-runs for both `3user_ensemble` and `1user_27b` on `0111`:
     for arm_name, exp_target, exp_unseen, exp_metric in (
@@ -1899,6 +1984,31 @@ def test_colbench_offline_eval_require_answer_format_and_vapo_fmt_isolation(
         and rec_fmt["raw_strict_pass"] == 1.0
         and rec_fmt["has_answer_format"] is False
     )
+
+    # Correct code before the tag does not rescue a wrong submission.
+    monkeypatch.setattr(
+        cb,
+        "_chat_complete",
+        lambda *a, **kw: (
+            "def add(a,b): return a+b\nI WANT TO ANSWER:\ndef add(a,b): return a-b",
+            10,
+            15,
+        ),
+    )
+    wrong = cb.run_single_episode(
+        0,
+        task,
+        agent_url="http://127.0.0.1:1",
+        agent_model="m",
+        user_url="http://127.0.0.1:2",
+        user_model="u",
+        user_api_key="k",
+        user_disable_thinking=True,
+        max_steps=1,
+        require_answer_format=True,
+    )
+    assert wrong["has_answer_format"] and wrong["strict_pass"] == 0
+    assert wrong["answer"].strip() == "def add(a,b): return a-b"
 
     # With explicit I WANT TO ANSWER: tag on Turn 1 -> passes under format gate!
     monkeypatch.setattr(

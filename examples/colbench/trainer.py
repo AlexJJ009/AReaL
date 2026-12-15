@@ -457,6 +457,7 @@ class ColBenchPPOTrainer(PPOTrainer):
             tasks=self._eval_tasks_cache,
             eval_users=eval_users,
             reward_mode=econfig.reward_mode,
+            require_answer_format=econfig.require_answer_format,
             prompt_format=econfig.prompt_format,
             max_steps=econfig.max_steps,
             max_completion_tokens=int(eval_gcfg.max_new_tokens),

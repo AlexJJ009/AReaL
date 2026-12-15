@@ -118,8 +118,8 @@ class ColBenchEnvConfig:
     require_answer_format: bool = field(
         default=False,
         metadata={
-            "help": "When True, training rollouts must emit an explicit "
-            "'I want to answer:' tag (case-insensitive regex) on the final turn "
+            "help": "When True, require an explicit uppercase "
+            "'I WANT TO ANSWER:' tag on the final turn "
             "or receive 0.0 reward (blocks Turn-10 unformatted draft fallback)."
         },
     )
@@ -324,6 +324,16 @@ class ColBenchPPOConfig(PPOConfig):
     user_memory_init_path: str | None = None
     user_grad_cosine_freq: int = 10
 
+    @property
+    def vapo_joint_critic(self) -> bool:
+        return (
+            self.algorithm == "vapo"
+            and self.critic_user_memory
+            and self.critic_user_scenario
+            and self.econfig.require_answer_format
+            and len(self.econfig.user_pool or []) == 3
+        )
+
     def __post_init__(self) -> None:
         super().__post_init__()
         if self.algorithm not in ("ppo", "grpo", "vapo"):
@@ -380,8 +390,10 @@ class ColBenchPPOConfig(PPOConfig):
         if self.algorithm == "vapo" and self.critic is None:
             raise ValueError("ColBench VAPO requires a learned scalar critic")
         if (
-            self.critic_user_memory
-            or self.critic_user_scenario
+            (
+                (self.critic_user_memory or self.critic_user_scenario)
+                and not self.vapo_joint_critic
+            )
             or self.user_loss_agg_mode != "none"
             or self.actor.user_adv_norm
             or self.critic_updates_before_actor > 0
@@ -390,7 +402,8 @@ class ColBenchPPOConfig(PPOConfig):
                 raise ValueError(
                     "critic_user_memory, critic_user_scenario, user_loss_agg_mode, "
                     "actor.user_adv_norm, and critic_updates_before_actor require "
-                    "algorithm='ppo' with a critic"
+                    "algorithm='ppo' with a critic, except for joint Memory + Scenario "
+                    "inputs on three-user format-gated VAPO"
                 )
         if self.num_critic_only_steps > 0:
             if self.algorithm not in ("ppo", "vapo") or self.critic is None:
