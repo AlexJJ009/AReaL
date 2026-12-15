@@ -2004,6 +2004,129 @@ def test_colbench_vapo_standalone_recipe_seed_isolation_and_launchers(
         assert "--privileged" not in dry.stdout
 
 
+@pytest.mark.parametrize(
+    ("critic_input", "critic_tag"), [("blind", ""), ("memory_scenario", "-ms")]
+)
+def test_colbench_vapo_actor_lambda1_reuses_warmup(tmp_path, critic_input, critic_tag):
+    import os
+    import subprocess
+    import sys
+
+    import yaml
+
+    repo_root = Path(__file__).resolve().parents[1]
+    root = tmp_path / "colbench-user-aware-ppo"
+    warmup = root / f"warmup-vapo-3user{critic_tag}-colbench-s30-fmt"
+    critic = warmup / "checkpoints/test/critic/epoch0epochstep29globalstep29"
+    trial = f"colbench-vapo-3user{critic_tag}-w30-fmt-lambda1"
+    env = {
+        **os.environ,
+        "COLBENCH_PPO_ARTIFACT_ROOT": str(tmp_path),
+        "VAPO_CRITIC_INPUT": critic_input,
+        "REQUIRE_ANSWER_FORMAT": "1",
+        "PYTHON_BIN": sys.executable,
+    }
+
+    def check(*args, preset="3user_ensemble", **env_overrides):
+        return subprocess.run(
+            [
+                "bash",
+                str(repo_root / "scripts/colbench/run_colbench_vapo.sh"),
+                preset,
+                "formal",
+                "--check-config",
+                *args,
+            ],
+            cwd=repo_root,
+            env={**env, **env_overrides},
+            capture_output=True,
+            text=True,
+        )
+
+    option = ("--actor-gae-lambda", "1.0")
+    missing = check(*option)
+    assert missing.returncode and "completed Stage-A VAPO" in missing.stderr
+    assert not warmup.exists()
+
+    critic.mkdir(parents=True)
+    (critic / "config.json").write_text("{}")
+    (critic / "model.safetensors").write_text("test")
+    if critic_tag:
+        state = warmup / "user_memory_state.json"
+        state.write_text(
+            json.dumps({"step": 29, "states": {"0": {}, "1": {}, "2": {}}})
+        )
+        stale = check(*option)
+        assert stale.returncode and "Incomplete Memory + Scenario" in stale.stderr
+        state.write_text(
+            json.dumps({"step": 30, "states": {"0": {}, "1": {}, "2": {}}})
+        )
+
+    main = check(*option)
+    assert main.returncode == 0, main.stderr
+    marker = "ColBench PPO resolved summary:\n"
+
+    def summary(proc):
+        import re
+
+        assert proc.returncode == 0, proc.stderr
+        return yaml.safe_load(
+            re.sub(r"\x1b\[[0-9;]*m", "", proc.stdout).split(marker)[1]
+        )
+
+    control = summary(check())
+    result = summary(main)
+    assert result == {**control, "trial_name": trial, "gae_lambda": 1.0}
+    assert result["critic_path"] == str(critic)
+    assert result["user_memory_init_path"] == (
+        str(warmup / "user_memory_state.json") if critic_tag else None
+    )
+    assert result["critic_gae_lambda"] == 1.0
+    assert (root / trial / "launch").is_dir()
+
+    for preset, fmt in (
+        ("warmup_3user", "1"),
+        ("1user_27b", "1"),
+        ("3user_ensemble", "0"),
+    ):
+        invalid = check(*option, preset=preset, REQUIRE_ANSWER_FORMAT=fmt)
+        assert invalid.returncode == 2 and "--actor-gae-lambda" in invalid.stderr
+
+    stub_dir = tmp_path / "bin"
+    stub_dir.mkdir()
+    rjob = stub_dir / "rjob"
+    rjob.write_text(
+        '#!/bin/bash\nset -eu\n[[ " $* " == *" --dry-run True "* ]]\n'
+        'printf "%s\\n" "${@: -1}"\n'
+    )
+    rjob.chmod(0o755)
+    dry = subprocess.run(
+        [
+            "bash",
+            str(repo_root / "scripts/colbench/submit_colbench_vapo_4gpu_rjob.sh"),
+            "--arm",
+            "3user_ensemble",
+            "--critic-input",
+            critic_input,
+            *option,
+            "--dry-run",
+        ],
+        cwd=repo_root,
+        env={**os.environ, "PATH": f"{stub_dir}:{os.environ['PATH']}"},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert warmup.name in dry.stdout and trial in dry.stdout
+    assert "reuse-only" in dry.stdout
+    pod_cmd = dry.stdout.split("set -euo pipefail\n", maxsplit=1)[1]
+    assert "VAPO_MAIN_ARGS=(--actor-gae-lambda 1.0)" in pod_cmd
+    assert 'formal --check-config "${VAPO_MAIN_ARGS[@]}"' in pod_cmd
+    assert 'formal "${VAPO_MAIN_ARGS[@]}"' in pod_cmd
+    assert f".lock-{trial}" in pod_cmd
+    subprocess.run(["bash", "-n"], input=pod_cmd, text=True, check=True)
+
+
 def test_colbench_offline_eval_require_answer_format_and_vapo_fmt_isolation(
     monkeypatch,
 ):

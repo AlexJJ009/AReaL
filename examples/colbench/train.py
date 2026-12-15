@@ -232,6 +232,20 @@ def validate_colbench_recipe(config: ColBenchPPOConfig) -> None:
     actor = config.actor
     critic = config.critic
 
+    if config.vapo_actor_lambda1 and (
+        config.algorithm != "vapo"
+        or config.num_critic_only_steps != 0
+        or not econfig.require_answer_format
+        or len(econfig.user_pool or []) != 3
+        or config.experiment_mode != "formal"
+        or not config.trial_name.endswith("-lambda1")
+        or Path(config.cluster.fileroot).name != config.trial_name
+    ):
+        raise ValueError(
+            "vapo_actor_lambda1 requires formal three-user format-gated VAPO main "
+            "training in a separate -lambda1 trial"
+        )
+
     if econfig.prompt_format != "chat":
         raise ValueError(
             f"ColBench RL training requires econfig.prompt_format='chat', got {econfig.prompt_format!r}"
@@ -461,6 +475,16 @@ def validate_colbench_recipe(config: ColBenchPPOConfig) -> None:
             and isinstance(alpha_val, int | float)
             and math.isclose(float(alpha_val), 0.05, rel_tol=0.0, abs_tol=1e-9)
         )
+        if config.vapo_actor_lambda1:
+            has_valid_actor_gae = (
+                isinstance(actor.gae_lambda, float) and actor.gae_lambda == 1.0
+            )
+        else:
+            has_valid_actor_gae = (
+                actor.gae_lambda
+                == "areal.trainer.ppo.lambda_fn.vapo_length_adaptive_gae"
+                and has_valid_alpha
+            )
         if not (
             not actor.use_direct_dis_loss
             and not actor.use_sapo_loss
@@ -470,9 +494,7 @@ def validate_colbench_recipe(config: ColBenchPPOConfig) -> None:
             and actor.loss_reduction == "token_mean"
             and actor.discount == 1.0
             and actor.gae_timestep_unit == "token"
-            and actor.gae_lambda
-            == "areal.trainer.ppo.lambda_fn.vapo_length_adaptive_gae"
-            and has_valid_alpha
+            and has_valid_actor_gae
             and actor.critic_gae_lambda == 1.0
             and actor.reward_scaling == 1.0
             and actor.reward_bias == 0.0
@@ -500,7 +522,8 @@ def validate_colbench_recipe(config: ColBenchPPOConfig) -> None:
             raise ValueError(
                 "ColBench VAPO contract violated: expected eps_clip=0.2, "
                 "eps_clip_higher=0.28, token_mean loss, gamma=1.0, "
-                "vapo_length_adaptive_gae(alpha=0.05), critic_gae_lambda=1.0, "
+                "vapo_length_adaptive_gae(alpha=0.05) or explicit actor lambda=1.0, "
+                "critic_gae_lambda=1.0, "
                 "critic value clip=0.5, blind or paired Memory + Scenario critic, no UA actor changes/KL/ref"
             )
         adv_norm = actor.adv_norm
