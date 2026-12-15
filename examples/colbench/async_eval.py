@@ -20,6 +20,7 @@ from typing import Any
 
 from examples.colbench.env import (
     HUMAN_RESPONSE_CHAR_LIMIT,
+    apply_answer_format_gate,
     build_agent_messages,
     build_user_simulator_messages,
     compute_colbench_reward,
@@ -238,12 +239,12 @@ def _eval_one_task(
         test_cases,
         timeout_s=unit_test_timeout,
     )
-    if require_answer_format and not has_answer_format:
-        pass_frac = 0.0
-        strict_pass = False
-    else:
-        pass_frac = float(raw_pass_frac)
-        strict_pass = bool(raw_strict_pass)
+    pass_frac, strict_pass = apply_answer_format_gate(
+        raw_pass_frac,
+        raw_strict_pass,
+        require_answer_format=require_answer_format,
+        has_answer_format=has_answer_format,
+    )
     return {
         "task_idx": task_idx,
         "user": user_entry.name,

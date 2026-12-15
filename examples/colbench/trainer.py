@@ -584,7 +584,15 @@ class ColBenchPPOTrainer(PPOTrainer):
             train_snap = {
                 k: float(v)
                 for k, v in stats.items()
-                if k in ("rollout/reward", "rollout/pass_frac", "rollout/strict_pass")
+                if k
+                in (
+                    "rollout/reward",
+                    "rollout/pass_frac",
+                    "rollout/strict_pass",
+                    "rollout/raw_strict_pass",
+                    "rollout/raw_pass_frac",
+                    "rollout/format_valid",
+                )
                 and isinstance(v, int | float)
                 and not isinstance(v, bool)
             }
@@ -642,6 +650,9 @@ class ColBenchPPOTrainer(PPOTrainer):
             ("train/reward_mean", "rollout/reward"),
             ("train/pass_frac", "rollout/pass_frac"),
             ("train/strict_pass", "rollout/strict_pass"),
+            ("train/raw_pass_frac", "rollout/raw_pass_frac"),
+            ("train/raw_strict_pass", "rollout/raw_strict_pass"),
+            ("train/format_valid", "rollout/format_valid"),
         ):
             val = stats.get(src_k)
             if isinstance(val, int | float) and not isinstance(val, bool):

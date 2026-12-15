@@ -1050,6 +1050,65 @@ def test_3epoch_230step_ckpt10_cli_isolation_and_23ckpt_prune(
     assert not (cri_dir / "recover_checkpoint").exists()
 
 
+@pytest.mark.parametrize("evaluation", [False, True])
+@pytest.mark.parametrize(
+    "require_format,submitted,score",
+    [(True, False, 0.0), (True, True, 1.0), (False, False, 1.0)],
+)
+def test_colbench_submission_scores_match_reward_and_diagnostics(
+    tmp_path: Path,
+    monkeypatch,
+    evaluation: bool,
+    require_format: bool,
+    submitted: bool,
+    score: float,
+) -> None:
+    from unittest.mock import Mock
+
+    from examples.colbench import workflow
+
+    tracker = Mock()
+    monkeypatch.setattr(workflow.stats_tracker, "get", lambda scope: tracker)
+    tok = FakeChatMLTokenizer()
+    user = {
+        "name": "test-user",
+        "user_llm": "openai/Qwen/Qwen3-4B-Instruct-2507",
+        "user_llm_base_url": "http://127.0.0.1:23001/v1",
+    }
+    wf = ColBenchRolloutWorkflow(
+        econfig={
+            **user,
+            "max_steps": 1,
+            "user_pool": [user],
+            "require_answer_format": require_format,
+        },
+        gconfig={"max_new_tokens": 256, "temperature": 1.0},
+        tokenizer_path=tok,
+        evaluation=evaluation,
+        dump_dir=str(tmp_path),
+    )
+    code = "def add(a, b): return a + b"
+    task = {
+        "task_id": 1,
+        "problem_description": "Write add(a, b).",
+        "ground_truth": code,
+        "test_cases": {"t1": "add(1, 2)"},
+    }
+    reply = ("I WANT TO ANSWER:\n" if submitted else "") + code
+    result = asyncio.run(
+        wf.arun_episode(FakeInferenceEngine(tok, [(reply, True)]), task)
+    )
+    assert result["rewards"].item() == score
+    logged = tracker.scalar.call_args.kwargs
+    assert logged["format_zeroed"] == float(require_format and not submitted)
+    record = json.loads(next(tmp_path.glob("*.json")).read_text())
+    for key in ("pass_frac", "strict_pass"):
+        assert logged[key] == record[key] == score
+        assert logged[f"raw_{key}"] == record[f"raw_{key}"] == 1.0
+        if not evaluation:
+            assert logged[f"user_test-user/{key}"] == score
+
+
 def test_require_answer_format_turn10_gate_cli_and_dedup(tmp_path: Path, monkeypatch):
     """Verify format-validation reward switch (`require_answer_format`),
     `-fmt` CLI directory isolation on all 3 target arms, and eval task_idx dedup."""

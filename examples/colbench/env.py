@@ -333,6 +333,19 @@ def grade_python_solution(
     return frac, (correct == total)
 
 
+def apply_answer_format_gate(
+    pass_frac: float,
+    strict_pass: bool,
+    *,
+    require_answer_format: bool,
+    has_answer_format: bool,
+) -> tuple[float, bool]:
+    """Apply the submission requirement to both unit-test metrics."""
+    if require_answer_format and not has_answer_format:
+        return 0.0, False
+    return float(pass_frac), bool(strict_pass)
+
+
 def compute_colbench_reward(
     pass_frac: float,
     strict_pass: bool,
@@ -344,7 +357,7 @@ def compute_colbench_reward(
     """Map ``(pass_frac, strict_pass)`` to scalar RL reward with optional format gate.
 
     When ``require_answer_format=True`` (analogous to ``\\boxed{}`` format gating in
-    math RLVR), episodes whose final turn lacks an explicit ``I want to answer:``
+    math RLVR), episodes whose final turn lacks an explicit ``I WANT TO ANSWER:``
     tag receive ``0.0`` reward across the entire trajectory.
     """
     if reward_mode not in VALID_REWARD_MODES:
@@ -352,8 +365,12 @@ def compute_colbench_reward(
             f"Unsupported reward_mode={reward_mode!r}, expected one of "
             f"{sorted(VALID_REWARD_MODES)}"
         )
-    if require_answer_format and not has_answer_format:
-        return 0.0
+    pass_frac, strict_pass = apply_answer_format_gate(
+        pass_frac,
+        strict_pass,
+        require_answer_format=require_answer_format,
+        has_answer_format=has_answer_format,
+    )
     if reward_mode == "pass_frac":
         return float(pass_frac)
     return 1.0 if strict_pass else 0.0
