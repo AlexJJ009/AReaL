@@ -1843,3 +1843,159 @@ def test_colbench_vapo_standalone_recipe_seed_isolation_and_launchers(
             in dry.stdout
         )
         assert "--privileged" not in dry.stdout
+
+
+def test_colbench_offline_eval_require_answer_format_and_vapo_fmt_isolation(
+    monkeypatch,
+):
+    """Offline Stage-1/Stage-2 evaluators enforce Turn-10 format gate when enabled,
+    and VAPO `--require-answer-format 1` isolates warmup dir and passes `--require-answer-format`."""
+    import subprocess
+
+    from examples.colbench import async_eval
+    from examples.tau2.user_memory import UserPoolEntry
+    from scripts.benchmark.eval import eval_colbench_backend as cb
+
+    task = {
+        "problem_description": "Write add(a, b).",
+        "ground_truth": "def add(a, b):\n    return a + b\n",
+        "test_cases": {"t1": "add(1, 2)", "t2": "add(3, 4)"},
+    }
+
+    # 1. Stage-2 run_single_episode: Turn-1 unformatted (max_steps=1) -> gated to 0.0
+    monkeypatch.setattr(
+        cb,
+        "_chat_complete",
+        lambda *a, **kw: ("```python\ndef add(a, b):\n    return a + b\n```", 10, 12),
+    )
+    rec_raw = cb.run_single_episode(
+        0,
+        task,
+        agent_url="http://127.0.0.1:1",
+        agent_model="m",
+        user_url="http://127.0.0.1:2",
+        user_model="u",
+        user_api_key="k",
+        user_disable_thinking=True,
+        max_steps=1,
+        require_answer_format=False,
+    )
+    rec_fmt = cb.run_single_episode(
+        0,
+        task,
+        agent_url="http://127.0.0.1:1",
+        agent_model="m",
+        user_url="http://127.0.0.1:2",
+        user_model="u",
+        user_api_key="k",
+        user_disable_thinking=True,
+        max_steps=1,
+        require_answer_format=True,
+    )
+    assert rec_raw["strict_pass"] == 1.0 and rec_raw["has_answer_format"] is False
+    assert (
+        rec_fmt["strict_pass"] == 0.0
+        and rec_fmt["pass_frac"] == 0.0
+        and rec_fmt["raw_strict_pass"] == 1.0
+        and rec_fmt["has_answer_format"] is False
+    )
+
+    # With explicit I WANT TO ANSWER: tag on Turn 1 -> passes under format gate!
+    monkeypatch.setattr(
+        cb,
+        "_chat_complete",
+        lambda *a, **kw: (
+            "I WANT TO ANSWER:\n```python\ndef add(a, b):\n    return a + b\n```",
+            10,
+            15,
+        ),
+    )
+    rec_ok = cb.run_single_episode(
+        0,
+        task,
+        agent_url="http://127.0.0.1:1",
+        agent_model="m",
+        user_url="http://127.0.0.1:2",
+        user_model="u",
+        user_api_key="k",
+        user_disable_thinking=True,
+        max_steps=1,
+        require_answer_format=True,
+    )
+    assert rec_ok["strict_pass"] == 1.0 and rec_ok["has_answer_format"] is True
+
+    # 2. Stage-1 async_eval._eval_one_task: same format gate
+    monkeypatch.setattr(
+        async_eval,
+        "_http_post_json",
+        lambda *a, **kw: {
+            "choices": [
+                {
+                    "message": {
+                        "content": "```python\ndef add(a, b):\n    return a + b\n```"
+                    }
+                }
+            ],
+            "usage": {"completion_tokens": 12},
+        },
+    )
+    u_entry = UserPoolEntry(
+        name="qwen38-27b",
+        user_llm="openai/Qwen/Qwen3.8-27B-FP8",
+        user_llm_base_url="http://127.0.0.1:23000/v1",
+        user_llm_api_key_env="TAU2_LOCAL_USER_API_KEY",
+    )
+    s1_fmt = async_eval._eval_one_task(
+        0,
+        task,
+        policy_base_url="http://127.0.0.1:1",
+        policy_model_name="m",
+        policy_api_key="k",
+        user_entry=u_entry,
+        max_steps=1,
+        max_completion_tokens=64,
+        temperature=0.0,
+        prompt_format="chat",
+        human_char_limit=400,
+        unit_test_timeout=5.0,
+        request_timeout=10.0,
+        require_answer_format=True,
+    )
+    assert (
+        s1_fmt["strict_pass"] == 0.0
+        and s1_fmt["pass_frac"] == 0.0
+        and s1_fmt["raw_strict_pass"] == 1.0
+        and s1_fmt["has_answer_format"] is False
+    )
+
+    # 3. VAPO RJob submitter --require-answer-format 1 isolates warmup dir and passes flag to offline eval
+    repo_root = Path(__file__).resolve().parents[1]
+    dry = subprocess.run(
+        [
+            "bash",
+            str(
+                repo_root / "scripts" / "colbench" / "submit_colbench_vapo_4gpu_rjob.sh"
+            ),
+            "--arm",
+            "3user_ensemble",
+            "--require-answer-format",
+            "1",
+            "--node-tag",
+            "0111",
+            "--priority",
+            "3",
+            "--dry-run",
+        ],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "warmup-vapo-3user-colbench-s30-fmt" in dry.stdout
+    assert "colbench-vapo-3user-w30-fmt" in dry.stdout
+    assert "fmt_gate=1" in dry.stdout
+    assert "--privileged" not in dry.stdout
+    script_txt = (
+        repo_root / "scripts" / "colbench" / "submit_colbench_vapo_4gpu_rjob.sh"
+    ).read_text(encoding="utf-8")
+    assert "eval_fmt_args=(--require-answer-format)" in script_txt

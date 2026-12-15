@@ -410,6 +410,7 @@ def evaluate_unseen_best_latest(
     per_gpu_concurrency: int = 192,
     test_file_override: str | None = None,
     num_eval_tasks_override: int | None = None,
+    require_answer_format: bool = False,
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Run Stage-2 Unseen evaluation on Stage-1 `best` and `latest` Actor checkpoints."""
@@ -587,6 +588,7 @@ def evaluate_unseen_best_latest(
                                 temperature=float(settings["temperature"]),
                                 prompt_format=str(settings["prompt_format"]),
                                 agent_max_tokens=int(settings["max_completion_tokens"]),
+                                require_answer_format=require_answer_format,
                             )
                             with locks_by_user[uname]:
                                 wf = files_by_user[uname]
@@ -719,6 +721,7 @@ def evaluate_unseen_best_latest(
                             temperature=float(settings["temperature"]),
                             prompt_format=str(settings["prompt_format"]),
                             agent_max_tokens=int(settings["max_completion_tokens"]),
+                            require_answer_format=require_answer_format,
                         ): idx
                         for idx, t in todo
                     }
@@ -798,6 +801,11 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--per-gpu-concurrency", type=int, default=192)
     parser.add_argument("--test-file", default=None)
     parser.add_argument("--num-eval-tasks", type=int, default=None)
+    parser.add_argument(
+        "--require-answer-format",
+        action="store_true",
+        help="Require explicit 'I WANT TO ANSWER:' tag in Stage-2 Unseen eval (0.0 if missing).",
+    )
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
 
@@ -816,6 +824,7 @@ def main(argv: list[str] | None = None) -> None:
         per_gpu_concurrency=args.per_gpu_concurrency,
         test_file_override=args.test_file,
         num_eval_tasks_override=args.num_eval_tasks,
+        require_answer_format=args.require_answer_format,
         dry_run=args.dry_run,
     )
     print(json.dumps(summary, indent=2), flush=True)

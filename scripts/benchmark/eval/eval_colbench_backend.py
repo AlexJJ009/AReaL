@@ -40,6 +40,7 @@ from examples.colbench.env import (
     VALID_PROMPT_FORMATS,
     build_agent_messages,
     build_user_simulator_messages,
+    extract_explicit_answer_tag,
     extract_python_code,
     format_dialogue_history,
     grade_python_solution,
@@ -529,6 +530,7 @@ def run_single_episode(
     temperature: float = 0.0,
     prompt_format: str = "chat",
     agent_max_tokens: int = 2048,
+    require_answer_format: bool = False,
 ) -> dict:
     """Run one ColBench-Backend episode (up to max_steps turns) and grade unit tests."""
     if prompt_format not in VALID_PROMPT_FORMATS:
@@ -548,6 +550,7 @@ def run_single_episode(
     user_chars = 0
     empty_asst = False
     answered_early = False
+    has_answer_format = False
     answer_code = ""
     steps = 0
 
@@ -571,10 +574,13 @@ def run_single_episode(
 
         if is_final:
             answered_early = True
+            has_answer_format = True
             answer_code = extracted_answer
             break
         if step_idx >= max_steps:
-            answer_code = reply
+            tag_ok, tag_code = extract_explicit_answer_tag(raw_reply)
+            has_answer_format = tag_ok
+            answer_code = tag_code if tag_ok else reply
             break
 
         user_messages = build_user_simulator_messages(
@@ -597,12 +603,24 @@ def run_single_episode(
         user_chars += len(u_trunc)
         history.append({"role": "user", "content": u_trunc})
 
-    pass_frac, strict_pass = grade_python_solution(hidden_info, answer_code, test_cases)
+    raw_pass_frac, raw_strict_pass = grade_python_solution(
+        hidden_info, answer_code, test_cases
+    )
+    if require_answer_format and not has_answer_format:
+        pass_frac = 0.0
+        strict_pass = False
+    else:
+        pass_frac = float(raw_pass_frac)
+        strict_pass = bool(raw_strict_pass)
     return {
         "task_idx": task_idx,
         "prompt_format": prompt_format,
         "pass_frac": pass_frac,
         "strict_pass": 1.0 if strict_pass else 0.0,
+        "raw_pass_frac": float(raw_pass_frac),
+        "raw_strict_pass": 1.0 if raw_strict_pass else 0.0,
+        "has_answer_format": bool(has_answer_format),
+        "require_answer_format": bool(require_answer_format),
         "steps": steps,
         "hit_max_steps": not answered_early,
         "empty_asst": empty_asst,
@@ -640,10 +658,23 @@ def summarize_records(records: list[dict]) -> dict[str, float]:
     losses = [r for r in records if r["strict_pass"] < 0.5]
     w_tok = sum(r["asst_tokens"] for r in wins) / len(wins) if wins else 0.0
     l_tok = sum(r["asst_tokens"] for r in losses) / len(losses) if losses else 0.0
+
+    def _has_fmt(rec: dict) -> bool:
+        if "has_answer_format" in rec:
+            return bool(rec["has_answer_format"])
+        return not bool(rec.get("hit_max_steps", False))
+
     return {
         "n": float(n),
         "strict_pass": sum(r["strict_pass"] for r in records) / n,
         "pass_frac": sum(r["pass_frac"] for r in records) / n,
+        "format_valid_pct": 100.0 * sum(1 for r in records if _has_fmt(r)) / n,
+        "format_strict_pass": sum(
+            r["strict_pass"] if _has_fmt(r) else 0.0 for r in records
+        )
+        / n,
+        "format_pass_frac": sum(r["pass_frac"] if _has_fmt(r) else 0.0 for r in records)
+        / n,
         "avg_steps": sum(r["steps"] for r in records) / n,
         "asst_tok_mean": sum(r["asst_tokens"] for r in records) / n,
         "asst_tok_win": w_tok,

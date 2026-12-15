@@ -23,6 +23,7 @@ from examples.colbench.env import (
     build_agent_messages,
     build_user_simulator_messages,
     compute_colbench_reward,
+    extract_explicit_answer_tag,
     grade_python_solution,
     parse_agent_reply,
 )
@@ -144,6 +145,7 @@ def _eval_one_task(
     human_char_limit: int,
     unit_test_timeout: float,
     request_timeout: float,
+    require_answer_format: bool = False,
 ) -> dict[str, Any]:
     problem_desc = str(task["problem_description"])
     hidden_info = str(task["ground_truth"])
@@ -168,6 +170,7 @@ def _eval_one_task(
     asst_tokens = 0
     user_chars = 0
     answered_early = False
+    has_answer_format = False
     empty_asst = False
     answer_code = ""
 
@@ -197,10 +200,13 @@ def _eval_one_task(
 
         if is_final:
             answered_early = True
+            has_answer_format = True
             answer_code = extracted
             break
         if step_idx >= max_steps:
-            answer_code = reply
+            tag_ok, tag_code = extract_explicit_answer_tag(raw_reply)
+            has_answer_format = tag_ok
+            answer_code = tag_code if tag_ok else reply
             break
 
         u_msgs = build_user_simulator_messages(
@@ -226,17 +232,26 @@ def _eval_one_task(
         user_chars += len(u_trunc)
         history.append({"role": "user", "content": u_trunc})
 
-    pass_frac, strict_pass = grade_python_solution(
+    raw_pass_frac, raw_strict_pass = grade_python_solution(
         hidden_info,
         answer_code,
         test_cases,
         timeout_s=unit_test_timeout,
     )
+    if require_answer_format and not has_answer_format:
+        pass_frac = 0.0
+        strict_pass = False
+    else:
+        pass_frac = float(raw_pass_frac)
+        strict_pass = bool(raw_strict_pass)
     return {
         "task_idx": task_idx,
         "user": user_entry.name,
         "pass_frac": float(pass_frac),
         "strict_pass": 1.0 if strict_pass else 0.0,
+        "raw_pass_frac": float(raw_pass_frac),
+        "raw_strict_pass": 1.0 if raw_strict_pass else 0.0,
+        "has_answer_format": bool(has_answer_format),
         "steps": steps,
         "hit_max_steps": 0.0 if answered_early else 1.0,
         "empty_asst": 1.0 if empty_asst else 0.0,
@@ -263,6 +278,7 @@ def evaluate_seen_users_on_dedicated_server(
     request_timeout: float = 120.0,
     policy_api_key: str = "EMPTY",
     skip_weight_reload: bool = False,
+    require_answer_format: bool = False,
 ) -> dict[str, Any]:
     """Reload checkpoint weights on GPU 0 and evaluate all Seen users in parallel."""
     t0 = time.time()
@@ -297,6 +313,7 @@ def evaluate_seen_users_on_dedicated_server(
                 human_char_limit=human_char_limit,
                 unit_test_timeout=unit_test_timeout,
                 request_timeout=request_timeout,
+                require_answer_format=require_answer_format,
             )
             for idx, task in enumerate(tasks)
             for u_entry in eval_users
@@ -308,6 +325,9 @@ def evaluate_seen_users_on_dedicated_server(
     metrics: dict[str, float] = {}
     user_strict_means: list[float] = []
     user_frac_means: list[float] = []
+    user_raw_strict_means: list[float] = []
+    user_raw_frac_means: list[float] = []
+    user_fmt_means: list[float] = []
     user_rew_means: list[float] = []
     user_step_means: list[float] = []
     user_tok_means: list[float] = []
@@ -318,10 +338,17 @@ def evaluate_seen_users_on_dedicated_server(
         n = max(1, len(recs))
         u_strict = sum(r["strict_pass"] for r in recs) / n
         u_frac = sum(r["pass_frac"] for r in recs) / n
+        u_raw_strict = sum(r.get("raw_strict_pass", r["strict_pass"]) for r in recs) / n
+        u_raw_frac = sum(r.get("raw_pass_frac", r["pass_frac"]) for r in recs) / n
+        u_fmt = sum(1.0 if r.get("has_answer_format", True) else 0.0 for r in recs) / n
         u_rew = (
             sum(
                 compute_colbench_reward(
-                    r["pass_frac"], r["strict_pass"] >= 0.5, reward_mode=reward_mode
+                    r["pass_frac"],
+                    r["strict_pass"] >= 0.5,
+                    reward_mode=reward_mode,
+                    require_answer_format=require_answer_format,
+                    has_answer_format=bool(r.get("has_answer_format", True)),
                 )
                 for r in recs
             )
@@ -333,6 +360,9 @@ def evaluate_seen_users_on_dedicated_server(
 
         metrics[f"eval/{uname}/strict_pass"] = u_strict
         metrics[f"eval/{uname}/pass_frac"] = u_frac
+        metrics[f"eval/{uname}/raw_strict_pass"] = u_raw_strict
+        metrics[f"eval/{uname}/raw_pass_frac"] = u_raw_frac
+        metrics[f"eval/{uname}/format_valid"] = u_fmt
         metrics[f"eval/{uname}/reward_mean"] = u_rew
         metrics[f"eval/{uname}/num_turns"] = u_steps
         metrics[f"eval/{uname}/asst_tokens"] = u_toks
@@ -340,6 +370,9 @@ def evaluate_seen_users_on_dedicated_server(
 
         user_strict_means.append(u_strict)
         user_frac_means.append(u_frac)
+        user_raw_strict_means.append(u_raw_strict)
+        user_raw_frac_means.append(u_raw_frac)
+        user_fmt_means.append(u_fmt)
         user_rew_means.append(u_rew)
         user_step_means.append(u_steps)
         user_tok_means.append(u_toks)
@@ -347,6 +380,9 @@ def evaluate_seen_users_on_dedicated_server(
     k_users = len(eval_users)
     metrics["eval/strict_pass"] = sum(user_strict_means) / k_users
     metrics["eval/pass_frac"] = sum(user_frac_means) / k_users
+    metrics["eval/raw_strict_pass"] = sum(user_raw_strict_means) / k_users
+    metrics["eval/raw_pass_frac"] = sum(user_raw_frac_means) / k_users
+    metrics["eval/format_valid"] = sum(user_fmt_means) / k_users
     metrics["eval/reward_mean"] = sum(user_rew_means) / k_users
     metrics["eval/num_turns"] = sum(user_step_means) / k_users
     metrics["eval/asst_tokens"] = sum(user_tok_means) / k_users

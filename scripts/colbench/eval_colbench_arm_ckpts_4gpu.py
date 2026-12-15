@@ -434,6 +434,7 @@ def evaluate_all_checkpoints(
     finalize_staging: bool = False,
     prune_non_best_latest: bool = False,
     prune_recover: bool = False,
+    require_answer_format: bool = False,
 ) -> dict[str, Any]:
     if not policy_urls:
         raise ValueError("policy_urls must contain at least one SGLang server URL")
@@ -497,6 +498,7 @@ def evaluate_all_checkpoints(
                 human_char_limit=int(settings["human_response_char_limit"]),
                 unit_test_timeout=float(settings["unit_test_timeout"]),
                 request_timeout=float(settings["request_timeout"]),
+                require_answer_format=require_answer_format,
             )
             write_evidence_atomic(
                 run_root,
@@ -642,6 +644,11 @@ def main(argv: list[str] | None = None) -> None:
         help="Delete all step checkpoints except 3-Seen-user best and latest before finalizing Drive backup.",
     )
     parser.add_argument("--prune-recover", action="store_true")
+    parser.add_argument(
+        "--require-answer-format",
+        action="store_true",
+        help="Require explicit 'I WANT TO ANSWER:' tag in offline Seen eval (0.0 if missing).",
+    )
     args = parser.parse_args(argv)
 
     repo_root = Path(__file__).resolve().parents[2]
@@ -669,6 +676,7 @@ def main(argv: list[str] | None = None) -> None:
         finalize_staging=args.finalize_staging,
         prune_non_best_latest=args.prune_non_best_latest,
         prune_recover=args.prune_recover,
+        require_answer_format=args.require_answer_format,
     )
     print(
         f"[4GPU-CkptEval] Completed {summary['num_evaluated_checkpoints']} checkpoints "

@@ -212,8 +212,8 @@ NUM_CPUS="${NUM_CPUS:-32}"
 MEM_MIB="${MEM_MIB:-393216}"
 PRIVILEGED=0
 
-WARMUP_3USER_ARM="warmup-vapo-3user-colbench-s${WARMUP_STEPS}"
-WARMUP_1USER_ARM="warmup-vapo-1user-27b-colbench-s${WARMUP_STEPS}"
+WARMUP_3USER_ARM="warmup-vapo-3user-colbench-s${WARMUP_STEPS}${FMT_TAG}"
+WARMUP_1USER_ARM="warmup-vapo-1user-27b-colbench-s${WARMUP_STEPS}${FMT_TAG}"
 ARM_VAPO_3USER="colbench-vapo-3user-w${WARMUP_STEPS}${SUFFIX_TAG}"
 ARM_VAPO_1USER="colbench-vapo-1user-27b-w${WARMUP_STEPS}${SUFFIX_TAG}"
 
@@ -467,6 +467,10 @@ eval_and_prune_vapo_arm() {
     return 1
   fi
 
+  local -a eval_fmt_args=()
+  if [[ "$REQUIRE_ANSWER_FORMAT" -eq 1 ]]; then
+    eval_fmt_args=(--require-answer-format)
+  fi
   local eval_rc=0
   \$REPO/.venv/bin/python -u \$REPO/scripts/colbench/eval_colbench_arm_ckpts_4gpu.py \
     --run-root "\${arm_root}" \
@@ -475,6 +479,7 @@ eval_and_prune_vapo_arm() {
     --wait-final-globalstep "$FINAL_GLOBALSTEP" \
     --best-metric "\${arm_best_metric}" \
     \${arm_seen_args[@]+"\${arm_seen_args[@]}"} \
+    \${eval_fmt_args[@]+"\${eval_fmt_args[@]}"} \
     --prune-non-best-latest \
     --finalize-staging \
     --prune-recover \
@@ -488,6 +493,7 @@ eval_and_prune_vapo_arm() {
       --policy-urls "http://127.0.0.1:30091" \
       --user-pool "\${arm_unseen_pool}" \
       --per-gpu-concurrency "$STAGE2_EVAL_CONCURRENCY" \
+      \${eval_fmt_args[@]+"\${eval_fmt_args[@]}"} \
       2>&1 | tee -a "\${arm_root}/launch/post_train_unseen_eval.log" || eval_rc=\$?
   fi
   stop_post_eval_servers
