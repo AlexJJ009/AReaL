@@ -37,13 +37,13 @@ Usage:
 
 Options:
   --arm <name>                  VAPO arm: 3user_ensemble (VAPO + Ensemble Users) or 1user_27b (VAPO + Single User)
-  --critic-input <name>         blind (default) or memory_scenario (3 users, format gate)
+  --critic-input <name>         blind (default), memory_scenario or scenario (30-step Scenario warmup + --no-adv-center)
   --actor-gae-lambda 1.0        Three-user or single-27B fmt main-training ablation. Reuse a completed warmup.
   --actor-gae-alpha 1.5         Use SAO actor GAE with a completed blind three-user fmt warmup.
   --no-adv-center               Keep batch std. May pair with --actor-gae-lambda 1.0 or --defer-memory.
   --no-adv-norm                 Disable actor advantage normalization. Reuse the completed blind three-user fmt warmup.
   --defer-memory                With memory_scenario, warm up on Scenario only and start main training with empty memory.
-  --warmup-steps <int>          Stage-A Value-Pretraining steps [default: 30]
+  --warmup-steps <int>          Stage-A steps [default: 30]. Use 0 with memory_scenario and --no-adv-center for a cold start.
   --warmup-seed <int>           Stage-A randomized task shuffle seed [default: 10042] (must != --seed)
   --seed <int>                  Stage-B seed [default: 42]. Other seeds reuse a completed three-user warmup unless --defer-memory is set.
   --train-steps <int>           Stage-B full Actor+Critic update steps [default: 160]
@@ -108,7 +108,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     --critic-input)
       if [[ -z "${2:-}" ]]; then
-        echo "ERROR: --critic-input requires blind or memory_scenario" >&2
+        echo "ERROR: --critic-input requires blind, memory_scenario or scenario" >&2
         exit 2
       fi
       VAPO_CRITIC_INPUT="$2"
@@ -237,8 +237,8 @@ case "${TARGET_ARM}" in
     ;;
 esac
 
-if ! [[ "${WARMUP_STEPS}" =~ ^[1-9][0-9]*$ ]]; then
-  echo "ERROR: --warmup-steps must be a positive integer (got ${WARMUP_STEPS})" >&2
+if ! [[ "${WARMUP_STEPS}" =~ ^(0|[1-9][0-9]*)$ ]]; then
+  echo "ERROR: --warmup-steps must be a nonnegative integer (got ${WARMUP_STEPS})" >&2
   exit 2
 fi
 if ! [[ "${TRAIN_STEPS}" =~ ^[1-9][0-9]*$ ]] || ! [[ "${TRAIN_EPOCHS}" =~ ^[1-9][0-9]*$ ]] || ! [[ "${CHECKPOINT_EVERY}" =~ ^[1-9][0-9]*$ ]]; then
@@ -249,7 +249,7 @@ if (( TRAIN_STEPS > TRAIN_EPOCHS * 78 )); then
   echo "ERROR: --train-steps (${TRAIN_STEPS}) exceeds --train-epochs (${TRAIN_EPOCHS}) * 78 = $(( TRAIN_EPOCHS * 78 ))" >&2
   exit 2
 fi
-if [[ "${WARMUP_SEED}" == "${MAIN_SEED}" ]]; then
+if [[ "${WARMUP_STEPS}" != 0 && "${WARMUP_SEED}" == "${MAIN_SEED}" ]]; then
   echo "ERROR: --warmup-seed (${WARMUP_SEED}) must differ from --seed (${MAIN_SEED})" >&2
   exit 2
 fi
@@ -304,6 +304,14 @@ if ! [[ "${MAIN_SEED}" =~ ^(0|[1-9][0-9]*)$ ]]; then
   echo "ERROR: MAIN_SEED must be a non-negative integer" >&2
   exit 2
 fi
+if [[ "${VAPO_CRITIC_INPUT}" == scenario || "${WARMUP_STEPS}" == 0 ]]; then
+  if [[ -z "${NO_CENTER_TAG}" || -n "${LAMBDA_TAG}${DEFER_TAG}" || "${TRAIN_STEPS}" != 160 ||
+        ( "${VAPO_CRITIC_INPUT}" == scenario && "${WARMUP_STEPS}" != 30 ) ||
+        ( "${WARMUP_STEPS}" == 0 && "${VAPO_CRITIC_INPUT}" != memory_scenario ) ]]; then
+    echo "ERROR: Scenario-only needs 30 warmup steps, zero warmup needs memory_scenario. Both require 160 steps and --no-adv-center alone." >&2
+    exit 2
+  fi
+fi
 SEED_TAG=""
 if [[ "${MAIN_SEED}" != 42 ]]; then
   SEED_TAG="-seed${MAIN_SEED}"
@@ -317,6 +325,10 @@ fi
 CRITIC_TAG=""
 case "${VAPO_CRITIC_INPUT}" in
   blind) ;;
+  scenario)
+    CRITIC_TAG="-scenario"
+    DEFAULT_JOB_BASE="lgx-colbench-vapo-3user-scenario-4gpu"
+    ;;
   memory_scenario)
     if [[ "${CANON_ARM}" != 3user_ensemble || "${REQUIRE_ANSWER_FORMAT}" != 1 ]]; then
       echo "ERROR: memory_scenario requires --arm 3user_ensemble --require-answer-format 1" >&2
@@ -365,7 +377,13 @@ else
   TARGET_DIR="${ARM_VAPO_1USER}${MAIN_TAG}"
 fi
 
-WARMUP_FINAL_GLOBALSTEP="$(( WARMUP_STEPS - 1 ))"
+if [[ "${WARMUP_STEPS}" == 0 ]]; then
+  WARMUP_3USER_ARM=""
+  WARMUP_DIR=""
+  WARMUP_FINAL_GLOBALSTEP=""
+else
+  WARMUP_FINAL_GLOBALSTEP="$(( WARMUP_STEPS - 1 ))"
+fi
 FINAL_GLOBALSTEP="$(( TRAIN_STEPS - 1 ))"
 EXPECTED_CKPTS=$(( (TRAIN_STEPS + CHECKPOINT_EVERY - 1) / CHECKPOINT_EVERY ))
 AUTO_BETWEEN_GIB=$(( EXPECTED_CKPTS * 8 + 34 ))
@@ -408,7 +426,11 @@ fi
 
 echo "=== [ColBench VAPO 4-GPU Plan] ==="
 echo "  arm             : ${CANON_ARM} (users=${USERS_MODE})"
-echo "  stage_a_warmup  : ${WARMUP_DIR} (steps=${WARMUP_STEPS}, warmup_seed=${WARMUP_SEED}, ${WARMUP_CRITIC_INPUT} critic${REUSE_ONLY:+, reuse-only})"
+if [[ "${WARMUP_STEPS}" == 0 ]]; then
+  echo "  stage_a_warmup  : skipped (base model critic, empty memory)"
+else
+  echo "  stage_a_warmup  : ${WARMUP_DIR} (steps=${WARMUP_STEPS}, warmup_seed=${WARMUP_SEED}, ${WARMUP_CRITIC_INPUT} critic${REUSE_ONLY:+, reuse-only})"
+fi
 echo "  stage_b_vapo    : ${TARGET_DIR} (epochs=${TRAIN_EPOCHS}, steps=${TRAIN_STEPS}, main_seed=${MAIN_SEED}, ckpt_every=${CHECKPOINT_EVERY}, fmt_gate=${REQUIRE_ANSWER_FORMAT})"
 echo "  stage_1_seen    : best_metric=${BEST_METRIC} -> prune to best+latest"
 echo "  stage_2_unseen  : pool=${UNSEEN_POOL} (enabled=${POST_TRAIN_UNSEEN_EVAL}, archive_mode=${POST_EVAL_ARCHIVE_MODE})"
@@ -689,7 +711,9 @@ VAPO_MAIN_ARGS=(${VAPO_MAIN_ARGS[*]})
   fi
   env "\${VAPO_ENV[@]}" bash "\$REPO/scripts/colbench/run_colbench_vapo.sh" "$MAIN_PRESET" formal --check-config "\${VAPO_MAIN_ARGS[@]}" >/dev/null
 
-  if [[ -n "${REUSE_ONLY}" ]]; then
+  if [[ "$WARMUP_STEPS" == 0 ]]; then
+    echo "=== Skipping Stage-A, starting from base model with empty memory ==="
+  elif [[ -n "${REUSE_ONLY}" ]]; then
     echo "=== Reusing completed Stage-A VAPO Value-Pretraining ($WARMUP_DIR globalstep${WARMUP_FINAL_GLOBALSTEP}) ==="
   elif find "\$STUDY_ROOT/$WARMUP_DIR/checkpoints" -type d -path "*/critic/*globalstep${WARMUP_FINAL_GLOBALSTEP}" 2>/dev/null | grep -q .; then
     if [[ "$WARMUP_CRITIC_INPUT" == memory_scenario && ! -s "\$STUDY_ROOT/$WARMUP_DIR/user_memory_state.json" ]]; then

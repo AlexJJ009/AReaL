@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from examples.colbench.env import (
@@ -283,6 +284,8 @@ class ColBenchPPOConfig(PPOConfig):
     vapo_actor_lambda1: bool = False
     vapo_actor_sao: bool = False
     vapo_defer_memory: bool = False
+    vapo_scenario_only: bool = False
+    vapo_no_warmup: bool = False
     experiment_mode: str = "formal"
     train_batch_episodes: int = 128
     effective_episodes: int | None = None
@@ -352,6 +355,67 @@ class ColBenchPPOConfig(PPOConfig):
             and not self.critic_user_memory
         )
 
+    def validate_vapo_critic_controls(self) -> None:
+        """Reserve the two main-only critic trials and enforce their initial states."""
+        scenario = "colbench-vapo-3user-scenario-w30-fmt"
+        cold = "colbench-vapo-3user-ms-w0-fmt"
+        root = Path(self.cluster.fileroot)
+        if not (self.vapo_scenario_only or self.vapo_no_warmup):
+            if self.trial_name.startswith((scenario, cold)) or root.name.startswith(
+                (scenario, cold)
+            ):
+                raise ValueError(
+                    "Reserved VAPO trial requires vapo_scenario_only or vapo_no_warmup"
+                )
+            return
+
+        trial = scenario if self.vapo_scenario_only else cold
+        if self.seed != 42:
+            trial += f"-seed{self.seed}"
+        trial += "-nocenter"
+        if (
+            self.vapo_scenario_only
+            and self.vapo_no_warmup
+            or self.seed < 0
+            or self.trial_name != trial
+            or root.name != trial
+            or self.algorithm != "vapo"
+            or self.experiment_mode != "formal"
+            or self.total_train_steps != 160
+            or self.num_critic_only_steps != 0
+            or not self.econfig.require_answer_format
+            or len(self.econfig.user_pool) != 3
+            or self.vapo_defer_memory
+            or self.vapo_actor_lambda1
+            or self.vapo_actor_sao
+            or self.actor.center_advantages
+            or self.actor.adv_norm is None
+            or self.critic is None
+            or not self.critic_user_scenario
+            or self.critic_user_memory != self.vapo_no_warmup
+            or self.user_memory_init_path is not None
+        ):
+            raise ValueError(
+                f"Expected formal three-user format-gated VAPO trial {trial} with "
+                "160 main steps, no memory initialization and no other ablations"
+            )
+        if self.vapo_no_warmup:
+            if self.critic.path != self.actor.path:
+                raise ValueError("vapo_no_warmup requires critic.path == actor.path")
+        else:
+            warmup = (
+                root.parent.resolve() / "warmup-vapo-3user-scenario-colbench-s30-fmt"
+            )
+            checkpoint = Path(self.critic.path).resolve()
+            if (
+                not checkpoint.is_relative_to(warmup / "checkpoints")
+                or not checkpoint.match("critic/epoch*globalstep29")
+                or checkpoint == Path(self.actor.path).resolve()
+            ):
+                raise ValueError(
+                    f"vapo_scenario_only requires the globalstep29 critic from {warmup}"
+                )
+
     def __post_init__(self) -> None:
         super().__post_init__()
         if self.algorithm not in ("ppo", "grpo", "gigpo", "vapo"):
@@ -410,11 +474,13 @@ class ColBenchPPOConfig(PPOConfig):
             raise ValueError("ColBench GRPO requires critic=None")
         if self.algorithm == "vapo" and self.critic is None:
             raise ValueError("ColBench VAPO requires a learned scalar critic")
+        self.validate_vapo_critic_controls()
         if (
             (
                 (self.critic_user_memory or self.critic_user_scenario)
                 and not self.vapo_joint_critic
                 and not self.vapo_scenario_warmup
+                and not self.vapo_scenario_only
             )
             or self.user_loss_agg_mode != "none"
             or self.actor.user_adv_norm
@@ -425,7 +491,7 @@ class ColBenchPPOConfig(PPOConfig):
                     "critic_user_memory, critic_user_scenario, user_loss_agg_mode, "
                     "actor.user_adv_norm, and critic_updates_before_actor require "
                     "algorithm='ppo' with a critic, except for joint Memory + Scenario "
-                    "or deferred-memory Scenario warmup on three-user format-gated VAPO"
+                    "or approved Scenario-only trials on three-user format-gated VAPO"
                 )
         if self.num_critic_only_steps > 0:
             if self.algorithm not in ("ppo", "vapo") or self.critic is None:

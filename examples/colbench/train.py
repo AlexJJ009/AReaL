@@ -83,6 +83,7 @@ def resolve_actor_and_critic_snapshots(config: ColBenchPPOConfig) -> str:
             config.critic.path = snapshot
         else:
             config.critic.path = resolve_pinned_hf_snapshot(config.critic.path)
+    config.validate_vapo_critic_controls()
     return snapshot
 
 
@@ -237,6 +238,7 @@ def validate_colbench_recipe(config: ColBenchPPOConfig) -> None:
     actor = config.actor
     critic = config.critic
 
+    config.validate_vapo_critic_controls()
     vapo_no_norm = config.algorithm == "vapo" and actor.adv_norm is None
     ablations = {
         "-lambda1": config.vapo_actor_lambda1,
@@ -571,6 +573,7 @@ def validate_colbench_recipe(config: ColBenchPPOConfig) -> None:
             and (
                 config.vapo_joint_critic
                 or config.vapo_scenario_warmup
+                or config.vapo_scenario_only
                 or not (config.critic_user_memory or config.critic_user_scenario)
             )
             and config.user_loss_agg_mode == "none"
@@ -580,6 +583,7 @@ def validate_colbench_recipe(config: ColBenchPPOConfig) -> None:
                 config.critic_user_memory
                 and config.num_critic_only_steps == 0
                 and not config.vapo_defer_memory
+                and not config.vapo_no_warmup
             )
             and not critic.freeze_critic_attention
             and not critic.use_lora
@@ -594,8 +598,8 @@ def validate_colbench_recipe(config: ColBenchPPOConfig) -> None:
                 "ColBench VAPO contract violated: expected eps_clip=0.2, "
                 "eps_clip_higher=0.28, token_mean loss, gamma=1.0, "
                 "VAPO actor alpha=0.05, SAO alpha=1.5 or explicit actor lambda=1.0, "
-                "critic_gae_lambda=1.0, critic value clip=0.5, blind or paired "
-                "Memory + Scenario critic (Scenario only during deferred-memory warmup), "
+                "critic_gae_lambda=1.0, critic value clip=0.5, blind, Scenario-only "
+                "or Memory + Scenario critic with matching initialization, "
                 "no UA actor changes/KL/ref"
             )
         adv_norm = actor.adv_norm
