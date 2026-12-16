@@ -247,24 +247,30 @@ def validate_colbench_recipe(config: ColBenchPPOConfig) -> None:
     if config.algorithm == "vapo":
         ablations["-nonorm"] = vapo_no_norm
     active = [tag for tag, enabled in ablations.items() if enabled]
-    if len(active) > 1:
-        raise ValueError("ColBench VAPO ablations are mutually exclusive")
+    if len(active) > 1 and active != ["-nocenter", "-defermem"]:
+        raise ValueError(
+            "ColBench VAPO ablations are mutually exclusive except "
+            "deferred memory with no centering"
+        )
     scenario_trial = "warmup-vapo-3user-scenario-colbench-"
     if config.vapo_scenario_warmup or config.trial_name.startswith(scenario_trial):
         expected = f"{scenario_trial}s{config.num_critic_only_steps}-fmt"
         if (
             not config.vapo_scenario_warmup
+            or active != ["-defermem"]
             or config.trial_name != expected
             or Path(config.cluster.fileroot).name != expected
         ):
             raise ValueError(f"Deferred memory requires a separate {expected} warmup")
     elif active or config.trial_name.endswith(tuple(ablations)):
+        suffix = "".join(active)
         single_27b = (
             not econfig.user_pool and econfig.user_llm == ColBenchEnvConfig.user_llm
         )
         if (
             not active
-            or not config.trial_name.endswith(active[0])
+            or not config.trial_name.endswith(suffix)
+            or config.trial_name.removesuffix(suffix).endswith(tuple(ablations))
             or Path(config.cluster.fileroot).name != config.trial_name
             or config.algorithm != "vapo"
             or config.experiment_mode != "formal"

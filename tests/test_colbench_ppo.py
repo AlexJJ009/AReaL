@@ -2209,7 +2209,6 @@ def test_colbench_vapo_actor_ablation_reuses_warmup(
     if ablation == "nocenter":
         for invalid in (
             check(*option, preset="1user_27b"),
-            check(*option, "--defer-memory"),
             check(*option, "--actor-gae-lambda", "1.0"),
         ):
             assert invalid.returncode == 2 and option[0] in invalid.stderr
@@ -2332,7 +2331,7 @@ def test_colbench_vapo_defer_memory_starts_empty_after_scenario_warmup(
         "PYTHON_BIN": sys.executable,
     }
 
-    def check(preset):
+    def check(preset, *options):
         proc = subprocess.run(
             [
                 "bash",
@@ -2341,6 +2340,7 @@ def test_colbench_vapo_defer_memory_starts_empty_after_scenario_warmup(
                 "formal",
                 "--check-config",
                 "--defer-memory",
+                *options,
             ],
             cwd=root,
             env=env,
@@ -2357,6 +2357,10 @@ def test_colbench_vapo_defer_memory_starts_empty_after_scenario_warmup(
     assert warm["critic_user_scenario"] and not warm["critic_user_memory"]
     assert warm["user_memory_init_path"] is None
 
+    with pytest.raises(subprocess.CalledProcessError) as missing:
+        check("3user_ensemble", "--no-adv-center")
+    assert "completed Stage-A" in missing.value.stderr
+
     stage_a = tmp_path / "colbench-user-aware-ppo" / warm["trial_name"]
     critic = stage_a / "checkpoints/test/critic/epoch0epochstep29globalstep29"
     critic.mkdir(parents=True)
@@ -2371,6 +2375,22 @@ def test_colbench_vapo_defer_memory_starts_empty_after_scenario_warmup(
     assert main["user_memory_init_path"] is None
     assert main["adv_norm_center"] and main["critic_gae_lambda"] == 1.0
     assert main["gae_lambda_kwargs"] == {"alpha": 0.05}
+
+    combined = check("3user_ensemble", "--no-adv-center")
+    assert combined == {
+        **main,
+        "trial_name": "colbench-vapo-3user-ms-w30-fmt-nocenter-defermem",
+        "adv_norm_center": False,
+    }
+    assert combined["adv_norm_std_level"] == "batch"
+
+    stub = tmp_path / "rjob"
+    stub.write_text(
+        '#!/bin/bash\nset -eu\n[[ " $* " == *" --dry-run True "* ]]\n'
+        'printf "%s\\n" "${@: -1}"\n'
+    )
+    stub.chmod(0o755)
+    env["PATH"] = f"{tmp_path}:{os.environ['PATH']}"
 
     def submit(*options, critic_input="memory_scenario", arm="3user_ensemble"):
         return subprocess.run(
@@ -2400,10 +2420,20 @@ def test_colbench_vapo_defer_memory_starts_empty_after_scenario_warmup(
     assert "reuse-only" not in plan.stdout
     assert warm["trial_name"] in plan.stdout and main["trial_name"] in plan.stdout
     assert "--positive-tags auto" not in plan.stdout
+    combo = submit("--no-adv-center")
+    assert combo.returncode == 0, combo.stderr
+    assert "reuse-only" in combo.stdout and warm["trial_name"] in combo.stdout
+    pod = combo.stdout.split("set -euo pipefail\n", maxsplit=1)[1]
+    assert "VAPO_MAIN_ARGS=(--defer-memory --no-adv-center)" in pod
+    assert f".lock-{combined['trial_name']}" in pod
+    assert f'eval_and_prune_vapo_arm "$STUDY_ROOT/{combined["trial_name"]}"' in pod
+    subprocess.run(["bash", "-n"], input=pod, text=True, check=True)
     for bad in (
         submit(critic_input="blind"),
         submit(arm="1user_27b"),
-        submit("--no-adv-center"),
+        submit("--no-adv-center", critic_input="blind"),
+        submit("--no-adv-center", "--require-answer-format", "0"),
+        submit("--no-adv-center", "--no-adv-norm"),
         submit("--actor-gae-lambda", "1.0"),
         submit("--require-answer-format", "0"),
     ):
