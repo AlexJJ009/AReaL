@@ -83,6 +83,7 @@ class ColBenchActorConfig(PPOActorConfig):
     per_episode_microbatching: bool = False
     user_adv_norm: bool = False
     center_advantages: bool = True
+    align_user_adv_mean: bool = False
     gigpo: bool = False
 
 
@@ -292,6 +293,9 @@ class ColBenchPPOConfig(PPOConfig):
     vapo_defer_memory: bool = False
     vapo_memory_init: str = "inherit"  # Only changes the warm-start statistics.
     vapo_scenario_only: bool = False
+    vapo_warmup_input: str | None = (
+        None  # Explicit change of critic inputs between stages.
+    )
     vapo_no_warmup: bool = False
     experiment_mode: str = "formal"
     train_batch_episodes: int = 128
@@ -366,6 +370,17 @@ class ColBenchPPOConfig(PPOConfig):
     def vapo_memory_control(self) -> bool:
         return self.trial_name.startswith(_VAPO_MEMORY_CONTROL_PREFIXES)
 
+    @property
+    def vapo_control_suffix(self) -> str:
+        """Main-only controls using the three-user MS or Scenario checkpoint."""
+        if self.vapo_warmup_input == "memory_scenario":
+            return "-from-ms"
+        if self.vapo_warmup_input == "scenario":
+            return "-from-scenario"
+        if self.actor.align_user_adv_mean:
+            return "-align"
+        return ""
+
     def _validate_vapo_memory_pair(self, warmup: Path) -> None:
         assert self.critic is not None
         warmup = warmup.resolve()
@@ -439,47 +454,76 @@ class ColBenchPPOConfig(PPOConfig):
         init = self.vapo_memory_init
         if init not in ("inherit", "reset", "pooled"):
             raise ValueError("vapo_memory_init must be inherit, reset or pooled")
-        if init != "inherit" and (
-            updates != 0
-            or not self.user_memory_enabled
-            or not self.critic_memory_include_user_name
-        ):
+        source = self.vapo_warmup_input
+        align = self.actor.align_user_adv_mean
+        if source not in (None, "scenario", "memory_scenario"):
+            raise ValueError("vapo_warmup_input must be scenario or memory_scenario")
+        if not isinstance(align, bool):
+            raise ValueError("actor.align_user_adv_mean must be a bool")
+        if sum((updates != 0, init != "inherit", source is not None, align)) > 1:
             raise ValueError(
-                "vapo_memory_init needs named online memory and no extra critic updates"
+                "vapo_memory_init, critic_updates_before_actor, vapo_warmup_input "
+                "and align_user_adv_mean cannot be combined"
             )
-        if init != "inherit" or (self.algorithm == "vapo" and updates):
-            trial = f"{base}-{init}" if init != "inherit" else f"{k_trial}{updates}"
+        suffix = self.vapo_control_suffix
+        if init != "inherit" or suffix or (self.algorithm == "vapo" and updates):
+            scenario_main = source == "memory_scenario"
+            if suffix:
+                trial = (f"{scenario}-nocenter" if scenario_main else base) + suffix
+                option = "align_user_adv_mean" if align else "vapo_warmup_input"
+            elif init != "inherit":
+                trial, option = f"{base}-{init}", "vapo_memory_init"
+            else:
+                trial, option = f"{k_trial}{updates}", "critic_updates_before_actor"
             if (
                 self.trial_name != trial
                 or root.name != trial
-                or not self.vapo_joint_critic
+                or self.algorithm != "vapo"
                 or self.experiment_mode != "formal"
                 or self.seed != 42
                 or self.total_train_steps != 160
                 or self.num_critic_only_steps != 0
                 or self.econfig.reward_mode != "pass_frac"
+                or not self.econfig.require_answer_format
+                or len(self.econfig.user_pool or []) != 3
                 or self.actor.center_advantages
+                or self.actor.user_adv_norm
                 or self.actor.adv_norm is None
                 or self.vapo_actor_lambda1
                 or self.vapo_actor_sao
-                or self.vapo_scenario_only
+                or self.vapo_scenario_only != scenario_main
+                or not self.critic_user_scenario
+                or self.critic_user_memory == scenario_main
                 or self.vapo_no_warmup
                 or self.vapo_defer_memory
                 or self.critic is None
+                or (not updates and not self.user_memory_enabled)
+                or (
+                    not updates
+                    and self.critic_user_memory
+                    and not self.critic_memory_include_user_name
+                )
             ):
-                option = (
-                    "vapo_memory_init"
-                    if init != "inherit"
-                    else "critic_updates_before_actor"
-                )
                 raise ValueError(
-                    f"{option} requires {trial} with 160 formal "
-                    "main steps at seed 42, Memory + Scenario and no other ablations"
+                    f"{option} requires {trial} with 160 formal main steps at "
+                    "seed 42, matching critic inputs and no other ablations"
                 )
-            self._validate_vapo_memory_pair(
-                root.parent / "warmup-vapo-3user-ms-colbench-s30-fmt"
-            )
+            warmup_tag = "scenario" if source == "scenario" else "ms"
+            warmup = root.parent / f"warmup-vapo-3user-{warmup_tag}-colbench-s30-fmt"
+            if scenario_main:
+                self._validate_scenario_checkpoint(warmup)
+            else:
+                self._validate_vapo_memory_pair(warmup)
             return
+        reserved = (
+            f"{base}-align",
+            f"{base}-from-scenario",
+            f"{scenario}-nocenter-from-ms",
+        )
+        if self.trial_name.startswith(reserved) or root.name.startswith(reserved):
+            raise ValueError(
+                "Reserved VAPO trial requires matching warmup or alignment option"
+            )
         if self.trial_name.startswith(k_trial) or root.name.startswith(k_trial):
             raise ValueError("Reserved VAPO trial requires critic_updates_before_actor")
         init_trials = (f"{base}-reset", f"{base}-pooled")
@@ -541,18 +585,23 @@ class ColBenchPPOConfig(PPOConfig):
             if self.critic.path != self.actor.path:
                 raise ValueError("vapo_no_warmup requires critic.path == actor.path")
         else:
-            warmup = (
-                root.parent.resolve() / "warmup-vapo-3user-scenario-colbench-s30-fmt"
+            self._validate_scenario_checkpoint(
+                root.parent / "warmup-vapo-3user-scenario-colbench-s30-fmt"
             )
-            checkpoint = Path(self.critic.path).resolve()
-            if (
-                not checkpoint.is_relative_to(warmup / "checkpoints")
-                or not checkpoint.match("critic/epoch*globalstep29")
-                or checkpoint == Path(self.actor.path).resolve()
-            ):
-                raise ValueError(
-                    f"vapo_scenario_only requires the globalstep29 critic from {warmup}"
-                )
+
+    def _validate_scenario_checkpoint(self, warmup: Path) -> None:
+        assert self.critic is not None
+        warmup = warmup.resolve()
+        checkpoint = Path(self.critic.path).resolve()
+        if (
+            not checkpoint.is_relative_to(warmup / "checkpoints")
+            or not checkpoint.match("critic/epoch*globalstep29")
+            or checkpoint == Path(self.actor.path).resolve()
+            or self.user_memory_init_path is not None
+        ):
+            raise ValueError(
+                f"vapo_scenario_only requires the globalstep29 critic from {warmup} without memory"
+            )
 
     def __post_init__(self) -> None:
         super().__post_init__()

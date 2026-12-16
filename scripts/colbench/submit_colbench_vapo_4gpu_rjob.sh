@@ -45,6 +45,9 @@ Options:
   --no-adv-center               Keep batch std. May pair with --actor-gae-lambda 1.0, --defer-memory or critic updates.
   --critic-updates-before-actor <K>  Run K full critic updates on the memory_scenario --no-adv-center main trial.
   --no-adv-norm                 Disable actor advantage normalization. Reuse the completed blind three-user fmt warmup.
+  --warmup-critic-input <name>  Reuse the other three-user warmup (scenario or memory_scenario) with --no-adv-center.
+                                Main memory_scenario inherits the Scenario snapshot. Main scenario loads weights only.
+  --align-user-adv-mean         Align actor advantage means across users in the memory_scenario --no-adv-center main trial.
   --memory-init reset|pooled    Reuse the three-user memory_scenario critic with --no-adv-center. Reset or pool warmup memory.
   --defer-memory                With memory_scenario, warm up on Scenario only and start main training with empty memory.
   --warmup-steps <int>          Stage-A steps [default: 30]. Use 0 with memory_scenario and --no-adv-center for a cold start.
@@ -74,6 +77,8 @@ NO_CENTER_TAG=""
 NO_NORM_TAG=""
 CRITIC_UPDATES=""
 MEMORY_INIT=""
+CROSS_WARMUP_INPUT=""
+ALIGN_TAG=""
 VAPO_WARMUP_ARGS=()
 VAPO_MAIN_ARGS=()
 WARMUP_STEPS="${WARMUP_STEPS:-30}"
@@ -127,6 +132,18 @@ while [[ $# -gt 0 ]]; do
       fi
       CRITIC_UPDATES="$2"
       shift 2
+      ;;
+    --warmup-critic-input)
+      if [[ "${2:-}" != scenario && "${2:-}" != memory_scenario ]]; then
+        echo "ERROR: --warmup-critic-input requires scenario or memory_scenario" >&2
+        exit 2
+      fi
+      CROSS_WARMUP_INPUT="$2"
+      shift 2
+      ;;
+    --align-user-adv-mean)
+      ALIGN_TAG="-align"
+      shift
       ;;
     --memory-init)
       if [[ "${2:-}" != reset && "${2:-}" != pooled ]]; then
@@ -334,16 +351,37 @@ fi
 if [[ -n "${NO_CENTER_TAG}" ]]; then
   VAPO_MAIN_ARGS+=(--no-adv-center)
 fi
-if [[ -n "${MEMORY_INIT}" ]]; then
+CROSS_TAG=""
+if [[ -n "${MEMORY_INIT}${CROSS_WARMUP_INPUT}${ALIGN_TAG}" ]]; then
+  if [[ ( -n "${MEMORY_INIT}" && -n "${CROSS_WARMUP_INPUT}${ALIGN_TAG}" ) ||
+        ( -n "${CROSS_WARMUP_INPUT}" && -n "${ALIGN_TAG}" ) ]]; then
+    echo "ERROR: --memory-init, --warmup-critic-input and --align-user-adv-mean are mutually exclusive" >&2
+    exit 2
+  fi
+  case "${VAPO_CRITIC_INPUT}:${CROSS_WARMUP_INPUT}" in
+    scenario:memory_scenario) CROSS_TAG="-from-ms" ;;
+    memory_scenario:scenario) CROSS_TAG="-from-scenario" ;;
+    memory_scenario:) ;;
+    *)
+      echo "ERROR: --warmup-critic-input must switch between scenario and memory_scenario. --memory-init and --align-user-adv-mean require memory_scenario." >&2
+      exit 2
+      ;;
+  esac
   if [[ "${CANON_ARM}" != 3user_ensemble ||
-        "${VAPO_CRITIC_INPUT}" != memory_scenario || -z "${NO_CENTER_TAG}" ||
+        -z "${NO_CENTER_TAG}" ||
         -n "${LAMBDA_TAG}${SAO_TAG}${NO_NORM_TAG}${DEFER_TAG}${CRITIC_UPDATES}" ||
         "${REQUIRE_ANSWER_FORMAT}" != 1 || "${REWARD_MODE}" != pass_frac ||
         "${WARMUP_STEPS}" != 30 || "${WARMUP_SEED}" != 10042 || "${TRAIN_STEPS}" != 160 || "${MAIN_SEED}" != 42 ]]; then
-    echo "ERROR: --memory-init requires formal 3user_ensemble memory_scenario with --no-adv-center alone, format-gated pass_frac, 30 warmup steps (seed 10042) and 160 main steps (seed 42)" >&2
+    echo "ERROR: --memory-init, --warmup-critic-input and --align-user-adv-mean require formal 3user_ensemble with --no-adv-center alone, format-gated pass_frac, 30 warmup steps (seed 10042) and 160 main steps (seed 42)" >&2
     exit 2
   fi
-  VAPO_MAIN_ARGS+=(--memory-init "${MEMORY_INIT}")
+  if [[ -n "${CROSS_WARMUP_INPUT}" ]]; then
+    VAPO_MAIN_ARGS+=(--warmup-critic-input "${CROSS_WARMUP_INPUT}")
+  elif [[ -n "${ALIGN_TAG}" ]]; then
+    VAPO_MAIN_ARGS+=(--align-user-adv-mean)
+  else
+    VAPO_MAIN_ARGS+=(--memory-init "${MEMORY_INIT}")
+  fi
 fi
 if ! [[ "${MAIN_SEED}" =~ ^(0|[1-9][0-9]*)$ ]]; then
   echo "ERROR: MAIN_SEED must be a non-negative integer" >&2
@@ -374,7 +412,7 @@ SEED_TAG=""
 if [[ "${MAIN_SEED}" != 42 ]]; then
   SEED_TAG="-seed${MAIN_SEED}"
 fi
-JOB_SUFFIX="${NO_CENTER_TAG}${NO_NORM_TAG}${SAO_TAG}${DEFER_TAG}${CRITIC_UPDATES:+-k${CRITIC_UPDATES}}${MEMORY_INIT:+-${MEMORY_INIT}}"
+JOB_SUFFIX="${NO_CENTER_TAG}${NO_NORM_TAG}${SAO_TAG}${DEFER_TAG}${CRITIC_UPDATES:+-k${CRITIC_UPDATES}}${MEMORY_INIT:+-${MEMORY_INIT}}${CROSS_TAG}${ALIGN_TAG}"
 MAIN_TAG="${SEED_TAG}${LAMBDA_TAG}${JOB_SUFFIX}"
 # Deferred memory has its own Scenario warmup, which can be created in this job.
 REUSE_ONLY=""
@@ -424,7 +462,10 @@ PRIVILEGED=0
 
 WARMUP_CRITIC_TAG="${CRITIC_TAG}"
 WARMUP_CRITIC_INPUT="${VAPO_CRITIC_INPUT}"
-if [[ -n "${DEFER_TAG}" ]]; then
+if [[ "${CROSS_WARMUP_INPUT}" == memory_scenario ]]; then
+  WARMUP_CRITIC_TAG="-ms"
+  WARMUP_CRITIC_INPUT="memory_scenario"
+elif [[ -n "${DEFER_TAG}" || "${CROSS_WARMUP_INPUT}" == scenario ]]; then
   WARMUP_CRITIC_TAG="-scenario"
   WARMUP_CRITIC_INPUT="scenario"
 fi
@@ -461,9 +502,11 @@ if [[ -n "${REUSE_ONLY}${DEFER_TAG}" ]]; then
   DEFAULT_JOB_BASE="${DEFAULT_JOB_BASE/-3user-/-3u-}"
 fi
 DEFAULT_JOB_NAME="${DEFAULT_JOB_BASE%-4gpu}${SEED_TAG}${LAMBDA_TAG}-w${WARMUP_STEPS}${SUFFIX_TAG}-4gpu"
-if [[ -n "${CRITIC_UPDATES}" ]]; then
-  # Leave room for the full -nocenter-kN suffix within the job name limit.
+# Keep the entire control suffix within the 46-character job name limit.
+if [[ -n "${CRITIC_UPDATES}${ALIGN_TAG}" ]]; then
   DEFAULT_JOB_NAME="${DEFAULT_JOB_NAME%-4gpu}"
+elif [[ -n "${CROSS_WARMUP_INPUT}" ]]; then
+  DEFAULT_JOB_NAME="${DEFAULT_JOB_BASE%-4gpu}"
 elif [[ -n "${MEMORY_INIT}" ]]; then
   DEFAULT_JOB_NAME="${DEFAULT_JOB_NAME%-fmt-4gpu}"
 fi

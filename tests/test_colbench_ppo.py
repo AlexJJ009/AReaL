@@ -8,7 +8,7 @@ import dataclasses
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
@@ -38,6 +38,10 @@ from examples.colbench.workflow import (
 )
 
 from areal.api.cli_args import load_expr_config
+
+if TYPE_CHECKING:
+    from examples.colbench.trainer import ColBenchPPOTrainer
+    from examples.tau2.user_memory import OnlineUserMemory
 
 
 class FakeChatMLTokenizer:
@@ -2660,7 +2664,7 @@ def _vapo_memory_commands(
         ColBenchPPOTrainer.validate_config(cfg)
         return cfg
 
-    def submit(*args):
+    def submit(*args, **changes):
         return subprocess.run(
             [
                 "bash",
@@ -2671,7 +2675,7 @@ def _vapo_memory_commands(
                 *args,
                 "--dry-run",
             ],
-            env=env,
+            env={**env, **changes},
             capture_output=True,
             text=True,
         )
@@ -2817,6 +2821,33 @@ def test_colbench_vapo_memory_warmup_and_main(
     )
 
 
+def _vapo_memory_trainer(monkeypatch: pytest.MonkeyPatch) -> ColBenchPPOTrainer:
+    """Keep ColBench initialization while bypassing distributed setup."""
+    from unittest.mock import Mock
+
+    from examples.colbench.trainer import ColBenchPPOTrainer
+
+    from areal import PPOTrainer
+
+    monkeypatch.setattr(PPOTrainer, "_init_impl", lambda self, config: None)
+    trainer = object.__new__(ColBenchPPOTrainer)
+    trainer.valid_dataloader = trainer.recover_info = None
+    trainer.train_dataloader, trainer.rollout = Mock(), Mock()
+    return trainer
+
+
+def _vapo_warmup_snapshot() -> OnlineUserMemory:
+    from examples.tau2.user_memory import OnlineUserMemory, UserMemoryState
+
+    saved = OnlineUserMemory([user["name"] for user in DEFAULT_SEEN_EVAL_USER_POOL])
+    saved.step = 30
+    for uid in range(3):
+        saved.states[uid] = UserMemoryState(
+            uid / 4, (uid + 1) / 4, uid / 8, 100 * (uid + 1), 1280
+        )
+    return saved
+
+
 @pytest.mark.parametrize("mode", ["reset", "pooled"])
 def test_colbench_vapo_memory_init_reuses_ms_warmup(
     tmp_path: Path, vapo_dry_run_path: str, monkeypatch: pytest.MonkeyPatch, mode: str
@@ -2824,10 +2855,7 @@ def test_colbench_vapo_memory_init_reuses_ms_warmup(
     """Reuse the MS critic and change only the initial per-user statistics."""
     from unittest.mock import Mock
 
-    from examples.colbench.trainer import ColBenchPPOTrainer
-    from examples.tau2.user_memory import OnlineUserMemory, UserMemoryState
-
-    from areal import PPOTrainer
+    from examples.tau2.user_memory import UserMemoryState
 
     arm = "3user_ensemble"
     run, resolve, submit = _vapo_memory_commands(
@@ -2848,12 +2876,7 @@ def test_colbench_vapo_memory_init_reuses_ms_warmup(
     checkpoint.mkdir(parents=True)
     (checkpoint / "config.json").write_text("{}")
     (checkpoint / "model.safetensors").write_text("test")
-    saved = OnlineUserMemory([user["name"] for user in DEFAULT_SEEN_EVAL_USER_POOL])
-    saved.step = 30
-    for uid in range(3):
-        saved.states[uid] = UserMemoryState(
-            uid / 4, (uid + 1) / 4, uid / 8, 100 * (uid + 1), 1280
-        )
+    saved = _vapo_warmup_snapshot()
     saved.save_state_file(state)
 
     control = resolve(run(arm, "--no-adv-center"))
@@ -2873,11 +2896,7 @@ def test_colbench_vapo_memory_init_reuses_ms_warmup(
         with pytest.raises(ValueError):
             dataclasses.replace(main, **invalid)
 
-    # Keep the real ColBench initialization path, bypassing distributed setup.
-    monkeypatch.setattr(PPOTrainer, "_init_impl", lambda self, config: None)
-    trainer = object.__new__(ColBenchPPOTrainer)
-    trainer.valid_dataloader = trainer.recover_info = None
-    trainer.train_dataloader, trainer.rollout = Mock(), Mock()
+    trainer = _vapo_memory_trainer(monkeypatch)
     trainer._init_impl(control)
     assert trainer._user_memory.states == saved.states
     trainer._init_impl(main)
@@ -2921,6 +2940,178 @@ def test_colbench_vapo_memory_init_reuses_ms_warmup(
         == submit(*args, "--seed", "43").returncode
         == 2
     )
+
+
+@pytest.mark.parametrize(
+    ("critic_input", "warmup_input", "warmup_tag", "suffix"),
+    [
+        ("scenario", "memory_scenario", "ms", "from-ms"),
+        ("memory_scenario", "scenario", "scenario", "from-scenario"),
+        ("memory_scenario", None, "ms", "align"),
+    ],
+)
+def test_colbench_vapo_cross_warmup_and_alignment(
+    tmp_path: Path,
+    vapo_dry_run_path: str,
+    monkeypatch: pytest.MonkeyPatch,
+    critic_input: str,
+    warmup_input: str | None,
+    warmup_tag: str,
+    suffix: str,
+) -> None:
+    """Reuse the selected critic and inherit its exact statistics only for MS."""
+    import subprocess
+
+    from examples.colbench.train import colbench_config_summary
+
+    arm = "3user_ensemble"
+    run, resolve, submit = _vapo_memory_commands(
+        tmp_path, vapo_dry_run_path, arm, critic_input
+    )
+    study = tmp_path / "colbench-user-aware-ppo"
+    warmup = study / f"warmup-vapo-3user-{warmup_tag}-colbench-s30-fmt"
+    checkpoint = warmup / "checkpoints/test/critic/epoch0epochstep29globalstep29"
+    state = warmup / "user_memory_state.json"
+    align = suffix == "align"
+    use_memory = critic_input == "memory_scenario"
+    main_tag = "ms" if use_memory else "scenario"
+    baseline = f"colbench-vapo-3user-{main_tag}-w30-fmt-nocenter"
+    trial = f"{baseline}-{suffix}"
+    option = (
+        ("--align-user-adv-mean",) if align else ("--warmup-critic-input", warmup_input)
+    )
+    args = ("--no-adv-center", *option)
+    dry = submit(*option, "--no-adv-center")
+    assert dry.returncode == 0, dry.stderr
+    plan, pod = dry.stdout.split("set -euo pipefail\n", maxsplit=1)
+    assert f"stage_a_warmup  : {warmup.name} (steps=30, warmup_seed=10042" in plan
+    assert f"{warmup_input or critic_input} critic, reuse-only" in plan
+    assert f"stage_b_vapo    : {trial} " in plan
+    job = plan.split("job=")[1].split()[0]
+    assert len(job) <= 46 and job.endswith(f"-nocenter-{suffix}")
+    assert f'VAPO_CRITIC_INPUT="{critic_input}"' in pod
+    assert f'WARMUP_3USER_ARM="{warmup.name}"' in pod
+    assert f"VAPO_MAIN_ARGS=({' '.join(args)})" in pod
+    assert f'eval_and_prune_vapo_arm "$STUDY_ROOT/{trial}"' in pod
+    assert f".lock-{trial}" in pod
+    subprocess.run(["bash", "-n"], input=pod, text=True, check=True)
+
+    missing = run(arm, *args)
+    assert missing.returncode == 1 and warmup.name in missing.stderr
+    checkpoint.mkdir(parents=True)
+    (checkpoint / "config.json").write_text("{}")
+    (checkpoint / "model.safetensors").write_text("test")
+    saved = _vapo_warmup_snapshot()
+    if use_memory:
+        missing = run(arm, *args)
+        assert missing.returncode and state.name in missing.stderr
+        saved.save_state_file(state)
+    main = resolve(run(arm, *args))
+    assert main.trial_name == trial and Path(main.cluster.fileroot) == study / trial
+    assert main.seed == 42 and main.total_train_steps == 160
+    assert main.num_critic_only_steps == main.critic_updates_before_actor == 0
+    assert (
+        main.econfig.require_answer_format and main.econfig.reward_mode == "pass_frac"
+    )
+    assert len(main.econfig.user_pool) == 3
+    assert main.critic.path == str(checkpoint)
+    assert main.critic_user_scenario and main.critic_user_memory is use_memory
+    assert main.vapo_scenario_only is (not use_memory)
+    assert main.user_memory_init_path == (str(state) if use_memory else None)
+    assert main.vapo_memory_init == "inherit" and not main.vapo_defer_memory
+    assert not main.actor.center_advantages and main.actor.adv_norm.std_level == "batch"
+    assert main.vapo_warmup_input == warmup_input
+    assert main.actor.align_user_adv_mean is align
+    summary = colbench_config_summary(
+        main, bind_schedule_and_episodes(main, 10000), 0, {}
+    )
+    assert summary["vapo_warmup_input"] == warmup_input
+    assert summary["align_user_adv_mean"] is align
+    if align:
+        control = resolve(run(arm, "--no-adv-center"))
+        assert control.trial_name == baseline
+        assert (
+            control.vapo_warmup_input is None and not control.actor.align_user_adv_mean
+        )
+        assert main.actor == dataclasses.replace(
+            control.actor, trial_name=trial, align_user_adv_mean=True
+        )
+        assert main.critic == dataclasses.replace(control.critic, trial_name=trial)
+
+    trainer = _vapo_memory_trainer(monkeypatch)
+    trainer.config = main
+    trainer._init_impl(main)
+    for metadata in (
+        trainer._extra_recovery_trainer_state(),
+        trainer._expected_recovery_trainer_state(main),
+    ):
+        assert metadata.get("vapo_warmup_input") == warmup_input
+        assert metadata.get("align_user_adv_mean", False) is align
+    assert trainer._user_memory.step == 0
+    if use_memory:
+        assert trainer._user_memory.states == saved.states
+        assert json.loads(state.read_text()) == saved.state_dict()
+        saved.states[1].n -= 1
+        saved.save_state_file(state)
+        invalid = run(arm, *args)
+        assert invalid.returncode and "1280" in invalid.stderr
+        with pytest.raises(ValueError, match="1280"):
+            trainer._init_impl(main)
+        saved.states[1].n += 1
+        saved.save_state_file(state)
+    else:
+        assert all(st.n == 0 for st in trainer._user_memory.states.values())
+
+    other = "scenario" if warmup_tag == "ms" else "ms"
+    wrong = study / f"warmup-vapo-3user-{other}-colbench-s30-fmt"
+    for overrides in (
+        {"seed": 43},
+        {"trial_name": baseline},
+        {
+            "critic": dataclasses.replace(
+                main.critic, path=str(wrong / checkpoint.relative_to(warmup))
+            )
+        },
+        {"user_memory_init_path": str(wrong / state.name)},
+        {"actor": dataclasses.replace(main.actor, align_user_adv_mean=not align)},
+        {"vapo_warmup_input": "scenario" if align else None},
+        {"actor": dataclasses.replace(main.actor, user_adv_norm=True)},
+        {"vapo_memory_init": "reset"},
+    ):
+        with pytest.raises(ValueError):
+            dataclasses.replace(main, **overrides)
+
+    for bad in (
+        option,
+        (*args, "--defer-memory"),
+        (*args, "--memory-init", "pooled"),
+        (*args, "--critic-updates-before-actor", "1"),
+        (*args, "--actor-gae-lambda", "1.0"),
+        ("--no-adv-center", "--warmup-critic-input", critic_input),
+        ("--no-adv-center", "--warmup-critic-input", "blind"),
+        (*args, "--warmup-critic-input", "scenario")
+        if align
+        else (*args, "--align-user-adv-mean"),
+    ):
+        assert run(arm, *bad).returncode == submit(*bad).returncode == 2
+    for changes in (
+        {"WARMUP_STEPS": "0"},
+        {"WARMUP_SEED": "10043"},
+        {"MAIN_SEED": "43"},
+        {"TRAIN_STEPS": "159"},
+        {"REQUIRE_ANSWER_FORMAT": "0"},
+        {"REWARD_MODE": "strict_pass"},
+    ):
+        assert (
+            run(arm, *args, **changes).returncode
+            == submit(*args, **changes).returncode
+            == 2
+        )
+    assert run("warmup_3user", *args).returncode == 2
+    single, _, single_submit = _vapo_memory_commands(
+        tmp_path, vapo_dry_run_path, "1user_27b", critic_input
+    )
+    assert single("1user_27b", *args).returncode == single_submit(*args).returncode == 2
 
 
 def test_colbench_vapo_memory_init_pools_raw_statistics_by_count() -> None:

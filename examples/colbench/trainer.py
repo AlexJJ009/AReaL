@@ -207,6 +207,10 @@ class ColBenchPPOTrainer(PPOTrainer):
             expected["user_memory_loss_agg_mode"] = config.user_loss_agg_mode
         if getattr(config.actor, "user_adv_norm", False):
             expected["user_adv_norm"] = True
+        if getattr(config.actor, "align_user_adv_mean", False):
+            expected["align_user_adv_mean"] = True
+        if getattr(config, "vapo_warmup_input", None):
+            expected["vapo_warmup_input"] = config.vapo_warmup_input
         return expected
 
     def _init_impl(self, config: ColBenchPPOConfig, *args: Any, **kwargs: Any) -> None:
@@ -296,7 +300,7 @@ class ColBenchPPOTrainer(PPOTrainer):
             elif getattr(config, "user_memory_init_path", None):
                 init_state = load_user_memory_init_file(config.user_memory_init_path)
                 mode = config.vapo_memory_init
-                if mode != "inherit":
+                if mode != "inherit" or config.vapo_control_suffix:
                     validate_vapo_memory_snapshot(init_state)
                 self._user_memory.load_stats_from_state_dict(init_state)
                 apply_vapo_memory_init(self._user_memory, mode)
@@ -411,6 +415,10 @@ class ColBenchPPOTrainer(PPOTrainer):
             )
         if getattr(self.config.actor, "user_adv_norm", False):
             state["user_adv_norm"] = True
+        if getattr(self.config.actor, "align_user_adv_mean", False):
+            state["align_user_adv_mean"] = True
+        if getattr(self.config, "vapo_warmup_input", None):
+            state["vapo_warmup_input"] = self.config.vapo_warmup_input
         return state
 
     def _additional_stats(self) -> dict[str, float]:

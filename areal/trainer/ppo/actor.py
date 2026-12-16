@@ -459,6 +459,10 @@ class PPOActor:
                 group_sizes=group_sizes,
                 center=getattr(self.config, "center_advantages", True),
             )
+            if getattr(self.config, "align_user_adv_mean", False):
+                advantages = self._align_user_adv_mean(
+                    advantages, loss_mask, data, real
+                )
 
         # Reliability is an actor-only multiplier, after advantage whitening.
         # Returns and critic eligibility above must never depend on it.
@@ -495,6 +499,44 @@ class PPOActor:
         data["logprobs"] = old_logp
 
         return data
+
+    @torch.no_grad()
+    def _align_user_adv_mean(
+        self,
+        advantages: torch.Tensor,
+        loss_mask: torch.Tensor,
+        data: dict[str, Any],
+        real: torch.Tensor,
+    ) -> torch.Tensor:
+        """Shift each ColBench user's scaled action-token mean to the batch mean."""
+        uids = data.get("user_id")
+        if not isinstance(uids, torch.Tensor) or uids.numel() != advantages.shape[0]:
+            raise ValueError("align_user_adv_mean requires one user_id per trajectory")
+
+        active = (loss_mask > 0) & real[:, None]
+        counts = active.sum(dim=1, dtype=torch.float64)
+        masked = advantages.masked_fill(~active, 0)
+        sums = masked.sum(dim=1, dtype=torch.float64)
+        uids = uids.reshape(-1).to(device=advantages.device, dtype=torch.long)
+        uids = uids.masked_fill(counts == 0, 0)
+
+        # Fixed ColBench IDs let every DP rank (including padding-only ranks)
+        # reduce the same six scalars without discovering users on the host.
+        stats = sums.new_zeros((3, 2))
+        torch._assert_async(
+            ((uids >= 0) & (uids < stats.size(0))).all(),
+            "align_user_adv_mean requires ColBench user_id in {0, 1, 2}",
+        )
+        stats.index_add_(0, uids, torch.stack((sums, counts), dim=1))
+        if dist.is_initialized():
+            dist.all_reduce(stats, group=self.engine.data_parallel_group)
+
+        user_sums, user_counts = stats.unbind(dim=1)
+        batch_mean = user_sums.sum() / user_counts.sum().clamp_min(1)
+        offsets = user_sums / user_counts.clamp_min(1) - batch_mean
+        return torch.where(
+            active, advantages - offsets[uids, None].to(advantages.dtype), 0
+        )
 
     @torch.no_grad()
     def _normalize_advantages_per_user(

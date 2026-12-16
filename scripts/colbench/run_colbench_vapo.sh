@@ -40,6 +40,9 @@ Presets:
   --no-adv-center         Keep batch std. May pair with --actor-gae-lambda 1.0, --defer-memory or critic updates.
   --critic-updates-before-actor <K>  Run K full critic updates on the memory_scenario --no-adv-center main trial.
   --no-adv-norm           Disable actor advantage normalization. Reuse the completed blind three-user fmt warmup.
+  --warmup-critic-input <name>  Reuse the other three-user warmup (scenario or memory_scenario) with --no-adv-center.
+                                Main memory_scenario inherits the Scenario snapshot. Main scenario loads weights only.
+  --align-user-adv-mean         Align actor advantage means across users in the memory_scenario --no-adv-center main trial.
   --memory-init reset|pooled    Reuse the three-user memory_scenario critic with --no-adv-center. Reset or pool warmup memory.
   --defer-memory          With memory_scenario, warm up on Scenario only and start main training with empty memory.
 
@@ -109,6 +112,8 @@ NO_CENTER_TAG=""
 NO_NORM_TAG=""
 CRITIC_UPDATES=""
 MEMORY_INIT=""
+CROSS_WARMUP_INPUT=""
+ALIGN_TAG=""
 PASSTHROUGH=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -127,6 +132,18 @@ while [[ $# -gt 0 ]]; do
       fi
       CRITIC_UPDATES="$2"
       shift 2
+      ;;
+    --warmup-critic-input)
+      if [[ "${2:-}" != scenario && "${2:-}" != memory_scenario ]]; then
+        echo "ERROR: --warmup-critic-input requires scenario or memory_scenario" >&2
+        exit 2
+      fi
+      CROSS_WARMUP_INPUT="$2"
+      shift 2
+      ;;
+    --align-user-adv-mean)
+      ALIGN_TAG="-align"
+      shift
       ;;
     --memory-init)
       if [[ "${2:-}" != reset && "${2:-}" != pooled ]]; then
@@ -262,13 +279,28 @@ if [[ -n "${DEFER_TAG}" && ( "${PRESET}" == *1user* || "${MODE}" != formal ||
   echo "ERROR: --defer-memory requires formal three-user memory_scenario with format gate" >&2
   exit 2
 fi
-if [[ -n "${MEMORY_INIT}" ]]; then
+CROSS_TAG=""
+if [[ -n "${MEMORY_INIT}${CROSS_WARMUP_INPUT}${ALIGN_TAG}" ]]; then
+  if [[ ( -n "${MEMORY_INIT}" && -n "${CROSS_WARMUP_INPUT}${ALIGN_TAG}" ) ||
+        ( -n "${CROSS_WARMUP_INPUT}" && -n "${ALIGN_TAG}" ) ]]; then
+    echo "ERROR: --memory-init, --warmup-critic-input and --align-user-adv-mean are mutually exclusive" >&2
+    exit 2
+  fi
+  case "${VAPO_CRITIC_INPUT}:${CROSS_WARMUP_INPUT}" in
+    scenario:memory_scenario) CROSS_TAG="-from-ms" ;;
+    memory_scenario:scenario) CROSS_TAG="-from-scenario" ;;
+    memory_scenario:) ;;
+    *)
+      echo "ERROR: --warmup-critic-input must switch between scenario and memory_scenario. --memory-init and --align-user-adv-mean require memory_scenario." >&2
+      exit 2
+      ;;
+  esac
   if [[ "${PRESET}" != 3user_ensemble || "${MODE}" != formal ||
-        "${VAPO_CRITIC_INPUT}" != memory_scenario || -z "${NO_CENTER_TAG}" ||
+        -z "${NO_CENTER_TAG}" ||
         -n "${LAMBDA_TAG}${SAO_TAG}${NO_NORM_TAG}${DEFER_TAG}${CRITIC_UPDATES}" ||
         "${REQUIRE_ANSWER_FORMAT}" != 1 || "${REWARD_MODE}" != pass_frac ||
         "${WARMUP_STEPS}" != 30 || "${WARMUP_SEED}" != 10042 || "${TRAIN_STEPS}" != 160 || "${MAIN_SEED}" != 42 ]]; then
-    echo "ERROR: --memory-init requires formal 3user_ensemble memory_scenario with --no-adv-center alone, format-gated pass_frac, 30 warmup steps (seed 10042) and 160 main steps (seed 42)" >&2
+    echo "ERROR: --memory-init, --warmup-critic-input and --align-user-adv-mean require formal 3user_ensemble with --no-adv-center alone, format-gated pass_frac, 30 warmup steps (seed 10042) and 160 main steps (seed 42)" >&2
     exit 2
   fi
 fi
@@ -293,7 +325,7 @@ SEED_TAG=""
 if [[ "${MAIN_SEED}" != 42 ]]; then
   SEED_TAG="-seed${MAIN_SEED}"
 fi
-MAIN_TAG="${SEED_TAG}${LAMBDA_TAG}${NO_CENTER_TAG}${NO_NORM_TAG}${SAO_TAG}${DEFER_TAG}${CRITIC_UPDATES:+-k${CRITIC_UPDATES}}${MEMORY_INIT:+-${MEMORY_INIT}}"
+MAIN_TAG="${SEED_TAG}${LAMBDA_TAG}${NO_CENTER_TAG}${NO_NORM_TAG}${SAO_TAG}${DEFER_TAG}${CRITIC_UPDATES:+-k${CRITIC_UPDATES}}${MEMORY_INIT:+-${MEMORY_INIT}}${CROSS_TAG}${ALIGN_TAG}"
 # Deferred memory has its own Scenario warmup, which can be created in this job.
 REUSE_ONLY=""
 if [[ "${VAPO_CRITIC_INPUT}" == scenario || -n "${LAMBDA_TAG}${NO_CENTER_TAG}" ||
@@ -338,7 +370,9 @@ PRUNE_CRITIC_DURING_TRAIN="${PRUNE_CRITIC_DURING_TRAIN:-1}"
 CRITIC_IN_TRAIN_KEEP="${CRITIC_IN_TRAIN_KEEP:-1}"
 
 WARMUP_CRITIC_TAG="${CRITIC_TAG}"
-if [[ -n "${DEFER_TAG}" ]]; then
+if [[ "${CROSS_WARMUP_INPUT}" == memory_scenario ]]; then
+  WARMUP_CRITIC_TAG="-ms"
+elif [[ -n "${DEFER_TAG}" || "${CROSS_WARMUP_INPUT}" == scenario ]]; then
   WARMUP_CRITIC_TAG="-scenario"
 fi
 WARMUP_3USER_ARM="${WARMUP_3USER_ARM:-warmup-vapo-3user${WARMUP_CRITIC_TAG}-colbench-s${WARMUP_STEPS}${FMT_TAG}}"
@@ -394,13 +428,14 @@ require_stage_a_critic_ckpt() {
   if [[ "${VAPO_CRITIC_INPUT}" == memory* && -z "${DEFER_TAG}" ]]; then
     local memory_label="Memory + Scenario" user_count=3
     if [[ "${VAPO_CRITIC_INPUT}" == memory ]]; then memory_label="Memory"; fi
+    if [[ "${CROSS_WARMUP_INPUT}" == scenario ]]; then memory_label="Scenario"; fi
     if [[ "${PRESET}" == 1user_27b ]]; then user_count=1; fi
     if [[ "${IS_CHECK_CONFIG}" == 0 || -n "${REUSE_ONLY}" ]]; then
       if [[ "${warmup_critic}" != *globalstep$(( WARMUP_STEPS - 1 )) || ! -s "${warmup_critic}/config.json" || ! -s "${memory_path}" ]]; then
         echo "ERROR: expected matching final ${memory_label} critic and user_memory_state.json under ${warmup_dir}. Restore the pair from the same warmup before retrying." >&2
         exit 1
       fi
-      python3 - "${memory_path}" "${WARMUP_STEPS}" "${user_count}" "${memory_label}" "${MEMORY_INIT}" <<'PYTHON'
+      python3 - "${memory_path}" "${WARMUP_STEPS}" "${user_count}" "${memory_label}" "${MEMORY_INIT}${CROSS_TAG}${ALIGN_TAG}" <<'PYTHON'
 import json, sys
 from pathlib import Path
 
@@ -495,7 +530,11 @@ fi
 if [[ -n "${CRITIC_UPDATES}" ]]; then
   PRESET_OVRS+=("critic_updates_before_actor=${CRITIC_UPDATES}")
 fi
-if [[ -n "${MEMORY_INIT}" ]]; then
+if [[ -n "${CROSS_WARMUP_INPUT}" ]]; then
+  PRESET_OVRS+=("+vapo_warmup_input=${CROSS_WARMUP_INPUT}")
+elif [[ -n "${ALIGN_TAG}" ]]; then
+  PRESET_OVRS+=("+actor.align_user_adv_mean=true")
+elif [[ -n "${MEMORY_INIT}" ]]; then
   PRESET_OVRS+=("+vapo_memory_init=${MEMORY_INIT}")
 fi
 if [[ -n "${TRAIN_MEMORY_WARMUP}" && "${IS_WARMUP_STAGE}" == 1 ]]; then
