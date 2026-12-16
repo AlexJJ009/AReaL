@@ -40,7 +40,8 @@ Options:
   --critic-input <name>         blind (default), memory_scenario or scenario (30-step Scenario warmup + --no-adv-center)
   --actor-gae-lambda 1.0        Three-user or single-27B fmt main-training ablation. Reuse a completed warmup.
   --actor-gae-alpha 1.5         Use SAO actor GAE with a completed blind three-user fmt warmup.
-  --no-adv-center               Keep batch std. May pair with --actor-gae-lambda 1.0 or --defer-memory.
+  --no-adv-center               Keep batch std. May pair with --actor-gae-lambda 1.0, --defer-memory or critic updates.
+  --critic-updates-before-actor <K>  Run K full critic updates on the memory_scenario --no-adv-center main trial.
   --no-adv-norm                 Disable actor advantage normalization. Reuse the completed blind three-user fmt warmup.
   --defer-memory                With memory_scenario, warm up on Scenario only and start main training with empty memory.
   --warmup-steps <int>          Stage-A steps [default: 30]. Use 0 with memory_scenario and --no-adv-center for a cold start.
@@ -68,6 +69,7 @@ SAO_TAG=""
 DEFER_TAG=""
 NO_CENTER_TAG=""
 NO_NORM_TAG=""
+CRITIC_UPDATES=""
 VAPO_WARMUP_ARGS=()
 VAPO_MAIN_ARGS=()
 WARMUP_STEPS="${WARMUP_STEPS:-30}"
@@ -112,6 +114,14 @@ while [[ $# -gt 0 ]]; do
         exit 2
       fi
       VAPO_CRITIC_INPUT="$2"
+      shift 2
+      ;;
+    --critic-updates-before-actor)
+      if ! [[ "${2:-}" =~ ^[1-9][0-9]*$ ]]; then
+        echo "ERROR: --critic-updates-before-actor requires a positive integer" >&2
+        exit 2
+      fi
+      CRITIC_UPDATES="$2"
       shift 2
       ;;
     --defer-memory)
@@ -304,6 +314,15 @@ if ! [[ "${MAIN_SEED}" =~ ^(0|[1-9][0-9]*)$ ]]; then
   echo "ERROR: MAIN_SEED must be a non-negative integer" >&2
   exit 2
 fi
+if [[ -n "${CRITIC_UPDATES}" ]]; then
+  if [[ -z "${NO_CENTER_TAG}" || -n "${LAMBDA_TAG}${DEFER_TAG}" || "${VAPO_CRITIC_INPUT}" != memory_scenario ||
+        "${WARMUP_STEPS}" != 30 || "${WARMUP_SEED}" != 10042 || "${TRAIN_STEPS}" != 160 ||
+        "${MAIN_SEED}" != 42 || "${REWARD_MODE}" != pass_frac ]]; then
+    echo "ERROR: --critic-updates-before-actor requires memory_scenario with --no-adv-center alone, pass_frac, 30 warmup steps (seed 10042) and 160 main steps (seed 42)" >&2
+    exit 2
+  fi
+  VAPO_MAIN_ARGS+=(--critic-updates-before-actor "${CRITIC_UPDATES}")
+fi
 if [[ "${VAPO_CRITIC_INPUT}" == scenario || "${WARMUP_STEPS}" == 0 ]]; then
   if [[ -z "${NO_CENTER_TAG}" || -n "${LAMBDA_TAG}${DEFER_TAG}" || "${TRAIN_STEPS}" != 160 ||
         ( "${VAPO_CRITIC_INPUT}" == scenario && "${WARMUP_STEPS}" != 30 ) ||
@@ -316,7 +335,7 @@ SEED_TAG=""
 if [[ "${MAIN_SEED}" != 42 ]]; then
   SEED_TAG="-seed${MAIN_SEED}"
 fi
-MAIN_TAG="${SEED_TAG}${LAMBDA_TAG}${NO_CENTER_TAG}${NO_NORM_TAG}${SAO_TAG}${DEFER_TAG}"
+MAIN_TAG="${SEED_TAG}${LAMBDA_TAG}${NO_CENTER_TAG}${NO_NORM_TAG}${SAO_TAG}${DEFER_TAG}${CRITIC_UPDATES:+-k${CRITIC_UPDATES}}"
 # Deferred memory has its own Scenario warmup, which can be created in this job.
 REUSE_ONLY=""
 if [[ -n "${LAMBDA_TAG}${NO_CENTER_TAG}" || ( "${CANON_ARM}" == 3user_ensemble && -n "${MAIN_TAG}" && -z "${DEFER_TAG}" ) ]]; then
@@ -397,10 +416,14 @@ if [[ -n "${REUSE_ONLY}${DEFER_TAG}" ]]; then
   DEFAULT_JOB_BASE="${DEFAULT_JOB_BASE/-3user-/-3u-}"
 fi
 DEFAULT_JOB_NAME="${DEFAULT_JOB_BASE%-4gpu}${SEED_TAG}${LAMBDA_TAG}-w${WARMUP_STEPS}${SUFFIX_TAG}-4gpu"
+if [[ -n "${CRITIC_UPDATES}" ]]; then
+  # Leave room for the full -nocenter-kN suffix within the job name limit.
+  DEFAULT_JOB_NAME="${DEFAULT_JOB_NAME%-4gpu}"
+fi
 DEFAULT_JOB_NAME="${DEFAULT_JOB_NAME:0:46}"
 DEFAULT_JOB_NAME="${DEFAULT_JOB_NAME%-}"
 JOB_NAME="${JOB_NAME:-${DEFAULT_JOB_NAME}}"
-JOB_SUFFIX="${NO_CENTER_TAG}${NO_NORM_TAG}${SAO_TAG}${DEFER_TAG}"
+JOB_SUFFIX="${NO_CENTER_TAG}${NO_NORM_TAG}${SAO_TAG}${DEFER_TAG}${CRITIC_UPDATES:+-k${CRITIC_UPDATES}}"
 if [[ -n "${JOB_SUFFIX}" ]]; then
   JOB_NAME="${JOB_NAME%"${JOB_SUFFIX}"}"
   JOB_NAME="${JOB_NAME:0:46-${#JOB_SUFFIX}}"

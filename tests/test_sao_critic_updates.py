@@ -18,6 +18,7 @@ from areal.trainer.ppo.update import (
     summarize_updates,
     update_critic_before_actor,
 )
+from areal.utils import stats_tracker
 
 
 class TrainRole:
@@ -41,12 +42,14 @@ class TrainRole:
         )
         self.advantages = []
         self.predictions = []
+        self.old_values = []
 
     def _stepped(self, optimizer, args, kwargs):
         self.optimizer_steps += 1
         self.events.append(f"{self.name}.optimizer.{self.optimizer_steps}")
 
     def ppo_update(self, data, **kwargs):
+        self.old_values.append([row["values"].clone() for row in data])
         if self.name == "actor":
             self.advantages.append([row["advantages"].clone() for row in data])
         return self.component.ppo_update(data, **kwargs)
@@ -66,12 +69,11 @@ class TrainRole:
         return self.component.compute_advantages(data)
 
 
-def setup_batch():
-    from areal.utils import stats_tracker
-
+def setup_batch(*, critic_lam=1.0):
     stats_tracker.export_all()
     events = []
     actor, critic = TrainRole(events), TrainRole(events, critic=True)
+    actor.component.config.critic_gae_lambda = critic_lam
     raw = [tool_rollout(truncated=True)]
     for row, value in zip(raw, critic.compute_values(raw)):
         row["values"] = value
@@ -79,58 +81,111 @@ def setup_batch():
     return actor, critic, raw, fixed, events
 
 
-def test_two_critic_updates_refresh_values_before_one_actor_update():
-    """Post-step hooks count actual updates; old-value reuse fails the oracle."""
-    actor, critic, raw, fixed, events = setup_batch()
-    targets = fixed[0]["returns"].clone()
-    result = update_critic_before_actor(actor, critic, raw, fixed, updates=2)
-    assert events == [
-        "critic.forward.0",
-        "actor.advantages",
-        "critic.optimizer.1",
-        "critic.scheduler",
-        "critic.optimizer.2",
-        "critic.scheduler",
-        "critic.forward.2",
-        "actor.advantages",
-        "actor.optimizer.1",
-        "actor.scheduler",
-    ]
-    assert critic.optimizer_steps == 2 and actor.optimizer_steps == 1
-    assert len(result["critic"]) == 2
-    assert result["actor"]["effective"] == 1
-    for consumed in critic.engine.consumed:
-        torch.testing.assert_close(consumed, targets, rtol=0, atol=0)
-    refreshed = copy.deepcopy(raw)
-    refreshed[0]["values"] = critic.predictions[-1][0]
-    oracle = actor.component.compute_advantages(refreshed)[0]["advantages"]
-    torch.testing.assert_close(actor.advantages[0][0], oracle, rtol=0, atol=0)
-    with pytest.raises(AssertionError):
-        torch.testing.assert_close(
-            actor.advantages[0][0], fixed[0]["advantages"], rtol=1e-6, atol=1e-7
+@pytest.mark.parametrize("updates", [1, 2, 3])
+def test_actor_uses_last_pre_update_snapshot_and_critic_refreshes_targets(updates):
+    """Use lambda < 1 to make changes to active critic targets measurable."""
+    actor, critic, raw, initial, events = setup_batch(critic_lam=0.5)
+    result = update_critic_before_actor(actor, critic, raw, initial, updates)
+    expected_events = []
+    for index in range(updates):
+        expected_events.extend(
+            [
+                f"critic.forward.{index}",
+                "actor.advantages",
+                f"critic.optimizer.{index + 1}",
+                "critic.scheduler",
+            ]
         )
-    # Original rollout and fixed target remain bound to the old snapshot.
+    assert events == [*expected_events, "actor.optimizer.1", "actor.scheduler"]
+    stats = stats_tracker.export_all()
+    assert stats["sao_updates/actor_value_update_index"] == updates - 1
+    assert stats["sao_updates/critic_successful"] == updates
+    assert stats["sao_updates/actor_successful"] == 1
+    assert len(result["critic"]) == critic.optimizer_steps == updates
+    assert result["actor"]["effective"] == actor.optimizer_steps == 1
+    for index, (values,) in enumerate(critic.predictions):
+        snapshot = copy.deepcopy(raw)
+        snapshot[0]["values"] = values
+        expected = actor.component.compute_advantages(snapshot)[0]
+        torch.testing.assert_close(critic.old_values[index][0], values, rtol=0, atol=0)
+        torch.testing.assert_close(
+            critic.engine.consumed[index], expected["returns"], rtol=0, atol=0
+        )
+        if index:
+            active = expected["loss_mask"].bool()
+            assert not torch.equal(
+                expected["returns"][active], initial[0]["returns"][active]
+            )
+    torch.testing.assert_close(actor.old_values[0][0], values, rtol=0, atol=0)
+    torch.testing.assert_close(
+        actor.advantages[0][0], expected["advantages"], rtol=0, atol=0
+    )
+    torch.testing.assert_close(
+        actor.engine.consumed[0], expected["returns"], rtol=0, atol=0
+    )
     torch.testing.assert_close(
         raw[0]["values"], critic.predictions[0][0], rtol=0, atol=0
     )
-    torch.testing.assert_close(fixed[0]["returns"], targets, rtol=0, atol=0)
-
-
-def test_critic_can_offload_after_value_refresh_before_actor_update():
-    actor, critic, raw, fixed, events = setup_batch()
-
-    update_critic_before_actor(
-        actor,
-        critic,
-        raw,
-        fixed,
-        updates=2,
-        before_actor_update=lambda: events.append("critic.offload"),
+    torch.testing.assert_close(
+        initial[0]["returns"], critic.engine.consumed[0], rtol=0, atol=0
     )
 
-    assert events.index("critic.forward.2") < events.index("critic.offload")
-    assert events.index("critic.offload") < events.index("actor.advantages", 2)
-    assert events.index("critic.offload") < events.index("actor.optimizer.1")
+
+@pytest.mark.parametrize("padding", [0, 3])
+def test_implicit_boundaries_preserve_ppo_bootstrap_and_critic_prefix(padding):
+    events = []
+    actor, critic = TrainRole(events), TrainRole(events, critic=True)
+    row = tool_rollout(padding=padding)
+    for key in ("terminated", "truncated", "episode_ids", "token_rewards"):
+        del row[key]
+    row["rewards"].fill_(1.0)
+    row["critic_prefix_input_ids"] = torch.tensor([[11, 12]])
+    row["critic_prefix_lengths"] = torch.tensor([2])
+    row["user_id"] = torch.tensor([1])
+    row["prox_logp"] = torch.full_like(row["logprobs"], -2.75)
+    row["versions"] = torch.zeros_like(row["input_ids"])
+    actor.component.config.recompute_logprob = True
+    actor.component.config.use_decoupled_loss = True
+    actor.component.mask_no_eos_with_zero = False
+    raw = [row]
+    row["values"] = critic.compute_values(raw)[0]
+    initial = actor.compute_advantages(copy.deepcopy(raw))
+    extra_batches = []
+    update_critic_before_actor(
+        actor, critic, raw, initial, 2, extra_batches=extra_batches
+    )
+    final = extra_batches[-1][0]
+    for key in (
+        "loss_mask",
+        "prox_logp",
+        "logprobs",
+        "versions",
+        "critic_prefix_input_ids",
+    ):
+        torch.testing.assert_close(final[key], initial[0][key], rtol=0, atol=0)
+    for (values,), consumed in zip(
+        critic.predictions, critic.engine.consumed, strict=True
+    ):
+        expected = actor.component.compute_advantages(
+            [dict(copy.deepcopy(row), values=values)]
+        )[0]
+        active = expected["loss_mask"].bool()
+        bootstrap = 0 if padding else values[0, -1]
+        torch.testing.assert_close(
+            consumed[:, 2:][active], torch.ones(4) + bootstrap, rtol=1e-6, atol=1e-7
+        )
+    torch.testing.assert_close(
+        actor.advantages[0][0], expected["advantages"], rtol=0, atol=0
+    )
+
+
+@pytest.mark.parametrize("missing", ["terminated", "truncated"])
+def test_partial_episode_metadata_fails_before_any_update(missing):
+    actor, critic, raw, initial, _ = setup_batch()
+    del raw[0][missing]
+    with pytest.raises(ValueError, match="terminated.*truncated"):
+        update_critic_before_actor(actor, critic, raw, initial, 2)
+    assert actor.optimizer_steps == critic.optimizer_steps == 0
 
 
 def test_skipped_critic_update_blocks_actor_and_refresh(monkeypatch):

@@ -381,10 +381,13 @@ def test_explicit_bootstrap_rejects_broadcastable_wrong_shape(shape):
     "field,value",
     [("discount", 0.99), ("gae_lambda", 1.0), ("gae_timestep_unit", "turn")],
 )
-def test_entry_rejects_overrides_inconsistent_with_return_oracle(field, value):
-    from areal.api.cli_args import PPOConfig
+def test_entry_rejects_overrides_inconsistent_with_return_oracle(
+    monkeypatch, tmp_path, field, value
+):
+    from tests.test_sao_ppo_contract import _load_sao_ppo_config
 
-    config = PPOConfig()
+    config = _load_sao_ppo_config(monkeypatch, tmp_path)
+    sao_ppo.validate_contract(config, preflight=True)
     setattr(config.actor, field, value)
     with pytest.raises(ValueError, match=f"actor.{field}"):
         sao_ppo.validate_contract(config, preflight=True)

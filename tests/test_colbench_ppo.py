@@ -2074,6 +2074,7 @@ def test_colbench_vapo_standalone_recipe_seed_isolation_and_launchers(
         ("blind", "3user", "nonorm", 42),
         ("blind", "3user", "nocenter", 42),
         ("memory_scenario", "3user-ms", "nocenter", 42),
+        ("memory_scenario", "3user-ms", "nocenter-k2", 42),
         ("blind", "3user", "lambda1-nocenter", 42),
         ("memory_scenario", "3user-ms", "lambda1-nocenter", 42),
         ("blind", "3user", "sao", 42),
@@ -2127,6 +2128,7 @@ def test_colbench_vapo_actor_ablation_reuses_warmup(
         "lambda1": ("--actor-gae-lambda", "1.0"),
         "nonorm": ("--no-adv-norm",),
         "nocenter": ("--no-adv-center",),
+        "nocenter-k2": ("--no-adv-center", "--critic-updates-before-actor", "2"),
         "lambda1-nocenter": ("--actor-gae-lambda", "1.0", "--no-adv-center"),
         "sao": ("--actor-gae-alpha", "1.5"),
     }[ablation]
@@ -2178,6 +2180,7 @@ def test_colbench_vapo_actor_ablation_reuses_warmup(
             "adv_norm_std_level": None,
         },
         "nocenter": {"adv_norm_center": False},
+        "nocenter-k2": {"adv_norm_center": False, "critic_updates_before_actor": 2},
         "lambda1-nocenter": {"gae_lambda": 1.0, "adv_norm_center": False},
         "sao": {
             "gae_lambda": "areal.trainer.ppo.lambda_fn.sao_length_adaptive_gae",
@@ -2254,6 +2257,59 @@ def test_colbench_vapo_actor_ablation_reuses_warmup(
             submit("--no-adv-center"),
         ):
             assert invalid.returncode == 2
+    if ablation == "nocenter-k2":
+        assert control["critic_updates_before_actor"] == 0
+        assert result["gae_lambda_kwargs"] == {"alpha": 0.05}
+        assert (
+            result["num_critic_only_steps"] == 0 and result["total_train_steps"] == 160
+        )
+        assert result["user_loss_agg_mode"] == "none"
+        assert result["user_adv_norm"] is False
+        assert "VAPO_WARMUP_ARGS=()" in dry.stdout
+        assert "-nocenter-k2 gpu=4" in dry.stdout
+        assert "pool=unseen5 (enabled=1" in dry.stdout
+        assert "best_metric=eval/reward_mean" in dry.stdout
+        flag = "--critic-updates-before-actor"
+        for invalid in ("0", "-1", "1.5", "true", ""):
+            args = ("--no-adv-center", flag, invalid)
+            assert check(*args).returncode == submit(options=args).returncode == 2
+        for conflict in (
+            ("--critic-input", "blind"),
+            ("--critic-input", "scenario"),
+            ("--defer-memory",),
+            ("--actor-gae-lambda", "1.0"),
+            ("--actor-gae-alpha", "1.5"),
+            ("--no-adv-norm",),
+        ):
+            assert (
+                check(*option, *conflict).returncode
+                == submit(*conflict).returncode
+                == 2
+            )
+        assert (
+            check(flag, "2").returncode == submit(options=(flag, "2")).returncode == 2
+        )
+        for bad in (
+            submit(arm="1user_27b"),
+            submit("--warmup-steps", "0"),
+            submit("--warmup-seed", "43"),
+            submit("--train-steps", "159"),
+            submit("--require-answer-format", "0"),
+            check(*option, MAIN_SEED="43"),
+            check(*option, WARMUP_STEPS="0"),
+            check(*option, TRAIN_STEPS="159"),
+        ):
+            assert bad.returncode == 2
+        alternate = submit(
+            "--node-tag",
+            "auto",
+            "--priority",
+            "2",
+            options=(flag, "3", "--no-adv-center"),
+        )
+        assert alternate.returncode == 0, alternate.stderr
+        assert "node_tag=<any>" in alternate.stdout and "priority=2" in alternate.stdout
+        assert f".lock-{control_trial}-nocenter-k3" in alternate.stdout
     if ablation == "nonorm":
         assert result["user_adv_norm"] is False
         assert "-nonorm gpu=4" in dry.stdout
@@ -2327,6 +2383,54 @@ def test_colbench_vapo_actor_ablation_reuses_warmup(
     assert 'formal "${VAPO_MAIN_ARGS[@]}"' in pod_cmd
     assert f".lock-{trial}" in pod_cmd
     subprocess.run(["bash", "-n"], input=pod_cmd, text=True, check=True)
+
+
+def test_colbench_vapo_critic_updates_require_matched_trial_and_ms_state(
+    tmp_path: Path,
+) -> None:
+    """Raw config overrides must preserve the K-specific run and warmup pairing."""
+    trial = "colbench-vapo-3user-ms-w30-fmt-nocenter-k1"
+    warmup = tmp_path / "warmup-vapo-3user-ms-colbench-s30-fmt"
+    checkpoint = warmup / "checkpoints/test/critic/epoch0epochstep29globalstep29"
+    config, _ = load_expr_config(
+        [
+            "--config",
+            str(
+                Path(__file__).resolve().parents[1]
+                / "examples/colbench/config_colbench_vapo.yaml"
+            ),
+            f"trial_name={trial}",
+            f"cluster.fileroot={tmp_path / trial}",
+            f"critic.path={checkpoint}",
+            f"user_memory_init_path={warmup / 'user_memory_state.json'}",
+            "critic_user_memory=true",
+            "critic_user_scenario=true",
+            "+actor.center_advantages=false",
+            "critic_updates_before_actor=1",
+        ],
+        ColBenchPPOConfig,
+    )
+    validate_colbench_recipe(config)
+    for overrides in (
+        {"critic_updates_before_actor": 0},
+        {"critic_updates_before_actor": 2},
+        {"trial_name": trial.removesuffix("-k1")},
+        {"num_critic_only_steps": 30},
+        {"vapo_defer_memory": True},
+        {"critic_user_scenario": False},
+        {"actor": dataclasses.replace(config.actor, center_advantages=True)},
+        {"user_memory_init_path": str(tmp_path / "user_memory_state.json")},
+        {
+            "critic": dataclasses.replace(
+                config.critic,
+                path=str(checkpoint).replace("globalstep29", "globalstep28"),
+            )
+        },
+    ):
+        with pytest.raises(
+            ValueError, match="critic_updates_before_actor|matching memory"
+        ):
+            dataclasses.replace(config, **overrides)
 
 
 @pytest.mark.parametrize(

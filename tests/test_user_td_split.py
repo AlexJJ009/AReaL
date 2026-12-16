@@ -199,7 +199,7 @@ def test_batch_diagnostics_use_initial_u_values_and_boundary_denominators():
 
 
 @pytest.mark.parametrize("beta", [0.0, 0.5, 1.0])
-def test_sao_two_critic_steps_keep_targets_and_use_refreshed_unmasked_u(beta):
+def test_sao_two_critic_steps_refresh_targets_and_unmasked_u(beta):
     """Production critic-first orchestration preserves extra states across both passes."""
     from tests.test_sao_critic_updates import TrainRole
 
@@ -210,13 +210,23 @@ def test_sao_two_critic_steps_keep_targets_and_use_refreshed_unmasked_u(beta):
     raw = [batch(enabled=True, beta=beta)]
     raw[0]["values"] = critic.compute_values(raw)[0]
     fixed = policy.compute_advantages(copy.deepcopy(raw))
-    fixed_targets = fixed[0]["returns"].clone()
     report = update_critic_before_actor(policy, critic, raw, fixed, 2)
     assert critic.optimizer_steps == 2
     assert policy.optimizer_steps == 1
     assert report["actor_updated"]
-    for consumed in critic.engine.consumed:
-        torch.testing.assert_close(consumed, fixed_targets, rtol=0, atol=0)
+    for (values,), consumed in zip(
+        critic.predictions, critic.engine.consumed, strict=True
+    ):
+        refreshed = copy.deepcopy(raw)
+        refreshed[0]["values"] = values
+        oracle = policy.component.compute_advantages(refreshed)[0]
+        torch.testing.assert_close(consumed, oracle["returns"], rtol=0, atol=0)
+        torch.testing.assert_close(
+            consumed[:, ACTIVE + U_POINTS],
+            torch.full((1, 11), 2.0),
+            rtol=1e-6,
+            atol=1e-7,
+        )
     assert all(
         (grad[0, U_POINTS, 0].abs() > 0).all()
         for grad, _ in critic.engine.output_gradients
@@ -224,9 +234,6 @@ def test_sao_two_critic_steps_keep_targets_and_use_refreshed_unmasked_u(beta):
     assert all(
         not grad[0, U_POINTS].any() for grad, _ in policy.engine.output_gradients
     )
-    refreshed = copy.deepcopy(raw)
-    refreshed[0]["values"] = critic.predictions[-1][0]
-    oracle = policy.compute_advantages(refreshed)[0]
     torch.testing.assert_close(
         policy.advantages[0][0], oracle["advantages"], rtol=0, atol=0
     )

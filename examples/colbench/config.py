@@ -356,10 +356,52 @@ class ColBenchPPOConfig(PPOConfig):
         )
 
     def validate_vapo_critic_controls(self) -> None:
-        """Reserve the two main-only critic trials and enforce their initial states."""
+        """Reserve main-only critic trials and enforce their initial states."""
         scenario = "colbench-vapo-3user-scenario-w30-fmt"
         cold = "colbench-vapo-3user-ms-w0-fmt"
         root = Path(self.cluster.fileroot)
+        k_trial = "colbench-vapo-3user-ms-w30-fmt-nocenter-k"
+        updates = self.critic_updates_before_actor
+        if self.algorithm == "vapo" and updates:
+            trial = f"{k_trial}{updates}"
+            if (
+                self.trial_name != trial
+                or root.name != trial
+                or not self.vapo_joint_critic
+                or self.experiment_mode != "formal"
+                or self.seed != 42
+                or self.total_train_steps != 160
+                or self.num_critic_only_steps != 0
+                or self.econfig.reward_mode != "pass_frac"
+                or self.actor.center_advantages
+                or self.actor.adv_norm is None
+                or self.vapo_actor_lambda1
+                or self.vapo_actor_sao
+                or self.vapo_scenario_only
+                or self.vapo_no_warmup
+                or self.vapo_defer_memory
+                or self.critic is None
+            ):
+                raise ValueError(
+                    f"critic_updates_before_actor requires {trial} with 160 formal "
+                    "main steps at seed 42, Memory + Scenario and no other ablations"
+                )
+            warmup = (root.parent / "warmup-vapo-3user-ms-colbench-s30-fmt").resolve()
+            checkpoint = Path(self.critic.path).resolve()
+            if (
+                not checkpoint.is_relative_to(warmup / "checkpoints")
+                or not checkpoint.match("critic/epoch*globalstep29")
+                or checkpoint == Path(self.actor.path).resolve()
+                or not self.user_memory_init_path
+                or Path(self.user_memory_init_path).resolve()
+                != warmup / "user_memory_state.json"
+            ):
+                raise ValueError(
+                    f"{trial} requires the globalstep29 critic and matching memory from {warmup}"
+                )
+            return
+        if self.trial_name.startswith(k_trial) or root.name.startswith(k_trial):
+            raise ValueError("Reserved VAPO trial requires critic_updates_before_actor")
         if not (self.vapo_scenario_only or self.vapo_no_warmup):
             if self.trial_name.startswith((scenario, cold)) or root.name.startswith(
                 (scenario, cold)
@@ -484,7 +526,7 @@ class ColBenchPPOConfig(PPOConfig):
             )
             or self.user_loss_agg_mode != "none"
             or self.actor.user_adv_norm
-            or self.critic_updates_before_actor > 0
+            or (self.critic_updates_before_actor > 0 and not self.vapo_joint_critic)
         ):
             if self.algorithm != "ppo" or self.critic is None:
                 raise ValueError(

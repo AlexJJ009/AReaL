@@ -50,9 +50,9 @@ class PPOCritic:
     def ppo_update(
         self, data: list[dict[str, Any]], *, critic_update_index: int | None = None
     ) -> dict[str, float]:
-        # SAO update 1 sees the fresh batch before fitting; later updates see
-        # the same targets after earlier steps. Scope on the worker (also over
-        # RPC), including denominators, so no updates' forward stats are pooled.
+        # Update 1 measures the fresh batch. Later passes refresh values and
+        # targets after earlier steps. Scope denominators and forward stats on
+        # the worker (also over RPC) to keep each update separate.
         with (
             stats_tracker.scope(f"critic_update_{critic_update_index}")
             if critic_update_index is not None

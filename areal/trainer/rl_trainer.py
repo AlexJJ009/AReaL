@@ -700,6 +700,18 @@ class PPOTrainer:
         else:
             logger.debug("%s engine does not expose unused CUDA cache release", role)
 
+    def _handoff_critic_first(self, *, to_actor: bool) -> None:
+        # Colocated workers have separate CUDA allocators. Release the outgoing
+        # role's unused blocks even if both models stay resident.
+        if to_actor:
+            self._release_unused_cuda_cache(self.critic, role="critic")
+            if self._should_offload_critic:
+                self._onload_model(self.actor, role="actor")
+        else:
+            self._release_unused_cuda_cache(self.actor, role="actor")
+            if self._should_offload_critic:
+                self._onload_model(self.critic, role="critic")
+
     def _begin_critic_finalize_memory_window(self, critic_only: bool) -> bool:
         """Temporarily offload the actor while finalizing an offloaded critic.
 
@@ -927,11 +939,17 @@ class PPOTrainer:
                     args={"global_step": global_step},
                 ),
             ):
-                adv_batch = self.actor.compute_advantages(rollout_batch)
+                # GAE may mask log probabilities or penalize rewards in place.
+                # Later critic passes must start from the untouched rollout.
+                adv_batch = self.actor.compute_advantages(
+                    deepcopy(rollout_batch)
+                    if config.critic_updates_before_actor
+                    else rollout_batch
+                )
                 self.actor.get_device_stats().log("compute advantages")
 
-            if self.critic is not None:
-                # Drop logp temporaries before the actor update or SAO critic onload.
+            if self.critic is not None and not config.critic_updates_before_actor:
+                # Critic-first passes release these blocks at each role handoff.
                 self._release_unused_cuda_cache(self.actor, role="actor")
 
             # Wait for async checkpoint staging to complete before modifying parameters
@@ -951,33 +969,33 @@ class PPOTrainer:
                     args={"global_step": global_step},
                 ),
             ):
+                extra_batches = []
+                grad_cos_freq = int(getattr(config, "user_grad_cosine_freq", 0) or 0)
+                do_grad_cos = (
+                    grad_cos_freq > 0 and (global_step + 1) % grad_cos_freq == 0
+                )
                 if config.critic_updates_before_actor:
                     from areal.trainer.ppo.update import update_critic_before_actor
 
-                    if self._should_offload_critic:
-                        self._onload_model(self.critic, role="critic")
                     update_report = update_critic_before_actor(
                         self.actor,
                         self.critic,
                         rollout_batch,
                         adv_batch,
                         config.critic_updates_before_actor,
-                        before_actor_update=(
-                            (lambda: self._onload_model(self.actor, role="actor"))
-                            if self._should_offload_critic
-                            else None
+                        compute_user_grad_cosine=do_grad_cos,
+                        extra_batches=extra_batches if is_single_controller() else None,
+                        before_critic_update=functools.partial(
+                            self._handoff_critic_first, to_actor=False
+                        ),
+                        before_actor_update=functools.partial(
+                            self._handoff_critic_first, to_actor=True
                         ),
                     )
                     stats_tracker.scalar(
                         critic_updates_before_actor=float(len(update_report["critic"]))
                     )
                 elif not critic_only:
-                    grad_cos_freq = int(
-                        getattr(config, "user_grad_cosine_freq", 0) or 0
-                    )
-                    do_grad_cos = (
-                        grad_cos_freq > 0 and (global_step + 1) % grad_cos_freq == 0
-                    )
                     actor_report = (
                         self.actor.ppo_update(adv_batch, compute_user_grad_cosine=True)
                         if do_grad_cos
@@ -1135,9 +1153,11 @@ class PPOTrainer:
                 # SPMD mode never populates ``_fetch_buffer`` (no RTensor
                 # round-trip), so the fan-out is single-controller only.
                 if is_single_controller():
-                    self.actor.clear_batches(rollout_batch, adv_batch)
+                    self.actor.clear_batches(rollout_batch, adv_batch, *extra_batches)
                     if self.critic is not None:
-                        self.critic.clear_batches(rollout_batch, adv_batch)
+                        self.critic.clear_batches(
+                            rollout_batch, adv_batch, *extra_batches
+                        )
                     if self.ref is not None:
                         self.ref.clear_batches(rollout_batch)
                     if self.data_controller is not None:

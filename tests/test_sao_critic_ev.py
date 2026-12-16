@@ -122,7 +122,14 @@ def test_sao_each_update_logs_its_own_forward_and_primary_is_first(
 
     actor, critic, raw, fixed, _ = setup_batch()
     if constant_target:
-        fixed[0]["returns"].fill_(1.0)
+        # Make the rollout itself yield constant targets on every GAE pass.
+        # Identical state tokens make the tiny critic's intermediate TDs zero.
+        raw[0]["input_ids"].fill_(1)
+        raw[0]["token_rewards"].zero_()
+        raw[0]["rewards"].fill_(1.0)
+        raw[0]["bootstrap_mask"] = torch.tensor([False])
+        raw[0]["values"] = critic.compute_values(raw)[0]
+        fixed = actor.compute_advantages(copy.deepcopy(raw))
     forwards = _observe_training(critic, monkeypatch)
     stats_tracker.export_all()
     with stats_tracker.scope(domain) if domain else nullcontext():
@@ -134,6 +141,9 @@ def test_sao_each_update_logs_its_own_forward_and_primary_is_first(
     assert len(forwards) == 2
     expected = [_oracle(before, target) for before, target, _ in forwards]
     for index, metrics in enumerate(expected, 1):
+        assert metrics["critic_explained_variance_defined"] == float(
+            not constant_target
+        )
         _assert_metrics(stats, f"{scope}/critic_update_{index}", metrics)
     primary = f"{scope}/critic_explained_variance_pre_update"
     assert stats[primary] == stats[f"{scope}/critic_update_1/critic_explained_variance"]

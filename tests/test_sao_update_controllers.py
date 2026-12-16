@@ -87,8 +87,14 @@ def test_critic_first_controller_keeps_remote_targets_and_refreshes_values(
     raw_remote, fixed_remote = remote(raw), remote(fixed)
     target = fixed_remote[0]["returns"]
     target_id = target.shard.shard_id
+    extra_batches = []
     result = update_critic_before_actor(
-        actor_controller, critic_controller, raw_remote, fixed_remote, 2
+        actor_controller,
+        critic_controller,
+        raw_remote,
+        fixed_remote,
+        2,
+        extra_batches=extra_batches,
     )
     assert target.shard.shard_id == target_id and target.data.is_meta
     assert critic.optimizer_steps == 2 and actor.optimizer_steps == 1
@@ -101,4 +107,12 @@ def test_critic_first_controller_keeps_remote_targets_and_refreshes_values(
     refreshed[0]["values"] = critic.predictions[-1][0]
     expected = actor.component.compute_advantages(refreshed)[0]["advantages"]
     torch.testing.assert_close(actor.advantages[-1][0], expected, rtol=0, atol=0)
-    assert events.index("critic.forward.2") < events.index("actor.optimizer.1")
+    assert (
+        events.index("critic.optimizer.1")
+        < events.index("critic.forward.1")
+        < events.index("critic.optimizer.2")
+    )
+    assert len(extra_batches) == 2
+    assert extra_batches[0][0].data.is_meta
+    assert extra_batches[1][0]["returns"].data.is_meta
+    assert extra_batches[1][0]["returns"].shard.shard_id != target_id

@@ -82,52 +82,79 @@ def update_critic_before_actor(
     critic_batch: list[dict[str, Any]],
     updates: int,
     before_actor_update: Callable[[], None] | None = None,
+    *,
+    before_critic_update: Callable[[], None] | None = None,
+    compute_user_grad_cosine: bool = False,
+    extra_batches: list[Any] | None = None,
 ) -> dict[str, Any]:
-    """Fit fixed pre-update targets, refresh values, then update actor once.
+    """Fit K times, then update the actor once using the last pre-fit GAE.
 
-    Inputs are one episode per row with explicit terminated/truncated metadata.
-    The caller has computed initial values/targets and waited for checkpoint
-    staging. Policy publication happens only on return. Microbatch accumulation
-    is inside the engine; each update call must perform one full optimizer step.
-    The handoff callback must restore actor residency before advantage RPC ingress.
+    The caller supplies the initial rollout and its V0-based GAE. Each subsequent
+    pass uses fresh values for both GAE and value clipping. As in CompactionRL
+    train_critic, the last forward is V_{K-1}, before the last optimizer step.
+    In controller mode, retain both RPC outputs per refresh for step-end cleanup.
     """
     if isinstance(updates, bool) or not isinstance(updates, int) or updates < 1:
         raise ValueError("critic updates must be a positive integer")
-    if not rollout_batch or any(
-        "terminated" not in row or "truncated" not in row for row in rollout_batch
+    if not rollout_batch or len(rollout_batch) != len(critic_batch):
+        raise ValueError("Expected matching non-empty rollout and critic batches")
+    # Keep ordinary PPO's padding-derived bootstrap when no flags are provided.
+    # Explicit episodes are validated on the actor worker during GAE.
+    explicit = "terminated" in rollout_batch[0]
+    if any(
+        ("terminated" in row) != explicit
+        or ("truncated" in row) != explicit
+        or (not explicit and "bootstrap_mask" in row)
+        for row in rollout_batch
     ):
-        raise ValueError("Critic-first updates require explicit episode boundaries")
-    raw = copy.deepcopy(rollout_batch)
-    fixed = copy.deepcopy(critic_batch)
-    for row in fixed:
-        # Controller mode carries immutable RTensor handles. Targets are already
-        # detached at the worker's GAE boundary; don't fetch them onto controller.
-        for key in ("returns", "values"):
-            if isinstance(row[key], torch.Tensor):
-                row[key] = row[key].detach().clone()
+        raise ValueError("Provide terminated and truncated together for every row")
+
+    batch = critic_batch
+    actor_value_update_index = 0
     critic_reports = []
     for update_index in range(1, updates + 1):
+        if update_index > 1:
+            # Always restart with unshifted rollout masks and log probabilities,
+            # including the original critic-only prefix and per-user weights.
+            raw = copy.deepcopy(rollout_batch)
+            values = critic.compute_values(raw)
+            actor_value_update_index = len(critic_reports)
+            if len(values) != len(raw):
+                raise RuntimeError(
+                    "Critic returned the wrong number of value trajectories"
+                )
+            for row, value in zip(raw, values, strict=True):
+                row["values"] = (
+                    value.detach() if isinstance(value, torch.Tensor) else value
+                )
+            # RPC moves tensors to CUDA before entering compute_advantages.
+            # Resume the actor's TMS allocations even for this tensor-only call.
+            if before_actor_update is not None:
+                before_actor_update()
+            batch = actor.compute_advantages(raw)
+            if len(batch) != len(raw):
+                raise RuntimeError(
+                    "Actor returned the wrong number of advantage trajectories"
+                )
+            if extra_batches is not None:
+                extra_batches.extend((values, batch))
+
+        if before_critic_update is not None:
+            before_critic_update()
         report = critic.ppo_update(
-            copy.deepcopy(fixed), critic_update_index=update_index
+            copy.deepcopy(batch), critic_update_index=update_index
         )
         require_single_update(report, "critic")
         critic_reports.append(report)
         critic.step_lr_scheduler()
-    refreshed = critic.compute_values(raw)
-    if len(refreshed) != len(raw):
-        raise RuntimeError("Critic returned the wrong number of value trajectories")
-    for row, value in zip(raw, refreshed):
-        row["values"] = value.detach() if isinstance(value, torch.Tensor) else value
-    # Even tensor-only advantages need an onloaded actor: RPC moves the payload
-    # onto CUDA before entering the method, while TMS pauses offloaded memory.
+
     if before_actor_update is not None:
         before_actor_update()
-    actor_batch = actor.compute_advantages(raw)
-    if len(actor_batch) != len(fixed):
-        raise RuntimeError("Actor returned the wrong number of advantage trajectories")
-    for row, target in zip(actor_batch, fixed):
-        row["returns"] = target["returns"]
-    actor_report = actor.ppo_update(actor_batch)
+    actor_report = (
+        actor.ppo_update(batch, compute_user_grad_cosine=True)
+        if compute_user_grad_cosine
+        else actor.ppo_update(batch)
+    )
     all_masked = not actor_update_completed(actor_report)
     if not all_masked:
         actor.step_lr_scheduler()
@@ -136,6 +163,7 @@ def update_critic_before_actor(
             critic_attempted=float(updates),
             critic_successful=float(updates),
             critic_effective=sum(_effective_updates(r) for r in critic_reports),
+            actor_value_update_index=float(actor_value_update_index),
             actor_attempted=1.0,
             actor_successful=0.0 if all_masked else 1.0,
             actor_effective=_effective_updates(actor_report),

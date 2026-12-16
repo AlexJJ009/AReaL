@@ -3540,9 +3540,10 @@ class PPOConfig(BaseExperimentConfig):
     critic_updates_before_actor: int = field(
         default=0,
         metadata={
-            "help": "Full critic updates on fixed targets before refreshing values "
-            "and updating actor once. 0 preserves the legacy actor-first order. "
-            "SAO uses 2; requires actor and critic ppo_n_minibatches=1."
+            "help": "Full critic updates per batch, refreshing values and targets "
+            "before each update. One actor update uses the final pre-update "
+            "advantages. 0 preserves the legacy actor-first order. "
+            "Positive counts require actor and critic ppo_n_minibatches=1."
         },
     )
     teacher: TeacherConfig | None = field(

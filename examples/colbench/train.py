@@ -269,6 +269,8 @@ def validate_colbench_recipe(config: ColBenchPPOConfig) -> None:
             raise ValueError(f"Deferred memory requires a separate {expected} warmup")
     elif active or config.trial_name.endswith(tuple(ablations)):
         suffix = "".join(active)
+        if config.critic_updates_before_actor:
+            suffix += f"-k{config.critic_updates_before_actor}"
         single_27b = (
             not econfig.user_pool and econfig.user_llm == ColBenchEnvConfig.user_llm
         )
@@ -569,7 +571,6 @@ def validate_colbench_recipe(config: ColBenchPPOConfig) -> None:
             and actor.reward_norm is None
             and not actor.overlong_reward_penalty
             and not config.gconfig.reward_normalization
-            and config.critic_updates_before_actor == 0
             and (
                 config.vapo_joint_critic
                 or config.vapo_scenario_warmup
@@ -751,6 +752,7 @@ def colbench_config_summary(
         "total_train_epochs": config.total_train_epochs,
         "total_train_steps": schedule["total_train_steps"],
         "num_critic_only_steps": config.num_critic_only_steps,
+        "critic_updates_before_actor": config.critic_updates_before_actor,
         "effective_episodes": schedule["effective_episodes"],
         "effective_epochs_equivalent": schedule["effective_epochs_equivalent"],
         "actor_lr": config.actor.optimizer.lr,

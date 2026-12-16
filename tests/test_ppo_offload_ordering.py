@@ -90,6 +90,8 @@ class _ResidencyEngine(_TrainEngine):
 
     def ppo_update(self, batch: list[dict], **kwargs) -> dict:
         self._compute("ppo_update")
+        if kwargs.get("compute_user_grad_cosine"):
+            self._record("grad_cosine")
         super().ppo_update(batch)
         return {
             "attempted": 1.0,
@@ -97,6 +99,10 @@ class _ResidencyEngine(_TrainEngine):
             "skipped": 0.0,
             "effective": 1.0,
         }
+
+    def clear_batches(self, *batches) -> None:
+        self._record(f"clear_batches.{len(batches)}")
+        super().clear_batches(*batches)
 
     def update_weights(self, meta) -> None:
         if self.requires_resident_transfer:
@@ -148,6 +154,9 @@ def test_train_two_steps_with_offload_keeps_one_role_resident(
         None if mode == "grpo" else _ResidencyEngine("critic", resident, events, step)
     )
     trainer.config.actor.should_compute_prox_logp = lambda: True
+    trainer.config.user_grad_cosine_freq = 2
+    processed = []
+    trainer._process_rollout_batch = lambda batch: processed.append(step[0])
     trainer._should_offload_actor = actor_offload
     trainer._should_offload_critic = trainer.critic is not None
     if mode.startswith("awex"):
@@ -170,12 +179,14 @@ def test_train_two_steps_with_offload_keeps_one_role_resident(
     # even when step 1 already overlaps. Check transitions and IO as well as
     # compute: a transient double onload also violates the memory contract.
     assert step[0] == 2
+    assert processed == [1, 2]
     assert len(trainer.stats_logger.commits) == 2
     violations = [event for event in events if len(event[3]) > 1]
     assert not violations, f"Simultaneously resident roles: {violations}"
     for step_id in (1, 2):
         compute = [event[1:3] for event in events if event[0] == step_id]
-        assert ("actor", "compute_logp") in compute
+        assert compute.count(("actor", "compute_logp")) == 1
+        assert compute.count(("actor", "grad_cosine")) == int(step_id == 2)
         logp_index = compute.index(("actor", "compute_logp"))
         advantage_index = compute.index(("actor", "compute_advantages"))
         assert logp_index < advantage_index
@@ -212,11 +223,61 @@ def test_train_two_steps_with_offload_keeps_one_role_resident(
             else 1
         )
         if trainer.config.critic_updates_before_actor:
-            assert compute.index(("critic", "ppo_update")) < compute.index(
-                ("actor", "ppo_update")
-            )
+            # Initial rollout and GAE, then both RPC results of the refresh.
+            for role in ("actor", "critic"):
+                assert compute.count((role, "clear_batches.4")) == 1
+            assert [
+                (role, op)
+                for role, op in compute
+                if op in ("compute_values", "compute_advantages", "ppo_update")
+            ] == [
+                ("critic", "compute_values"),
+                ("actor", "compute_advantages"),
+                ("critic", "ppo_update"),
+            ] * 2 + [("actor", "ppo_update")]
         elif mode in ("ppo", "awex_ppo"):
             assert compute.index(("actor", "ppo_update")) < compute.index(
                 ("critic", "ppo_update")
             )
     assert trainer.actor.weight_update_versions == ([1] if mode == "warmup" else [1, 2])
+
+
+def test_critic_first_releases_both_resident_workers_caches_on_every_handoff(
+    monkeypatch,
+):
+    """ColBench shares GPUs across two always-resident FSDP worker processes."""
+    monkeypatch.setattr("areal.trainer.rl_trainer.is_single_controller", lambda: True)
+    trainer = _make_trainer(
+        total_steps=2, num_critic_only_steps=0, critic_updates_before_actor=2
+    )
+    events = []
+    step = [0]
+    resident = {"actor", "critic"}
+    trainer.actor = _ResidencyEngine("actor", resident, events, step)
+    trainer.critic = _ResidencyEngine("critic", resident, events, step)
+    trainer.config.actor.should_compute_prox_logp = lambda: True
+    trainer.train(workflow=_Workflow())
+    for step_id in (1, 2):
+        compute = [event[1:3] for event in events if event[0] == step_id]
+        transfers = [
+            (role, op)
+            for role, op in compute
+            if op
+            in (
+                "compute_values",
+                "compute_advantages",
+                "release_unused_cuda_cache",
+                "ppo_update",
+            )
+        ]
+        assert transfers == [
+            ("critic", "compute_values"),
+            ("critic", "release_unused_cuda_cache"),
+            ("actor", "compute_advantages"),
+            ("actor", "release_unused_cuda_cache"),
+            ("critic", "ppo_update"),
+        ] * 2 + [
+            ("critic", "release_unused_cuda_cache"),
+            ("actor", "ppo_update"),
+            ("actor", "release_unused_cuda_cache"),
+        ]
