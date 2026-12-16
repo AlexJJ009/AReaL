@@ -239,18 +239,21 @@ def validate_colbench_recipe(config: ColBenchPPOConfig) -> None:
 
     vapo_no_norm = config.algorithm == "vapo" and actor.adv_norm is None
     ablations = {
-        "-nocenter": not actor.center_advantages,
         "-lambda1": config.vapo_actor_lambda1,
+        "-nocenter": not actor.center_advantages,
         "-sao": config.vapo_actor_sao,
         "-defermem": config.vapo_defer_memory,
     }
     if config.algorithm == "vapo":
         ablations["-nonorm"] = vapo_no_norm
     active = [tag for tag, enabled in ablations.items() if enabled]
-    if len(active) > 1 and active != ["-nocenter", "-defermem"]:
+    if len(active) > 1 and active not in (
+        ["-lambda1", "-nocenter"],
+        ["-nocenter", "-defermem"],
+    ):
         raise ValueError(
             "ColBench VAPO ablations are mutually exclusive except "
-            "deferred memory with no centering"
+            "no centering paired with actor lambda=1 or deferred memory"
         )
     scenario_trial = "warmup-vapo-3user-scenario-colbench-"
     if config.vapo_scenario_warmup or config.trial_name.startswith(scenario_trial):
@@ -278,7 +281,7 @@ def validate_colbench_recipe(config: ColBenchPPOConfig) -> None:
             or not econfig.require_answer_format
             or (
                 len(econfig.user_pool or []) != 3
-                and not (config.vapo_actor_lambda1 and single_27b)
+                and not (active == ["-lambda1"] and single_27b)
             )
             or (
                 (config.vapo_actor_sao or vapo_no_norm)

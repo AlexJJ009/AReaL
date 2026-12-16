@@ -34,7 +34,7 @@ Presets:
   --actor-gae-lambda 1.0  Formal three-user or single-27B fmt main-training ablation. Requires a completed warmup.
   --critic-input <name>   blind (default) or memory_scenario (3 users, format gate)
   --actor-gae-alpha 1.5   Use SAO actor GAE with a completed blind three-user fmt warmup.
-  --no-adv-center         Skip centering, keep batch std. With --defer-memory, reuse the Scenario-only warmup.
+  --no-adv-center         Keep batch std. May pair with --actor-gae-lambda 1.0 or --defer-memory.
   --no-adv-norm           Disable actor advantage normalization. Reuse the completed blind three-user fmt warmup.
   --defer-memory          With memory_scenario, warm up on Scenario only and start main training with empty memory.
 
@@ -197,10 +197,10 @@ if [[ -n "${LAMBDA_TAG}" && ( "${PRESET}" == warmup_* || "${MODE}" != formal || 
 fi
 VAPO_CRITIC_INPUT="${VAPO_CRITIC_INPUT:-blind}"
 if [[ ( -n "${NO_NORM_TAG}" && -n "${NO_CENTER_TAG}${LAMBDA_TAG}${SAO_TAG}${DEFER_TAG}" ) ||
-      ( -n "${NO_CENTER_TAG}" && -n "${LAMBDA_TAG}${SAO_TAG}" ) ||
+      ( -n "${NO_CENTER_TAG}" && -n "${SAO_TAG}" ) ||
       ( -n "${SAO_TAG}" && -n "${LAMBDA_TAG}${DEFER_TAG}" ) ||
       ( -n "${DEFER_TAG}" && -n "${LAMBDA_TAG}" ) ]]; then
-  echo "ERROR: --no-adv-norm, --no-adv-center, --actor-gae-lambda, --actor-gae-alpha and --defer-memory are mutually exclusive except --no-adv-center with --defer-memory" >&2
+  echo "ERROR: --no-adv-norm, --no-adv-center, --actor-gae-lambda, --actor-gae-alpha and --defer-memory only allow --no-adv-center paired with either --actor-gae-lambda or --defer-memory" >&2
   exit 2
 fi
 if [[ -n "${NO_NORM_TAG}" && ( "${PRESET}" != 3user_ensemble || "${MODE}" != formal ||
@@ -391,7 +391,8 @@ elif [[ -n "${SAO_TAG}" ]]; then
   )
 elif [[ -n "${NO_NORM_TAG}" ]]; then
   PRESET_OVRS+=("actor.adv_norm=null")
-elif [[ -n "${NO_CENTER_TAG}" ]]; then
+fi
+if [[ -n "${NO_CENTER_TAG}" ]]; then
   PRESET_OVRS+=("+actor.center_advantages=false")
 fi
 if [[ "${VAPO_CRITIC_INPUT}" == memory_scenario ]]; then

@@ -2074,13 +2074,15 @@ def test_colbench_vapo_standalone_recipe_seed_isolation_and_launchers(
         ("blind", "3user", "nonorm", 42),
         ("blind", "3user", "nocenter", 42),
         ("memory_scenario", "3user-ms", "nocenter", 42),
+        ("blind", "3user", "lambda1-nocenter", 42),
+        ("memory_scenario", "3user-ms", "lambda1-nocenter", 42),
         ("blind", "3user", "sao", 42),
     ],
 )
 def test_colbench_vapo_actor_ablation_reuses_warmup(
     tmp_path: Path, critic_input: str, arm_tag: str, ablation: str, seed: int
 ) -> None:
-    """Each main-only ablation changes one actor setting and shares its control's critic."""
+    """Main-only ablations change only the requested settings and share the control critic."""
     import os
     import subprocess
     import sys
@@ -2125,6 +2127,7 @@ def test_colbench_vapo_actor_ablation_reuses_warmup(
         "lambda1": ("--actor-gae-lambda", "1.0"),
         "nonorm": ("--no-adv-norm",),
         "nocenter": ("--no-adv-center",),
+        "lambda1-nocenter": ("--actor-gae-lambda", "1.0", "--no-adv-center"),
         "sao": ("--actor-gae-alpha", "1.5"),
     }[ablation]
     missing = check(*option)
@@ -2175,6 +2178,7 @@ def test_colbench_vapo_actor_ablation_reuses_warmup(
             "adv_norm_std_level": None,
         },
         "nocenter": {"adv_norm_center": False},
+        "lambda1-nocenter": {"gae_lambda": 1.0, "adv_norm_center": False},
         "sao": {
             "gae_lambda": "areal.trainer.ppo.lambda_fn.sao_length_adaptive_gae",
             "gae_lambda_kwargs": {"alpha": 1.5},
@@ -2206,12 +2210,9 @@ def test_colbench_vapo_actor_ablation_reuses_warmup(
             "openai/Qwen/Qwen3.8-27B-FP8"
         ]
         assert check(*option, VAPO_CRITIC_INPUT="memory_scenario").returncode == 2
-    if ablation == "nocenter":
-        for invalid in (
-            check(*option, preset="1user_27b"),
-            check(*option, "--actor-gae-lambda", "1.0"),
-        ):
-            assert invalid.returncode == 2 and option[0] in invalid.stderr
+    if ablation in ("nocenter", "lambda1-nocenter"):
+        invalid = check(*option, preset="1user_27b")
+        assert invalid.returncode == 2 and "--no-adv-center" in invalid.stderr
 
     stub_dir = tmp_path / "bin"
     stub_dir.mkdir()
@@ -2245,7 +2246,7 @@ def test_colbench_vapo_actor_ablation_reuses_warmup(
     assert dry.returncode == 0, dry.stderr
     if single_user:
         assert "best_metric=eval/qwen38-27b/pass_frac" in dry.stdout
-        assert "pool=unseen7 (enabled=1)" in dry.stdout
+        assert "pool=unseen7 (enabled=1, archive_mode=move)" in dry.stdout
         assert "priority=3" in dry.stdout
         for invalid in (
             submit("--critic-input", "memory_scenario"),
@@ -2272,14 +2273,31 @@ def test_colbench_vapo_actor_ablation_reuses_warmup(
         ):
             for invalid in (check(*option, *conflict), submit(*conflict)):
                 assert invalid.returncode == 2 and option[0] in invalid.stderr
-    if ablation == "nocenter":
+    if ablation in ("nocenter", "lambda1-nocenter"):
         assert "nocenter" in dry.stdout
         for invalid in (
             submit(arm="1user_27b"),
             submit("--require-answer-format", "0"),
-            submit("--actor-gae-lambda", "1.0"),
         ):
-            assert invalid.returncode == 2 and option[0] in invalid.stderr
+            assert invalid.returncode == 2
+    if ablation == "lambda1-nocenter":
+        for conflict in (
+            ("--actor-gae-alpha", "1.5"),
+            ("--no-adv-norm",),
+            ("--defer-memory",),
+        ):
+            for invalid in (check(*option, *conflict), submit(*conflict)):
+                assert invalid.returncode == 2 and "--no-adv-center" in invalid.stderr
+        reverse = submit(
+            "--critic-input",
+            critic_input,
+            options=("--no-adv-center", "--actor-gae-lambda", "1.0"),
+        )
+        assert reverse.returncode == 0
+        assert f".lock-{trial}" in reverse.stdout
+        assert (
+            "VAPO_MAIN_ARGS=(--actor-gae-lambda 1.0 --no-adv-center)" in reverse.stdout
+        )
     if ablation == "sao":
         for invalid in (
             submit(arm="1user_27b"),

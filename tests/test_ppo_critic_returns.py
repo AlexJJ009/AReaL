@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Critic-return GAE targets for PPO actor advantage computation."""
 
+import pytest
 import torch
 
 from areal.api.cli_args import NormConfig, PPOActorConfig
@@ -153,17 +154,21 @@ def test_default_none_preserves_actor_lambda_returns():
     )
 
 
-def test_no_center_uses_same_batch_std_and_critic_returns():
+@pytest.mark.parametrize(
+    ("gae_lambda", "raw_advantages"),
+    [(0.95, [0.82675, 0.765, 0.7]), (1.0, [0.9, 0.8, 0.7])],
+)
+def test_no_center_uses_same_batch_std_and_critic_returns(gae_lambda, raw_advantages):
     """Removing centering preserves the sample std and the unwhitened critic target."""
     norm = NormConfig(
         mean_level="batch", std_level="batch", std_unbiased=True, eps=1e-8
     )
-    actor = _make_actor(gae_lambda=0.95, critic_gae_lambda=1.0, adv_norm=norm)
+    actor = _make_actor(gae_lambda=gae_lambda, critic_gae_lambda=1.0, adv_norm=norm)
     values = torch.tensor([[0.1, 0.2, 0.3, 0.0, 0.0]])
     base = actor._compute_advantages(_terminal_batch(values.clone()))
     actor.config.center_advantages = False
     result = actor._compute_advantages(_terminal_batch(values.clone()))
-    raw = torch.tensor([0.82675, 0.765, 0.7])
+    raw = torch.tensor(raw_advantages)
     scale = raw.std() + norm.eps
     torch.testing.assert_close(base["advantages"][0, :3], (raw - raw.mean()) / scale)
     torch.testing.assert_close(result["advantages"][0, :3], raw / scale)
