@@ -37,7 +37,9 @@ Usage:
 
 Options:
   --arm <name>                  VAPO arm: 3user_ensemble (VAPO + Ensemble Users) or 1user_27b (VAPO + Single User)
-  --critic-input <name>         blind (default), memory_scenario or scenario (30-step Scenario warmup + --no-adv-center)
+  --critic-input <name>         blind (default), memory_scenario, scenario or memory
+                                scenario reuses a Scenario warmup with optional --no-adv-center.
+                                memory (three users) and single-user memory_scenario need --no-adv-center.
   --actor-gae-lambda 1.0        Three-user or single-27B fmt main-training ablation. Reuse a completed warmup.
   --actor-gae-alpha 1.5         Use SAO actor GAE with a completed blind three-user fmt warmup.
   --no-adv-center               Keep batch std. May pair with --actor-gae-lambda 1.0, --defer-memory or critic updates.
@@ -110,7 +112,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     --critic-input)
       if [[ -z "${2:-}" ]]; then
-        echo "ERROR: --critic-input requires blind, memory_scenario or scenario" >&2
+        echo "ERROR: --critic-input requires blind, memory_scenario, scenario or memory" >&2
         exit 2
       fi
       VAPO_CRITIC_INPUT="$2"
@@ -285,8 +287,20 @@ if [[ -n "${NO_NORM_TAG}" && ( "${CANON_ARM}" != 3user_ensemble ||
   echo "ERROR: --no-adv-norm requires formal blind 3user_ensemble with format gate" >&2
   exit 2
 fi
-if [[ -n "${NO_CENTER_TAG}" && ( "${CANON_ARM}" != 3user_ensemble || "${REQUIRE_ANSWER_FORMAT}" != 1 ) ]]; then
-  echo "ERROR: --no-adv-center requires formal 3user_ensemble with format gate" >&2
+# These memory controls own their Stage A instead of borrowing Blind weights.
+TRAIN_MEMORY_WARMUP=""
+if [[ "${VAPO_CRITIC_INPUT}" == memory || ( "${CANON_ARM}" == 1user_27b && "${VAPO_CRITIC_INPUT}" == memory_scenario ) ]]; then
+  if [[ ( "${VAPO_CRITIC_INPUT}" == memory && "${CANON_ARM}" != 3user_ensemble ) ||
+        -z "${NO_CENTER_TAG}" || -n "${LAMBDA_TAG}${DEFER_TAG}${CRITIC_UPDATES}" ||
+        "${WARMUP_STEPS}" != 30 || "${WARMUP_SEED}" != 10042 || "${TRAIN_STEPS}" != 160 ||
+        "${MAIN_SEED}" != 42 || "${REWARD_MODE}" != pass_frac || "${REQUIRE_ANSWER_FORMAT}" != 1 ]]; then
+    echo "ERROR: three-user memory and single-user memory_scenario need --no-adv-center alone, format-gated pass_frac, 30 warmup steps (seed 10042) and 160 main steps (seed 42)" >&2
+    exit 2
+  fi
+  TRAIN_MEMORY_WARMUP=1
+fi
+if [[ -n "${NO_CENTER_TAG}" && ( ( "${CANON_ARM}" != 3user_ensemble && -z "${TRAIN_MEMORY_WARMUP}" ) || "${REQUIRE_ANSWER_FORMAT}" != 1 ) ]]; then
+  echo "ERROR: --no-adv-center requires a format-gated three-user arm or single-user memory_scenario" >&2
   exit 2
 fi
 if [[ -n "${SAO_TAG}" && ( "${CANON_ARM}" != 3user_ensemble ||
@@ -323,13 +337,17 @@ if [[ -n "${CRITIC_UPDATES}" ]]; then
   fi
   VAPO_MAIN_ARGS+=(--critic-updates-before-actor "${CRITIC_UPDATES}")
 fi
-if [[ "${VAPO_CRITIC_INPUT}" == scenario || "${WARMUP_STEPS}" == 0 ]]; then
-  if [[ -z "${NO_CENTER_TAG}" || -n "${LAMBDA_TAG}${DEFER_TAG}" || "${TRAIN_STEPS}" != 160 ||
-        ( "${VAPO_CRITIC_INPUT}" == scenario && "${WARMUP_STEPS}" != 30 ) ||
-        ( "${WARMUP_STEPS}" == 0 && "${VAPO_CRITIC_INPUT}" != memory_scenario ) ]]; then
-    echo "ERROR: Scenario-only needs 30 warmup steps, zero warmup needs memory_scenario. Both require 160 steps and --no-adv-center alone." >&2
+if [[ "${VAPO_CRITIC_INPUT}" == scenario ]]; then
+  if [[ "${CANON_ARM}" != 3user_ensemble || "${REQUIRE_ANSWER_FORMAT}" != 1 ||
+        "${WARMUP_STEPS}" != 30 || "${TRAIN_STEPS}" != 160 || -n "${LAMBDA_TAG}${DEFER_TAG}" ||
+        ( -z "${NO_CENTER_TAG}" && ( "${MAIN_SEED}" != 42 || "${WARMUP_SEED}" != 10042 || "${REWARD_MODE}" != pass_frac ) ) ]]; then
+    echo "ERROR: Scenario-only requires three users, format gate, 30 warmup steps and 160 main steps with optional --no-adv-center" >&2
     exit 2
   fi
+elif [[ "${WARMUP_STEPS}" == 0 && ( "${VAPO_CRITIC_INPUT}" != memory_scenario ||
+        -z "${NO_CENTER_TAG}" || -n "${LAMBDA_TAG}${DEFER_TAG}" || "${TRAIN_STEPS}" != 160 ) ]]; then
+  echo "ERROR: zero warmup needs memory_scenario with 160 steps and --no-adv-center alone" >&2
+  exit 2
 fi
 SEED_TAG=""
 if [[ "${MAIN_SEED}" != 42 ]]; then
@@ -338,7 +356,8 @@ fi
 MAIN_TAG="${SEED_TAG}${LAMBDA_TAG}${NO_CENTER_TAG}${NO_NORM_TAG}${SAO_TAG}${DEFER_TAG}${CRITIC_UPDATES:+-k${CRITIC_UPDATES}}"
 # Deferred memory has its own Scenario warmup, which can be created in this job.
 REUSE_ONLY=""
-if [[ -n "${LAMBDA_TAG}${NO_CENTER_TAG}" || ( "${CANON_ARM}" == 3user_ensemble && -n "${MAIN_TAG}" && -z "${DEFER_TAG}" ) ]]; then
+if [[ -z "${TRAIN_MEMORY_WARMUP}" && ( "${VAPO_CRITIC_INPUT}" == scenario || -n "${LAMBDA_TAG}${NO_CENTER_TAG}" ||
+      ( "${CANON_ARM}" == 3user_ensemble && -n "${MAIN_TAG}" && -z "${DEFER_TAG}" ) ) ]]; then
   REUSE_ONLY=1
 fi
 CRITIC_TAG=""
@@ -348,13 +367,17 @@ case "${VAPO_CRITIC_INPUT}" in
     CRITIC_TAG="-scenario"
     DEFAULT_JOB_BASE="lgx-colbench-vapo-3user-scenario-4gpu"
     ;;
+  memory)
+    CRITIC_TAG="-memory"
+    DEFAULT_JOB_BASE="lgx-colbench-vapo-3user-memory-4gpu"
+    ;;
   memory_scenario)
-    if [[ "${CANON_ARM}" != 3user_ensemble || "${REQUIRE_ANSWER_FORMAT}" != 1 ]]; then
-      echo "ERROR: memory_scenario requires --arm 3user_ensemble --require-answer-format 1" >&2
+    if [[ "${REQUIRE_ANSWER_FORMAT}" != 1 ]]; then
+      echo "ERROR: memory_scenario requires --require-answer-format 1" >&2
       exit 2
     fi
     CRITIC_TAG="-ms"
-    DEFAULT_JOB_BASE="lgx-colbench-vapo-3user-ms-4gpu"
+    DEFAULT_JOB_BASE="${DEFAULT_JOB_BASE%-4gpu}-ms-4gpu"
     ;;
   *) echo "ERROR: unknown --critic-input: ${VAPO_CRITIC_INPUT}" >&2; exit 2 ;;
 esac
@@ -384,9 +407,9 @@ if [[ -n "${DEFER_TAG}" ]]; then
   WARMUP_CRITIC_INPUT="scenario"
 fi
 WARMUP_3USER_ARM="warmup-vapo-3user${WARMUP_CRITIC_TAG}-colbench-s${WARMUP_STEPS}${FMT_TAG}"
-WARMUP_1USER_ARM="warmup-vapo-1user-27b-colbench-s${WARMUP_STEPS}${FMT_TAG}"
+WARMUP_1USER_ARM="warmup-vapo-1user-27b${WARMUP_CRITIC_TAG}-colbench-s${WARMUP_STEPS}${FMT_TAG}"
 ARM_VAPO_3USER="colbench-vapo-3user${CRITIC_TAG}-w${WARMUP_STEPS}${SUFFIX_TAG}"
-ARM_VAPO_1USER="colbench-vapo-1user-27b-w${WARMUP_STEPS}${SUFFIX_TAG}"
+ARM_VAPO_1USER="colbench-vapo-1user-27b${CRITIC_TAG}-w${WARMUP_STEPS}${SUFFIX_TAG}"
 
 if [[ "${CANON_ARM}" == "3user_ensemble" ]]; then
   WARMUP_DIR="${WARMUP_3USER_ARM}"
@@ -739,7 +762,7 @@ VAPO_MAIN_ARGS=(${VAPO_MAIN_ARGS[*]})
   elif [[ -n "${REUSE_ONLY}" ]]; then
     echo "=== Reusing completed Stage-A VAPO Value-Pretraining ($WARMUP_DIR globalstep${WARMUP_FINAL_GLOBALSTEP}) ==="
   elif find "\$STUDY_ROOT/$WARMUP_DIR/checkpoints" -type d -path "*/critic/*globalstep${WARMUP_FINAL_GLOBALSTEP}" 2>/dev/null | grep -q .; then
-    if [[ "$WARMUP_CRITIC_INPUT" == memory_scenario && ! -s "\$STUDY_ROOT/$WARMUP_DIR/user_memory_state.json" ]]; then
+    if [[ ( "$WARMUP_CRITIC_INPUT" == memory_scenario || "$WARMUP_CRITIC_INPUT" == memory ) && ! -s "\$STUDY_ROOT/$WARMUP_DIR/user_memory_state.json" ]]; then
       echo "ERROR: Restore missing user_memory_state.json from the same $WARMUP_DIR warmup before retrying." >&2
       exit 1
     fi

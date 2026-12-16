@@ -2213,7 +2213,9 @@ def test_colbench_vapo_actor_ablation_reuses_warmup(
             "openai/Qwen/Qwen3.8-27B-FP8"
         ]
         assert check(*option, VAPO_CRITIC_INPUT="memory_scenario").returncode == 2
-    if ablation in ("nocenter", "lambda1-nocenter"):
+    if ablation == "lambda1-nocenter" or (
+        ablation == "nocenter" and critic_input == "blind"
+    ):
         invalid = check(*option, preset="1user_27b")
         assert invalid.returncode == 2 and "--no-adv-center" in invalid.stderr
 
@@ -2331,11 +2333,9 @@ def test_colbench_vapo_actor_ablation_reuses_warmup(
                 assert invalid.returncode == 2 and option[0] in invalid.stderr
     if ablation in ("nocenter", "lambda1-nocenter"):
         assert "nocenter" in dry.stdout
-        for invalid in (
-            submit(arm="1user_27b"),
-            submit("--require-answer-format", "0"),
-        ):
-            assert invalid.returncode == 2
+        assert submit("--require-answer-format", "0").returncode == 2
+        if critic_input == "blind" or ablation == "lambda1-nocenter":
+            assert submit(arm="1user_27b").returncode == 2
     if ablation == "lambda1-nocenter":
         for conflict in (
             ("--actor-gae-alpha", "1.5"),
@@ -2433,12 +2433,40 @@ def test_colbench_vapo_critic_updates_require_matched_trial_and_ms_state(
             dataclasses.replace(config, **overrides)
 
 
+@pytest.fixture
+def vapo_dry_run_path(tmp_path: Path) -> str:
+    """Print the pod command only if the submitter asks RJob for a dry run."""
+    import os
+
+    rjob = tmp_path / "rjob"
+    rjob.write_text(
+        '#!/bin/bash\nset -eu\n[[ " $* " == *" --dry-run True "* ]]\n'
+        'printf "%s\\n" "${@: -1}"\n'
+    )
+    rjob.chmod(0o755)
+
+    return f"{tmp_path}:{os.environ['PATH']}"
+
+
 @pytest.mark.parametrize(
-    ("critic_input", "warmup_steps", "tag"),
-    [("scenario", 30, "scenario-w30"), ("memory_scenario", 0, "ms-w0")],
+    ("critic_input", "warmup_steps", "tag", "center", "seed"),
+    [
+        ("scenario", 30, "scenario-w30-fmt-nocenter", False, 42),
+        ("scenario", 30, "scenario-w30-fmt-seed43-nocenter", False, 43),
+        ("scenario", 30, "scenario-w30-fmt", True, 42),
+        ("memory_scenario", 0, "ms-w0-fmt-nocenter", False, 42),
+    ],
 )
-def test_colbench_vapo_ms_controls(tmp_path: Path, critic_input, warmup_steps, tag):
-    """Both controls keep the deferred main recipe except for one input or initialization."""
+def test_colbench_vapo_ms_controls(
+    tmp_path: Path,
+    vapo_dry_run_path: str,
+    critic_input: str,
+    warmup_steps: int,
+    tag: str,
+    center: bool,
+    seed: int,
+) -> None:
+    """Scenario and cold-start controls preserve the other deferred main settings."""
     import os
     import re
     import subprocess
@@ -2451,7 +2479,8 @@ def test_colbench_vapo_ms_controls(tmp_path: Path, critic_input, warmup_steps, t
     study = tmp_path / "colbench-user-aware-ppo"
     warmup = study / "warmup-vapo-3user-scenario-colbench-s30-fmt"
     ckpt = warmup / "checkpoints/test/critic/epoch0epochstep29globalstep29"
-    trial = f"colbench-vapo-3user-{tag}-fmt-nocenter"
+    trial = f"colbench-vapo-3user-{tag}"
+    options = [] if center else ["--no-adv-center"]
     env = {
         **os.environ,
         "COLBENCH_PPO_ARTIFACT_ROOT": str(tmp_path),
@@ -2470,11 +2499,11 @@ def test_colbench_vapo_ms_controls(tmp_path: Path, critic_input, warmup_steps, t
                 "3user_ensemble",
                 "formal",
                 "--check-config",
-                "--no-adv-center",
+                *options,
                 *extra,
             ],
             cwd=root,
-            env={**env, **changes},
+            env={**env, "MAIN_SEED": str(seed), **changes},
             capture_output=True,
             text=True,
         )
@@ -2493,14 +2522,22 @@ def test_colbench_vapo_ms_controls(tmp_path: Path, critic_input, warmup_steps, t
         return yaml.safe_load(text.split("ColBench PPO resolved summary:\n")[1])
 
     control = summary(
-        run("--defer-memory", WARMUP_STEPS="30", VAPO_CRITIC_INPUT="memory_scenario")
+        run(
+            "--defer-memory",
+            WARMUP_STEPS="30",
+            MAIN_SEED="42",
+            VAPO_CRITIC_INPUT="memory_scenario",
+        )
     )
     assert control["critic_path"] == str(ckpt)
     assert control["critic_user_scenario"] and control["critic_user_memory"]
     assert control["user_memory_init_path"] is None
-    assert not control["adv_norm_center"] and control["adv_norm_std_level"] == "batch"
+    assert control["adv_norm_center"] is center
+    assert control["adv_norm_mean_level"] == control["adv_norm_std_level"] == "batch"
     assert control["total_train_steps"] == 160 and control["num_critic_only_steps"] == 0
-    expected = {"trial_name": trial}
+    assert control["gae_lambda_kwargs"] == {"alpha": 0.05}
+    assert control["critic_updates_before_actor"] == 0
+    expected = {"trial_name": trial, "seed": seed}
     if warmup_steps:
         expected["critic_user_memory"] = False
     else:
@@ -2513,14 +2550,7 @@ def test_colbench_vapo_ms_controls(tmp_path: Path, critic_input, warmup_steps, t
     ):
         assert bad.returncode == 2
 
-    rjob = tmp_path / "rjob"
-    rjob.write_text(
-        '#!/bin/bash\nset -eu\n[[ " $* " == *" --dry-run True "* ]]\n'
-        'printf "%s\\n" "${@: -1}"\n'
-    )
-    rjob.chmod(0o755)
-
-    def submit(*extra, arm="3user_ensemble", center=False):
+    def submit(*extra, arm="3user_ensemble", options=options):
         return subprocess.run(
             [
                 "bash",
@@ -2535,12 +2565,14 @@ def test_colbench_vapo_ms_controls(tmp_path: Path, critic_input, warmup_steps, t
                 critic_input,
                 "--warmup-steps",
                 str(warmup_steps),
-                *([] if center else ["--no-adv-center"]),
+                "--seed",
+                str(seed),
+                *options,
                 *extra,
                 "--dry-run",
             ],
             cwd=root,
-            env={**env, "PATH": f"{tmp_path}:{env['PATH']}"},
+            env={**env, "PATH": vapo_dry_run_path},
             capture_output=True,
             text=True,
         )
@@ -2553,24 +2585,28 @@ def test_colbench_vapo_ms_controls(tmp_path: Path, critic_input, warmup_steps, t
     pod = dry.stdout.split("set -euo pipefail\n", maxsplit=1)[1]
     assert f'WARMUP_STEPS="{warmup_steps}"' in pod
     assert f'VAPO_CRITIC_INPUT="{critic_input}"' in pod
-    assert "VAPO_MAIN_ARGS=(--no-adv-center)" in pod
+    assert f'MAIN_SEED="{seed}"' in pod
+    assert f"VAPO_MAIN_ARGS=({' '.join(options)})" in pod
     assert (
         f".lock-{trial}" in pod
         and f'eval_and_prune_vapo_arm "$STUDY_ROOT/{trial}"' in pod
     )
+    if center:
+        assert run(MAIN_SEED="43").returncode == 2
+        assert submit("--seed", "43").returncode == 2
     if warmup_steps:
         assert (
             f"stage_a_warmup  : {warmup.name}" in dry.stdout
             and "reuse-only" in dry.stdout
         )
     else:
+        assert submit(options=[]).returncode == 2
         assert "stage_a_warmup  : skipped" in dry.stdout
         assert (
             "globalstep-1" not in pod and "warmup-vapo-3user-ms-colbench-s0" not in pod
         )
     subprocess.run(["bash", "-n"], input=pod, text=True, check=True)
     for bad in (
-        submit(center=True),
         submit(arm="1user_27b"),
         submit("--actor-gae-lambda", "1.0"),
         submit("--require-answer-format", "0"),
@@ -2578,6 +2614,176 @@ def test_colbench_vapo_ms_controls(tmp_path: Path, critic_input, warmup_steps, t
         submit("--critic-input", "blind", "--warmup-steps", "0"),
     ):
         assert bad.returncode == 2
+
+
+@pytest.mark.parametrize(
+    ("arm", "preset", "critic_input", "tag", "n_users"),
+    [
+        ("3user_ensemble", "warmup_3user", "memory", "3user-memory", 3),
+        ("1user_27b", "warmup_1user_27b", "memory_scenario", "1user-27b-ms", 1),
+    ],
+)
+def test_colbench_vapo_memory_warmup_and_main(
+    tmp_path: Path,
+    vapo_dry_run_path: str,
+    arm: str,
+    preset: str,
+    critic_input: str,
+    tag: str,
+    n_users: int,
+) -> None:
+    """Build a fresh warmup and require its final critic and all user states together."""
+    import os
+    import subprocess
+
+    from examples.colbench.trainer import ColBenchPPOTrainer
+
+    scripts = Path(__file__).resolve().parents[1] / "scripts/colbench"
+    study = tmp_path / "colbench-user-aware-ppo"
+    warmup = study / f"warmup-vapo-{tag}-colbench-s30-fmt"
+    trial = f"colbench-vapo-{tag}-w30-fmt-nocenter"
+    state = warmup / "user_memory_state.json"
+    checkpoint = warmup / "checkpoints/test/critic/epoch0epochstep29globalstep29"
+    # Capture the launcher's arguments and validate them in this process.
+    capture = tmp_path / "capture"
+    capture.write_text('#!/bin/bash\nprintf "%s\\0" "$@"\n')
+    capture.chmod(0o755)
+    env = {
+        **os.environ,
+        "COLBENCH_PPO_ARTIFACT_ROOT": str(tmp_path),
+        "COLBENCH_CRITIC_PATH": "unrelated-critic",
+        "PYTHON_BIN": str(capture),
+        "PATH": vapo_dry_run_path,
+    }
+    options = ["--critic-input", critic_input]
+    main_args = ["--no-adv-center"]
+
+    def run(stage, *args, **changes):
+        return subprocess.run(
+            [
+                "bash",
+                scripts / "run_colbench_vapo.sh",
+                stage,
+                "formal",
+                "--check-config",
+                *options,
+                *args,
+            ],
+            env={**env, **changes},
+            capture_output=True,
+            text=True,
+        )
+
+    def resolve(proc):
+        assert proc.returncode == 0, proc.stderr
+        args = proc.stdout.rstrip("\0").split("\0")
+        args.remove("--check-config")
+        cfg, _ = load_expr_config(args[args.index("--config") :], ColBenchPPOConfig)
+        validate_colbench_recipe(cfg)
+        ColBenchPPOTrainer.validate_config(cfg)
+        return cfg
+
+    def submit(*args):
+        return subprocess.run(
+            [
+                "bash",
+                scripts / "submit_colbench_vapo_4gpu_rjob.sh",
+                "--arm",
+                arm,
+                *options,
+                *args,
+                "--dry-run",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+
+    dry = submit(*main_args)
+    assert dry.returncode == 0, dry.stderr
+    assert f"stage_a_warmup  : {warmup.name} " in dry.stdout
+    assert f"stage_b_vapo    : {trial} " in dry.stdout
+    assert "reuse-only" not in dry.stdout
+    assert ("pool=unseen7" if n_users == 1 else "pool=unseen5") in dry.stdout
+    pod = dry.stdout.split("set -euo pipefail\n", maxsplit=1)[1]
+    assert f'VAPO_CRITIC_INPUT="{critic_input}"' in pod
+    assert "VAPO_WARMUP_ARGS=()" in pod
+    assert "VAPO_MAIN_ARGS=(--no-adv-center)" in pod
+    assert f'"{preset}" formal "${{VAPO_WARMUP_ARGS[@]}}"' in pod
+    assert f'eval_and_prune_vapo_arm "$STUDY_ROOT/{trial}"' in pod
+    subprocess.run(["bash", "-n"], input=pod, text=True, check=True)
+
+    warm = resolve(run(preset))
+    assert warm.trial_name == warmup.name
+    assert (
+        warm.seed == 10042
+        and warm.total_train_steps == warm.num_critic_only_steps == 30
+    )
+    assert warm.critic.path == warm.actor.path and warm.user_memory_init_path is None
+    assert warm.actor.center_advantages
+    # Both pod prechecks precede Stage A. The main precheck must work on a fresh run.
+    fresh = resolve(run(arm, *main_args))
+    assert Path(fresh.critic.path).is_relative_to(warmup / "checkpoints")
+    assert fresh.user_memory_init_path == str(state)
+    assert not state.exists()
+
+    checkpoint.mkdir(parents=True)
+    (checkpoint / "config.json").write_text("{}")
+    (checkpoint / "model.safetensors").write_text("test")
+    assert "user_memory_state.json" in run(arm, *main_args).stderr
+    users = {str(i): {} for i in range(n_users)}
+    wrong_pool = {"0": {}} if n_users == 3 else {"0": {}, "1": {}, "2": {}}
+    for step, states in ((29, users), (30, wrong_pool)):
+        state.write_text(json.dumps({"step": step, "states": states}))
+        invalid = run(arm, *main_args)
+        assert invalid.returncode and "Incomplete Memory" in invalid.stderr
+    state.write_text(json.dumps({"step": 30, "states": users}))
+    main = resolve(run(arm, *main_args))
+    assert main.trial_name == trial
+    assert (
+        main.seed == 42
+        and main.total_train_steps == 160
+        and main.num_critic_only_steps == 0
+    )
+    assert main.critic.path == str(checkpoint) and main.user_memory_init_path == str(
+        state
+    )
+    assert not main.actor.center_advantages
+    for stage in (warm, main):
+        assert stage.critic_user_memory and stage.critic_user_scenario is (n_users == 1)
+        assert len(stage.econfig.user_pool or []) == (0 if n_users == 1 else 3)
+        assert stage.econfig.require_answer_format and stage.experiment_mode == "formal"
+        assert stage.actor.adv_norm.std_level == "batch"
+        assert stage.actor.gae_lambda_kwargs == {"alpha": 0.05}
+        assert stage.critic_updates_before_actor == 0
+
+    blind_tag = "1user-27b" if n_users == 1 else "3user"
+    blind = study / f"warmup-vapo-{blind_tag}-colbench-s30-fmt"
+    with pytest.raises(ValueError, match="matching memory"):
+        dataclasses.replace(main, user_memory_init_path=str(blind / state.name))
+    with pytest.raises(ValueError, match="matching memory"):
+        dataclasses.replace(
+            main,
+            critic=dataclasses.replace(
+                main.critic, path=str(blind / checkpoint.relative_to(warmup))
+            ),
+        )
+    assert run(arm).returncode == submit().returncode == 2
+    for conflict in (
+        ("--defer-memory",),
+        ("--critic-updates-before-actor", "1"),
+        ("--actor-gae-lambda", "1.0"),
+    ):
+        assert (
+            run(arm, *main_args, *conflict).returncode
+            == submit(*main_args, *conflict).returncode
+            == 2
+        )
+    assert (
+        run(arm, *main_args, MAIN_SEED="43").returncode
+        == submit(*main_args, "--seed", "43").returncode
+        == 2
+    )
 
 
 def test_colbench_vapo_defer_memory_starts_empty_after_scenario_warmup(

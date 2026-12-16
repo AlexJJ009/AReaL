@@ -286,6 +286,7 @@ def validate_colbench_recipe(config: ColBenchPPOConfig) -> None:
             or (
                 len(econfig.user_pool or []) != 3
                 and not (active == ["-lambda1"] and single_27b)
+                and not config.vapo_memory_control
             )
             or (
                 (config.vapo_actor_sao or vapo_no_norm)
@@ -295,7 +296,8 @@ def validate_colbench_recipe(config: ColBenchPPOConfig) -> None:
         ):
             raise ValueError(
                 "ColBench VAPO ablations require a separate matching trial for formal "
-                "three-user format-gated main training (also single-27B for -lambda1), "
+                "three-user format-gated main training (also single-27B for -lambda1 "
+                "or Memory + Scenario without centering), "
                 "with a blind critic for -sao or -nonorm and Memory + Scenario for -defermem"
             )
 
@@ -575,6 +577,7 @@ def validate_colbench_recipe(config: ColBenchPPOConfig) -> None:
                 config.vapo_joint_critic
                 or config.vapo_scenario_warmup
                 or config.vapo_scenario_only
+                or config.vapo_memory_control
                 or not (config.critic_user_memory or config.critic_user_scenario)
             )
             and config.user_loss_agg_mode == "none"
@@ -599,8 +602,8 @@ def validate_colbench_recipe(config: ColBenchPPOConfig) -> None:
                 "ColBench VAPO contract violated: expected eps_clip=0.2, "
                 "eps_clip_higher=0.28, token_mean loss, gamma=1.0, "
                 "VAPO actor alpha=0.05, SAO alpha=1.5 or explicit actor lambda=1.0, "
-                "critic_gae_lambda=1.0, critic value clip=0.5, blind, Scenario-only "
-                "or Memory + Scenario critic with matching initialization, "
+                "critic_gae_lambda=1.0, critic value clip=0.5, blind, Scenario-only, "
+                "Memory-only or Memory + Scenario critic with matching initialization, "
                 "no UA actor changes/KL/ref"
             )
         adv_norm = actor.adv_norm
