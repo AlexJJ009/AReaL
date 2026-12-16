@@ -2213,11 +2213,6 @@ def test_colbench_vapo_actor_ablation_reuses_warmup(
             "openai/Qwen/Qwen3.8-27B-FP8"
         ]
         assert check(*option, VAPO_CRITIC_INPUT="memory_scenario").returncode == 2
-    if ablation == "lambda1-nocenter" or (
-        ablation == "nocenter" and critic_input == "blind"
-    ):
-        invalid = check(*option, preset="1user_27b")
-        assert invalid.returncode == 2 and "--no-adv-center" in invalid.stderr
 
     stub_dir = tmp_path / "bin"
     stub_dir.mkdir()
@@ -2335,6 +2330,8 @@ def test_colbench_vapo_actor_ablation_reuses_warmup(
         assert "nocenter" in dry.stdout
         assert submit("--require-answer-format", "0").returncode == 2
         if critic_input == "blind" or ablation == "lambda1-nocenter":
+            invalid = check(*option, preset="1user_27b")
+            assert invalid.returncode == 2 and "--no-adv-center" in invalid.stderr
             assert submit(arm="1user_27b").returncode == 2
     if ablation == "lambda1-nocenter":
         for conflict in (
@@ -2637,6 +2634,11 @@ def test_colbench_vapo_memory_warmup_and_main(
     import subprocess
 
     from examples.colbench.trainer import ColBenchPPOTrainer
+    from examples.tau2.user_memory import (
+        OnlineUserMemory,
+        load_user_memory_init_file,
+        normalize_user_pool,
+    )
 
     scripts = Path(__file__).resolve().parents[1] / "scripts/colbench"
     study = tmp_path / "colbench-user-aware-ppo"
@@ -2730,14 +2732,25 @@ def test_colbench_vapo_memory_warmup_and_main(
     checkpoint.mkdir(parents=True)
     (checkpoint / "config.json").write_text("{}")
     (checkpoint / "model.safetensors").write_text("test")
-    assert "user_memory_state.json" in run(arm, *main_args).stderr
-    users = {str(i): {} for i in range(n_users)}
+    missing = run(arm, *main_args)
+    assert missing.returncode and "user_memory_state.json" in missing.stderr
+
+    def memory(config: ColBenchPPOConfig) -> OnlineUserMemory:
+        pool = normalize_user_pool(config.econfig.user_pool)
+        return OnlineUserMemory(
+            [user.name for user in pool] or [config.econfig.user_llm]
+        )
+
+    saved = memory(warm)
+    saved.step = 30
+    saved.states[0].n = 128
+    saved.states[0].long_sr = 0.625
     wrong_pool = {"0": {}} if n_users == 3 else {"0": {}, "1": {}, "2": {}}
-    for step, states in ((29, users), (30, wrong_pool)):
-        state.write_text(json.dumps({"step": step, "states": states}))
+    for changes in ({"step": 29}, {"states": wrong_pool}):
+        state.write_text(json.dumps({**saved.state_dict(), **changes}))
         invalid = run(arm, *main_args)
         assert invalid.returncode and "Incomplete Memory" in invalid.stderr
-    state.write_text(json.dumps({"step": 30, "states": users}))
+    saved.save_state_file(state)
     main = resolve(run(arm, *main_args))
     assert main.trial_name == trial
     assert (
@@ -2745,13 +2758,19 @@ def test_colbench_vapo_memory_warmup_and_main(
         and main.total_train_steps == 160
         and main.num_critic_only_steps == 0
     )
-    assert main.critic.path == str(checkpoint) and main.user_memory_init_path == str(
-        state
+    assert main.critic.path == str(checkpoint)
+    assert main.user_memory_init_path == str(state)
+    restored = memory(main)
+    restored.load_stats_from_state_dict(
+        load_user_memory_init_file(main.user_memory_init_path)
     )
+    assert restored.states == saved.states and restored.step == 0
     assert not main.actor.center_advantages
     for stage in (warm, main):
         assert stage.critic_user_memory and stage.critic_user_scenario is (n_users == 1)
         assert len(stage.econfig.user_pool or []) == (0 if n_users == 1 else 3)
+        if n_users == 1:
+            assert stage.econfig.user_llm == "openai/Qwen/Qwen3.8-27B-FP8"
         assert stage.econfig.require_answer_format and stage.experiment_mode == "formal"
         assert stage.actor.adv_norm.std_level == "batch"
         assert stage.actor.gae_lambda_kwargs == {"alpha": 0.05}
