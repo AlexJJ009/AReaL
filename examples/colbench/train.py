@@ -271,6 +271,8 @@ def validate_colbench_recipe(config: ColBenchPPOConfig) -> None:
         suffix = "".join(active)
         if config.critic_updates_before_actor:
             suffix += f"-k{config.critic_updates_before_actor}"
+        if config.vapo_memory_init != "inherit":
+            suffix += f"-{config.vapo_memory_init}"
         single_27b = (
             not econfig.user_pool and econfig.user_llm == ColBenchEnvConfig.user_llm
         )
@@ -795,6 +797,7 @@ def colbench_config_summary(
         "user_ema_len_clip_min": config.user_ema_len_clip_min,
         "user_ema_len_clip_max": config.user_ema_len_clip_max,
         "user_memory_init_path": config.user_memory_init_path,
+        "vapo_memory_init": config.vapo_memory_init,
         "user_pool": [
             {"name": u.name, "llm": u.user_llm, "url": u.user_llm_base_url}
             for u in pool

@@ -2613,39 +2613,15 @@ def test_colbench_vapo_ms_controls(
         assert bad.returncode == 2
 
 
-@pytest.mark.parametrize(
-    ("arm", "preset", "critic_input", "tag", "n_users"),
-    [
-        ("3user_ensemble", "warmup_3user", "memory", "3user-memory", 3),
-        ("1user_27b", "warmup_1user_27b", "memory_scenario", "1user-27b-ms", 1),
-    ],
-)
-def test_colbench_vapo_memory_warmup_and_main(
-    tmp_path: Path,
-    vapo_dry_run_path: str,
-    arm: str,
-    preset: str,
-    critic_input: str,
-    tag: str,
-    n_users: int,
-) -> None:
-    """Build a fresh warmup and require its final critic and all user states together."""
+def _vapo_memory_commands(
+    tmp_path: Path, vapo_dry_run_path: str, arm: str, critic_input: str
+):
     import os
     import subprocess
 
     from examples.colbench.trainer import ColBenchPPOTrainer
-    from examples.tau2.user_memory import (
-        OnlineUserMemory,
-        load_user_memory_init_file,
-        normalize_user_pool,
-    )
 
     scripts = Path(__file__).resolve().parents[1] / "scripts/colbench"
-    study = tmp_path / "colbench-user-aware-ppo"
-    warmup = study / f"warmup-vapo-{tag}-colbench-s30-fmt"
-    trial = f"colbench-vapo-{tag}-w30-fmt-nocenter"
-    state = warmup / "user_memory_state.json"
-    checkpoint = warmup / "checkpoints/test/critic/epoch0epochstep29globalstep29"
     # Capture the launcher's arguments and validate them in this process.
     capture = tmp_path / "capture"
     capture.write_text('#!/bin/bash\nprintf "%s\\0" "$@"\n')
@@ -2658,7 +2634,6 @@ def test_colbench_vapo_memory_warmup_and_main(
         "PATH": vapo_dry_run_path,
     }
     options = ["--critic-input", critic_input]
-    main_args = ["--no-adv-center"]
 
     def run(stage, *args, **changes):
         return subprocess.run(
@@ -2701,6 +2676,43 @@ def test_colbench_vapo_memory_warmup_and_main(
             text=True,
         )
 
+    return run, resolve, submit
+
+
+@pytest.mark.parametrize(
+    ("arm", "preset", "critic_input", "tag", "n_users"),
+    [
+        ("3user_ensemble", "warmup_3user", "memory", "3user-memory", 3),
+        ("1user_27b", "warmup_1user_27b", "memory_scenario", "1user-27b-ms", 1),
+    ],
+)
+def test_colbench_vapo_memory_warmup_and_main(
+    tmp_path: Path,
+    vapo_dry_run_path: str,
+    arm: str,
+    preset: str,
+    critic_input: str,
+    tag: str,
+    n_users: int,
+) -> None:
+    """Build a fresh warmup and require its final critic and all user states together."""
+    import subprocess
+
+    from examples.tau2.user_memory import (
+        OnlineUserMemory,
+        load_user_memory_init_file,
+        normalize_user_pool,
+    )
+
+    study = tmp_path / "colbench-user-aware-ppo"
+    warmup = study / f"warmup-vapo-{tag}-colbench-s30-fmt"
+    trial = f"colbench-vapo-{tag}-w30-fmt-nocenter"
+    state = warmup / "user_memory_state.json"
+    checkpoint = warmup / "checkpoints/test/critic/epoch0epochstep29globalstep29"
+    run, resolve, submit = _vapo_memory_commands(
+        tmp_path, vapo_dry_run_path, arm, critic_input
+    )
+    main_args = ["--no-adv-center"]
     dry = submit(*main_args)
     assert dry.returncode == 0, dry.stderr
     assert f"stage_a_warmup  : {warmup.name} " in dry.stdout
@@ -2803,6 +2815,126 @@ def test_colbench_vapo_memory_warmup_and_main(
         == submit(*main_args, "--seed", "43").returncode
         == 2
     )
+
+
+@pytest.mark.parametrize("mode", ["reset", "pooled"])
+def test_colbench_vapo_memory_init_reuses_ms_warmup(
+    tmp_path: Path, vapo_dry_run_path: str, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """Reuse the MS critic and change only the initial per-user statistics."""
+    from unittest.mock import Mock
+
+    from examples.colbench.trainer import ColBenchPPOTrainer
+    from examples.tau2.user_memory import OnlineUserMemory, UserMemoryState
+
+    from areal import PPOTrainer
+
+    arm = "3user_ensemble"
+    run, resolve, submit = _vapo_memory_commands(
+        tmp_path, vapo_dry_run_path, arm, "memory_scenario"
+    )
+    warmup = tmp_path / "colbench-user-aware-ppo/warmup-vapo-3user-ms-colbench-s30-fmt"
+    checkpoint = warmup / "checkpoints/test/critic/epoch0epochstep29globalstep29"
+    state = warmup / "user_memory_state.json"
+    baseline = "colbench-vapo-3user-ms-w30-fmt-nocenter"
+    trial = f"{baseline}-{mode}"
+    args = ("--no-adv-center", "--memory-init", mode)
+    dry = submit(*args)
+    assert dry.returncode == 0, dry.stderr
+    assert warmup.name in dry.stdout and "reuse-only" in dry.stdout
+    assert f"VAPO_MAIN_ARGS=({' '.join(args)})" in dry.stdout
+    assert f'eval_and_prune_vapo_arm "$STUDY_ROOT/{trial}"' in dry.stdout
+    assert run(arm, *args).returncode != 0
+    checkpoint.mkdir(parents=True)
+    (checkpoint / "config.json").write_text("{}")
+    (checkpoint / "model.safetensors").write_text("test")
+    saved = OnlineUserMemory([user["name"] for user in DEFAULT_SEEN_EVAL_USER_POOL])
+    saved.step = 30
+    for uid in range(3):
+        saved.states[uid] = UserMemoryState(
+            uid / 4, (uid + 1) / 4, uid / 8, 100 * (uid + 1), 1280
+        )
+    saved.save_state_file(state)
+
+    control = resolve(run(arm, "--no-adv-center"))
+    assert control.trial_name == baseline and control.vapo_memory_init == "inherit"
+    main = resolve(run(arm, *args))
+    assert main.trial_name == trial and main.vapo_memory_init == mode
+    assert main.critic.path == control.critic.path == str(checkpoint)
+    assert main.user_memory_init_path == control.user_memory_init_path == str(state)
+    assert main.critic_user_memory and main.critic_user_scenario
+    assert main.seed == 42 and main.total_train_steps == 160
+    assert not main.actor.center_advantages and main.critic_updates_before_actor == 0
+    for invalid in (
+        {"vapo_memory_init": "inherit"},
+        {"trial_name": baseline},
+        {"user_memory_init_path": None},
+    ):
+        with pytest.raises(ValueError):
+            dataclasses.replace(main, **invalid)
+
+    # Keep the real ColBench initialization path, bypassing distributed setup.
+    monkeypatch.setattr(PPOTrainer, "_init_impl", lambda self, config: None)
+    trainer = object.__new__(ColBenchPPOTrainer)
+    trainer.valid_dataloader = trainer.recover_info = None
+    trainer.train_dataloader, trainer.rollout = Mock(), Mock()
+    trainer._init_impl(control)
+    assert trainer._user_memory.states == saved.states
+    trainer._init_impl(main)
+    memory = trainer._user_memory
+    expected = (
+        UserMemoryState()
+        if mode == "reset"
+        else UserMemoryState(0.25, 0.5, 0.125, 200, 1280)
+    )
+    assert memory.step == 0 and memory.states == dict.fromkeys(range(3), expected)
+    memory.update_user(0, [1.0], [0.0], [300])
+    assert (
+        memory.states[0].n == expected.n + 1
+        and memory.states[0].long_sr > expected.long_sr
+    )
+    assert memory.states[1] == memory.states[2] == expected
+    assert json.loads(state.read_text()) == saved.state_dict()
+
+    saved.states[0].n -= 1
+    saved.save_state_file(state)
+    with pytest.raises(ValueError, match="n=1280"):
+        trainer._init_impl(main)
+    # Recovery must resume updated memory even when the warmup is unavailable.
+    memory.step = 1
+    trainer.recover_info = Mock(trainer_state={"user_memory": memory.state_dict()})
+    trainer.recover_info.last_step_info = Mock(
+        epoch=0, epoch_step=0, steps_per_epoch=160
+    )
+    trainer._init_impl(main)
+    assert trainer._user_memory.state_dict() == memory.state_dict()
+
+    for bad in (
+        args[1:],
+        (*args, "--defer-memory"),
+        (*args, "--critic-updates-before-actor", "1"),
+        ("--no-adv-center", "--memory-init", "unknown"),
+    ):
+        assert run(arm, *bad).returncode == submit(*bad).returncode == 2
+    assert (
+        run(arm, *args, MAIN_SEED="43").returncode
+        == submit(*args, "--seed", "43").returncode
+        == 2
+    )
+
+
+def test_colbench_vapo_memory_init_pools_raw_statistics_by_count() -> None:
+    """Unequal counts distinguish a weighted pool from a mean across users."""
+    from examples.colbench.trainer import apply_vapo_memory_init
+    from examples.tau2.user_memory import OnlineUserMemory, UserMemoryState
+
+    memory = OnlineUserMemory(["a", "b"])
+    memory.states[0] = UserMemoryState(0, 1, 0, 100, 1)
+    memory.states[1] = UserMemoryState(1, 0, 0.25, 200, 3)
+    apply_vapo_memory_init(memory, "pooled")
+    assert memory.states == {
+        uid: UserMemoryState(0.75, 0.25, 0.1875, 175, n) for uid, n in enumerate([1, 3])
+    }
 
 
 def test_colbench_vapo_defer_memory_starts_empty_after_scenario_warmup(

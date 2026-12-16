@@ -45,6 +45,7 @@ Options:
   --no-adv-center               Keep batch std. May pair with --actor-gae-lambda 1.0, --defer-memory or critic updates.
   --critic-updates-before-actor <K>  Run K full critic updates on the memory_scenario --no-adv-center main trial.
   --no-adv-norm                 Disable actor advantage normalization. Reuse the completed blind three-user fmt warmup.
+  --memory-init reset|pooled    Reuse the three-user memory_scenario critic with --no-adv-center. Reset or pool warmup memory.
   --defer-memory                With memory_scenario, warm up on Scenario only and start main training with empty memory.
   --warmup-steps <int>          Stage-A steps [default: 30]. Use 0 with memory_scenario and --no-adv-center for a cold start.
   --warmup-seed <int>           Stage-A randomized task shuffle seed [default: 10042] (must != --seed)
@@ -72,6 +73,7 @@ DEFER_TAG=""
 NO_CENTER_TAG=""
 NO_NORM_TAG=""
 CRITIC_UPDATES=""
+MEMORY_INIT=""
 VAPO_WARMUP_ARGS=()
 VAPO_MAIN_ARGS=()
 WARMUP_STEPS="${WARMUP_STEPS:-30}"
@@ -124,6 +126,14 @@ while [[ $# -gt 0 ]]; do
         exit 2
       fi
       CRITIC_UPDATES="$2"
+      shift 2
+      ;;
+    --memory-init)
+      if [[ "${2:-}" != reset && "${2:-}" != pooled ]]; then
+        echo "ERROR: --memory-init requires reset or pooled" >&2
+        exit 2
+      fi
+      MEMORY_INIT="$2"
       shift 2
       ;;
     --defer-memory)
@@ -324,6 +334,17 @@ fi
 if [[ -n "${NO_CENTER_TAG}" ]]; then
   VAPO_MAIN_ARGS+=(--no-adv-center)
 fi
+if [[ -n "${MEMORY_INIT}" ]]; then
+  if [[ "${CANON_ARM}" != 3user_ensemble ||
+        "${VAPO_CRITIC_INPUT}" != memory_scenario || -z "${NO_CENTER_TAG}" ||
+        -n "${LAMBDA_TAG}${SAO_TAG}${NO_NORM_TAG}${DEFER_TAG}${CRITIC_UPDATES}" ||
+        "${REQUIRE_ANSWER_FORMAT}" != 1 || "${REWARD_MODE}" != pass_frac ||
+        "${WARMUP_STEPS}" != 30 || "${WARMUP_SEED}" != 10042 || "${TRAIN_STEPS}" != 160 || "${MAIN_SEED}" != 42 ]]; then
+    echo "ERROR: --memory-init requires formal 3user_ensemble memory_scenario with --no-adv-center alone, format-gated pass_frac, 30 warmup steps (seed 10042) and 160 main steps (seed 42)" >&2
+    exit 2
+  fi
+  VAPO_MAIN_ARGS+=(--memory-init "${MEMORY_INIT}")
+fi
 if ! [[ "${MAIN_SEED}" =~ ^(0|[1-9][0-9]*)$ ]]; then
   echo "ERROR: MAIN_SEED must be a non-negative integer" >&2
   exit 2
@@ -353,7 +374,8 @@ SEED_TAG=""
 if [[ "${MAIN_SEED}" != 42 ]]; then
   SEED_TAG="-seed${MAIN_SEED}"
 fi
-MAIN_TAG="${SEED_TAG}${LAMBDA_TAG}${NO_CENTER_TAG}${NO_NORM_TAG}${SAO_TAG}${DEFER_TAG}${CRITIC_UPDATES:+-k${CRITIC_UPDATES}}"
+JOB_SUFFIX="${NO_CENTER_TAG}${NO_NORM_TAG}${SAO_TAG}${DEFER_TAG}${CRITIC_UPDATES:+-k${CRITIC_UPDATES}}${MEMORY_INIT:+-${MEMORY_INIT}}"
+MAIN_TAG="${SEED_TAG}${LAMBDA_TAG}${JOB_SUFFIX}"
 # Deferred memory has its own Scenario warmup, which can be created in this job.
 REUSE_ONLY=""
 if [[ -z "${TRAIN_MEMORY_WARMUP}" && ( "${VAPO_CRITIC_INPUT}" == scenario || -n "${LAMBDA_TAG}${NO_CENTER_TAG}" ||
@@ -442,11 +464,12 @@ DEFAULT_JOB_NAME="${DEFAULT_JOB_BASE%-4gpu}${SEED_TAG}${LAMBDA_TAG}-w${WARMUP_ST
 if [[ -n "${CRITIC_UPDATES}" ]]; then
   # Leave room for the full -nocenter-kN suffix within the job name limit.
   DEFAULT_JOB_NAME="${DEFAULT_JOB_NAME%-4gpu}"
+elif [[ -n "${MEMORY_INIT}" ]]; then
+  DEFAULT_JOB_NAME="${DEFAULT_JOB_NAME%-fmt-4gpu}"
 fi
 DEFAULT_JOB_NAME="${DEFAULT_JOB_NAME:0:46}"
 DEFAULT_JOB_NAME="${DEFAULT_JOB_NAME%-}"
 JOB_NAME="${JOB_NAME:-${DEFAULT_JOB_NAME}}"
-JOB_SUFFIX="${NO_CENTER_TAG}${NO_NORM_TAG}${SAO_TAG}${DEFER_TAG}${CRITIC_UPDATES:+-k${CRITIC_UPDATES}}"
 if [[ -n "${JOB_SUFFIX}" ]]; then
   JOB_NAME="${JOB_NAME%"${JOB_SUFFIX}"}"
   JOB_NAME="${JOB_NAME:0:46-${#JOB_SUFFIX}}"

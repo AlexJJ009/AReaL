@@ -21,6 +21,7 @@ from examples.colbench.config import ColBenchPPOConfig
 from examples.colbench.gigpo import token_advantages
 from examples.tau2.user_memory import (
     OnlineUserMemory,
+    UserMemoryState,
     load_user_memory_init_file,
     normalize_user_pool,
 )
@@ -37,6 +38,68 @@ from areal.utils.environ import is_single_controller
 from areal.utils.saver import Saver
 
 logger = logging.getLogger("ColBenchTrain")
+
+_VAPO_MEMORY_FIELDS = ("long_sr", "short_sr", "long_res_var", "long_asst_tokens")
+
+
+def validate_vapo_memory_snapshot(state: dict[str, Any]) -> None:
+    """Check the shared 30-step MS warmup before the loader coerces raw JSON values."""
+    names = [user["name"] for user in DEFAULT_SEEN_EVAL_USER_POOL]
+    states = state.get("states")
+    if (
+        state.get("version") != 1
+        or state.get("step") != 30
+        or state.get("user_names") != names
+        or not isinstance(states, dict)
+        or states.keys() != {"0", "1", "2"}
+    ):
+        raise ValueError(
+            f"Expected VAPO MS memory version 1 at step=30 with user_names={names} "
+            "and user IDs 0, 1, 2"
+        )
+    for uid, raw in states.items():
+        if (
+            not isinstance(raw, dict)
+            or type(raw.get("n")) is not int
+            or raw["n"] != 1280
+        ):
+            raise ValueError(f"Expected VAPO MS memory n=1280 for user {uid}")
+        for field in _VAPO_MEMORY_FIELDS:
+            value = raw.get(field)
+            if (
+                type(value) not in (int, float)
+                or not math.isfinite(value)
+                or value < 0
+                or (field in ("long_sr", "short_sr") and value > 1)
+                or (field == "long_asst_tokens" and value == 0)
+            ):
+                raise ValueError(
+                    f"Invalid VAPO MS memory {field}={value!r} for user {uid}"
+                )
+
+
+def apply_vapo_memory_init(memory: OnlineUserMemory, mode: str) -> None:
+    """Initialize independent online states once, after importing warmup statistics."""
+    if mode == "inherit":
+        return
+    if mode == "reset":
+        memory.states = {uid: UserMemoryState() for uid in memory.states}
+    elif mode == "pooled":
+        states = memory.states
+        total = sum(st.n for st in states.values())
+        if total <= 0:
+            raise ValueError("Pooled VAPO memory requires warmup observations")
+        # Pool raw EMAs. OnlineUserMemory derives prior shrinkage and EV at read time.
+        pooled = {
+            field: sum(st.n * getattr(st, field) for st in states.values()) / total
+            for field in _VAPO_MEMORY_FIELDS
+        }
+        memory.states = {
+            uid: UserMemoryState(n=st.n, **pooled) for uid, st in states.items()
+        }
+    else:
+        raise ValueError(f"Unsupported vapo_memory_init={mode!r}")
+    memory.step = 0
 
 
 class ColBenchPPOTrainer(PPOTrainer):
@@ -232,14 +295,25 @@ class ColBenchPPOTrainer(PPOTrainer):
                 self._user_memory.load_state_dict(state)
             elif getattr(config, "user_memory_init_path", None):
                 init_state = load_user_memory_init_file(config.user_memory_init_path)
+                mode = config.vapo_memory_init
+                if mode != "inherit":
+                    validate_vapo_memory_snapshot(init_state)
                 self._user_memory.load_stats_from_state_dict(init_state)
+                apply_vapo_memory_init(self._user_memory, mode)
                 logger.info(
-                    "Warm-started ColBench OnlineUserMemory from %s: %s",
+                    "Warm-started ColBench OnlineUserMemory from %s "
+                    "source_step=%s vapo_memory_init=%s prior_sr=%s states=%s",
                     config.user_memory_init_path,
+                    init_state.get("step"),
+                    mode,
+                    self._user_memory.default_prior_sr,
                     {
                         self._user_memory.user_name(u): {
                             "n": st.n,
-                            "long_sr": round(st.long_sr, 4),
+                            **{
+                                field: round(getattr(st, field), 6)
+                                for field in _VAPO_MEMORY_FIELDS
+                            },
                             "ev": round(self._user_memory.explained_variance(u), 4),
                         }
                         for u, st in sorted(self._user_memory.states.items())

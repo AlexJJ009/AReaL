@@ -40,6 +40,7 @@ Presets:
   --no-adv-center         Keep batch std. May pair with --actor-gae-lambda 1.0, --defer-memory or critic updates.
   --critic-updates-before-actor <K>  Run K full critic updates on the memory_scenario --no-adv-center main trial.
   --no-adv-norm           Disable actor advantage normalization. Reuse the completed blind three-user fmt warmup.
+  --memory-init reset|pooled    Reuse the three-user memory_scenario critic with --no-adv-center. Reset or pool warmup memory.
   --defer-memory          With memory_scenario, warm up on Scenario only and start main training with empty memory.
 
 Key environment toggles:
@@ -107,6 +108,7 @@ DEFER_TAG=""
 NO_CENTER_TAG=""
 NO_NORM_TAG=""
 CRITIC_UPDATES=""
+MEMORY_INIT=""
 PASSTHROUGH=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -124,6 +126,14 @@ while [[ $# -gt 0 ]]; do
         exit 2
       fi
       CRITIC_UPDATES="$2"
+      shift 2
+      ;;
+    --memory-init)
+      if [[ "${2:-}" != reset && "${2:-}" != pooled ]]; then
+        echo "ERROR: --memory-init requires reset or pooled" >&2
+        exit 2
+      fi
+      MEMORY_INIT="$2"
       shift 2
       ;;
     --defer-memory)
@@ -252,6 +262,16 @@ if [[ -n "${DEFER_TAG}" && ( "${PRESET}" == *1user* || "${MODE}" != formal ||
   echo "ERROR: --defer-memory requires formal three-user memory_scenario with format gate" >&2
   exit 2
 fi
+if [[ -n "${MEMORY_INIT}" ]]; then
+  if [[ "${PRESET}" != 3user_ensemble || "${MODE}" != formal ||
+        "${VAPO_CRITIC_INPUT}" != memory_scenario || -z "${NO_CENTER_TAG}" ||
+        -n "${LAMBDA_TAG}${SAO_TAG}${NO_NORM_TAG}${DEFER_TAG}${CRITIC_UPDATES}" ||
+        "${REQUIRE_ANSWER_FORMAT}" != 1 || "${REWARD_MODE}" != pass_frac ||
+        "${WARMUP_STEPS}" != 30 || "${WARMUP_SEED}" != 10042 || "${TRAIN_STEPS}" != 160 || "${MAIN_SEED}" != 42 ]]; then
+    echo "ERROR: --memory-init requires formal 3user_ensemble memory_scenario with --no-adv-center alone, format-gated pass_frac, 30 warmup steps (seed 10042) and 160 main steps (seed 42)" >&2
+    exit 2
+  fi
+fi
 if ! [[ "${MAIN_SEED}" =~ ^(0|[1-9][0-9]*)$ ]]; then
   echo "ERROR: MAIN_SEED must be a non-negative integer" >&2
   exit 2
@@ -273,7 +293,7 @@ SEED_TAG=""
 if [[ "${MAIN_SEED}" != 42 ]]; then
   SEED_TAG="-seed${MAIN_SEED}"
 fi
-MAIN_TAG="${SEED_TAG}${LAMBDA_TAG}${NO_CENTER_TAG}${NO_NORM_TAG}${SAO_TAG}${DEFER_TAG}${CRITIC_UPDATES:+-k${CRITIC_UPDATES}}"
+MAIN_TAG="${SEED_TAG}${LAMBDA_TAG}${NO_CENTER_TAG}${NO_NORM_TAG}${SAO_TAG}${DEFER_TAG}${CRITIC_UPDATES:+-k${CRITIC_UPDATES}}${MEMORY_INIT:+-${MEMORY_INIT}}"
 # Deferred memory has its own Scenario warmup, which can be created in this job.
 REUSE_ONLY=""
 if [[ "${VAPO_CRITIC_INPUT}" == scenario || -n "${LAMBDA_TAG}${NO_CENTER_TAG}" ||
@@ -380,7 +400,7 @@ require_stage_a_critic_ckpt() {
         echo "ERROR: expected matching final ${memory_label} critic and user_memory_state.json under ${warmup_dir}. Restore the pair from the same warmup before retrying." >&2
         exit 1
       fi
-      python3 - "${memory_path}" "${WARMUP_STEPS}" "${user_count}" "${memory_label}" <<'PYTHON'
+      python3 - "${memory_path}" "${WARMUP_STEPS}" "${user_count}" "${memory_label}" "${MEMORY_INIT}" <<'PYTHON'
 import json, sys
 from pathlib import Path
 
@@ -388,6 +408,8 @@ state = json.loads(Path(sys.argv[1]).read_text())
 expected_users = {str(i) for i in range(int(sys.argv[3]))}
 if state.get("step") != int(sys.argv[2]) or set(state.get("states", {})) != expected_users:
     raise SystemExit(f"Incomplete {sys.argv[4]} warmup state")
+if sys.argv[5] and any(user.get("n") != 1280 for user in state["states"].values()):
+    raise SystemExit(f"Incomplete {sys.argv[4]} warmup state: expected n=1280 per user")
 PYTHON
     fi
     PRESET_OVRS+=("user_memory_init_path=${memory_path}")
@@ -472,6 +494,9 @@ if [[ -n "${NO_CENTER_TAG}" ]]; then
 fi
 if [[ -n "${CRITIC_UPDATES}" ]]; then
   PRESET_OVRS+=("critic_updates_before_actor=${CRITIC_UPDATES}")
+fi
+if [[ -n "${MEMORY_INIT}" ]]; then
+  PRESET_OVRS+=("+vapo_memory_init=${MEMORY_INIT}")
 fi
 if [[ -n "${TRAIN_MEMORY_WARMUP}" && "${IS_WARMUP_STAGE}" == 1 ]]; then
   PRESET_OVRS+=('critic.path=${actor.path}')

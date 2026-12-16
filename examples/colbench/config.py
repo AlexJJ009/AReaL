@@ -290,6 +290,7 @@ class ColBenchPPOConfig(PPOConfig):
     vapo_actor_lambda1: bool = False
     vapo_actor_sao: bool = False
     vapo_defer_memory: bool = False
+    vapo_memory_init: str = "inherit"  # Only changes the warm-start statistics.
     vapo_scenario_only: bool = False
     vapo_no_warmup: bool = False
     experiment_mode: str = "formal"
@@ -432,10 +433,22 @@ class ColBenchPPOConfig(PPOConfig):
         scenario = "colbench-vapo-3user-scenario-w30-fmt"
         cold = "colbench-vapo-3user-ms-w0-fmt"
         root = Path(self.cluster.fileroot)
-        k_trial = "colbench-vapo-3user-ms-w30-fmt-nocenter-k"
+        base = "colbench-vapo-3user-ms-w30-fmt-nocenter"
+        k_trial = f"{base}-k"
         updates = self.critic_updates_before_actor
-        if self.algorithm == "vapo" and updates:
-            trial = f"{k_trial}{updates}"
+        init = self.vapo_memory_init
+        if init not in ("inherit", "reset", "pooled"):
+            raise ValueError("vapo_memory_init must be inherit, reset or pooled")
+        if init != "inherit" and (
+            updates != 0
+            or not self.user_memory_enabled
+            or not self.critic_memory_include_user_name
+        ):
+            raise ValueError(
+                "vapo_memory_init needs named online memory and no extra critic updates"
+            )
+        if init != "inherit" or (self.algorithm == "vapo" and updates):
+            trial = f"{base}-{init}" if init != "inherit" else f"{k_trial}{updates}"
             if (
                 self.trial_name != trial
                 or root.name != trial
@@ -454,8 +467,13 @@ class ColBenchPPOConfig(PPOConfig):
                 or self.vapo_defer_memory
                 or self.critic is None
             ):
+                option = (
+                    "vapo_memory_init"
+                    if init != "inherit"
+                    else "critic_updates_before_actor"
+                )
                 raise ValueError(
-                    f"critic_updates_before_actor requires {trial} with 160 formal "
+                    f"{option} requires {trial} with 160 formal "
                     "main steps at seed 42, Memory + Scenario and no other ablations"
                 )
             self._validate_vapo_memory_pair(
@@ -464,6 +482,9 @@ class ColBenchPPOConfig(PPOConfig):
             return
         if self.trial_name.startswith(k_trial) or root.name.startswith(k_trial):
             raise ValueError("Reserved VAPO trial requires critic_updates_before_actor")
+        init_trials = (f"{base}-reset", f"{base}-pooled")
+        if self.trial_name.startswith(init_trials) or root.name.startswith(init_trials):
+            raise ValueError("Reserved VAPO trial requires matching vapo_memory_init")
         if self.vapo_memory_control or root.name.startswith(
             _VAPO_MEMORY_CONTROL_PREFIXES
         ):
