@@ -9,7 +9,8 @@
   - [tau2/experiments/](tau2/experiments/README.md)：实验记录，每个实验一份。
   - [tau2/critic/](tau2/critic/README.md)：critic 实验。
   - [tau2/scripts/](tau2/scripts/)：核查脚本。
-- sao/：SAO 相关核查，2026-09。
+- sao/ 收录 SAO 实现核查与实验记录。
+  - [ColBench 的 Critic 更新顺序与 Memory 交换实验](sao/2026-12-16-colbench-critic.md)（2026-12-16）
   - [sao/2026-09-22-sao-miles-values-audit.md](sao/2026-09-22-sao-miles-values-audit.md)：yyht/miles-values
     SAO 实现核查。
   - [sao/2026-09-23-sao-paper-gap-audit.md](sao/2026-09-23-sao-paper-gap-audit.md)：SAO

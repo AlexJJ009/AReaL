@@ -86,15 +86,20 @@ Advantage and return semantics:
   5e-6, the paper's math values. These were user-confirmed when the paper did not settle
   them.
 
-Update order (user-confirmed, K = 2 from the paper; `critic_updates_before_actor: 2`):
+### Update order revised on 2026-12-16
 
-1. Freeze behavior logprobs and batch identity.
-1. Build lambda-1 critic targets from the pre-update critic and detach them; the target
-   does not drift between the two fits.
-1. Run two full critic optimizer updates on the same batch. Microbatches are not counted
-   as updates.
-1. Recompute values with the updated critic and compute actor advantages with `λ_π`.
-1. Run one actor update, then publish policy weights.
+The October implementation fed the actor a fresh forward after both fits. The
+[current order](../research/sao/2026-12-16-colbench-critic.md) follows the
+[CompactionRL critic loop](https://github.com/THUDM/CompactionRL/blob/c0727751da3d1edfdfb5cc55fba5c6e30f67ce00/slime/slime/backends/megatron_utils/actor.py#L383-L407).
+The reference does not establish the order used in the original SAO experiments.
+
+1. Freeze the rollout batch and its behavior log probabilities.
+1. Before each of K critic optimizer steps, compute values with the current critic,
+   refresh the detached GAE targets and use these values as the clipping reference when
+   clipping is enabled. The SAO recipe uses K = 2 and critic lambda = 1.
+1. Use the last pre-fit forward for the actor advantages. At K = 2 this is V₁, computed
+   after the first fit. The second fit leaves V₂ for the next batch.
+1. Run one actor update and publish policy weights.
 
 Attempted, successful and skipped updates are counted from engine reports, not inferred
 from call counts. The critic LR scheduler budget scales with K so schedules do not
