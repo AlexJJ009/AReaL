@@ -34,9 +34,9 @@ class ReconstructedTrajectory:
 
 
 def sample_records(
-    rollout_dir: Path, per_user: int, seed: int
+    rollout_dir: Path, per_user: int, seed: int, *, min_steps: int = 2
 ) -> list[tuple[Path, dict[str, Any]]]:
-    """Uniformly sample archived dialogues with a completed user reply boundary."""
+    """Uniformly sample archived dialogues, by default requiring a reply boundary."""
     paths = sorted(rollout_dir.glob("task*.json"))
     random.Random(seed).shuffle(paths)
     counts = dict.fromkeys(SEEN_USERS, 0)
@@ -45,7 +45,11 @@ def sample_records(
         with path.open(encoding="utf-8") as stream:
             record = json.load(stream)
         user = record["user_name"]
-        if user not in counts or counts[user] == per_user or record["steps"] < 2:
+        if (
+            user not in counts
+            or counts[user] == per_user
+            or record["steps"] < min_steps
+        ):
             continue
         if record["require_answer_format"] is not True:
             raise ValueError(f"Expected a format-gated training rollout in {path}")
@@ -53,7 +57,9 @@ def sample_records(
         selected.append((path, record))
         if len(selected) == per_user * len(SEEN_USERS):
             return selected
-    raise ValueError(f"Need {per_user} multi-turn records per user. Found {counts}")
+    raise ValueError(
+        f"Need {per_user} records with >= {min_steps} steps per user. Found {counts}"
+    )
 
 
 def reconstruct_trajectory(
