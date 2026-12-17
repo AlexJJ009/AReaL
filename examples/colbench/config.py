@@ -25,10 +25,16 @@ PINNED_ACTOR_MODEL = (
     "Qwen/Qwen3-4B-Instruct-2507@cdbee75f17c01a7cc42f958dc650907174af0554"
 )
 
+_VAPO_WARMUP_TAGS = {
+    "scenario": "scenario",
+    "memory_scenario": "ms",
+    "memory_scenario_shuffle": "ms-shuffle",
+}
+
 _VAPO_MEMORY_CONTROL_PREFIXES = tuple(
     f"{stage}-vapo-{arm}-"
     for stage in ("warmup", "colbench")
-    for arm in ("3user-memory", "1user-27b-ms")
+    for arm in ("3user-memory", "1user-27b-ms", "3user-ms-shuffle")
 )
 
 # Empirical Base (Qwen3-4B-Instruct-2507) scores on ColBench-Backend (n=1,000 i.i.d. split):
@@ -296,6 +302,7 @@ class ColBenchPPOConfig(PPOConfig):
     vapo_warmup_input: str | None = (
         None  # Explicit change of critic inputs between stages.
     )
+    vapo_shuffle_warmup_memory: bool = False
     vapo_no_warmup: bool = False
     experiment_mode: str = "formal"
     train_batch_episodes: int = 128
@@ -373,10 +380,8 @@ class ColBenchPPOConfig(PPOConfig):
     @property
     def vapo_control_suffix(self) -> str:
         """Main-only controls using an MS or Scenario checkpoint."""
-        if self.vapo_warmup_input == "memory_scenario":
-            return "-from-ms"
-        if self.vapo_warmup_input == "scenario":
-            return "-from-scenario"
+        if self.vapo_warmup_input in _VAPO_WARMUP_TAGS:
+            return f"-from-{_VAPO_WARMUP_TAGS[self.vapo_warmup_input]}"
         if self.actor.align_user_adv_mean:
             return "-align"
         return ""
@@ -398,9 +403,20 @@ class ColBenchPPOConfig(PPOConfig):
             )
 
     def _validate_vapo_memory_control(self, root: Path) -> None:
-        """Pair each Memory-only or single-27B joint trial with its own warmup."""
+        """Validate dedicated memory warmups and their matched continuations."""
         single = not self.econfig.user_pool
         arm = "1user-27b-ms" if single else "3user-memory"
+        if self.vapo_shuffle_warmup_memory:
+            arm = "3user-ms-shuffle"
+            if not (
+                self.vapo_joint_critic
+                and self.num_critic_only_steps > 0
+                and self.critic_memory_include_user_name
+                and self.user_memory_enabled
+            ):
+                raise ValueError(
+                    "vapo_shuffle_warmup_memory requires three-user MS warmup with user names"
+                )
         warmup = f"warmup-vapo-{arm}-colbench-s30-fmt"
         is_warmup = self.num_critic_only_steps > 0
         trial = warmup if is_warmup else f"colbench-vapo-{arm}-w30-fmt-nocenter"
@@ -418,7 +434,7 @@ class ColBenchPPOConfig(PPOConfig):
             or (single and self.econfig.user_llm != ColBenchEnvConfig.user_llm)
             or (not single and len(self.econfig.user_pool) != 3)
             or not self.critic_user_memory
-            or self.critic_user_scenario != single
+            or self.critic_user_scenario != (single or self.vapo_shuffle_warmup_memory)
             or self.actor.center_advantages != is_warmup
             or self.actor.adv_norm is None
             or self.vapo_actor_lambda1
@@ -456,18 +472,24 @@ class ColBenchPPOConfig(PPOConfig):
             raise ValueError("vapo_memory_init must be inherit, reset or pooled")
         source = self.vapo_warmup_input
         align = self.actor.align_user_adv_mean
-        if source not in (None, "scenario", "memory_scenario"):
-            raise ValueError("vapo_warmup_input must be scenario or memory_scenario")
+        if source is not None and source not in _VAPO_WARMUP_TAGS:
+            raise ValueError(
+                "vapo_warmup_input must be scenario, memory_scenario or memory_scenario_shuffle"
+            )
         if not isinstance(align, bool):
             raise ValueError("actor.align_user_adv_mean must be a bool")
-        if sum((updates != 0, init != "inherit", source is not None, align)) > 1:
+        shuffle = self.vapo_shuffle_warmup_memory
+        if not isinstance(shuffle, bool):
+            raise ValueError("vapo_shuffle_warmup_memory must be a bool")
+        modes = (updates != 0, init != "inherit", source is not None, align, shuffle)
+        if sum(modes) > 1:
             raise ValueError(
-                "vapo_memory_init, critic_updates_before_actor, vapo_warmup_input "
-                "and align_user_adv_mean cannot be combined"
+                "vapo_memory_init, critic_updates_before_actor, vapo_warmup_input, "
+                "vapo_shuffle_warmup_memory and align_user_adv_mean cannot be combined"
             )
         suffix = self.vapo_control_suffix
         if init != "inherit" or suffix or (self.algorithm == "vapo" and updates):
-            scenario_main = source == "memory_scenario"
+            scenario_main = source in ("memory_scenario", "memory_scenario_shuffle")
             single_x = source == "memory_scenario" and not self.econfig.user_pool
             users = "1user-27b" if single_x else "3user"
             alternate_seed = (
@@ -524,7 +546,7 @@ class ColBenchPPOConfig(PPOConfig):
                     f"{option} requires {trial} with 160 formal main steps at "
                     "the matching seed, matching critic inputs and no other ablations"
                 )
-            warmup_tag = "scenario" if source == "scenario" else "ms"
+            warmup_tag = _VAPO_WARMUP_TAGS[source] if source else "ms"
             warmup = root.parent / f"warmup-vapo-{users}-{warmup_tag}-colbench-s30-fmt"
             if scenario_main:
                 self._validate_scenario_checkpoint(warmup)
@@ -547,8 +569,10 @@ class ColBenchPPOConfig(PPOConfig):
         init_trials = (f"{base}-reset", f"{base}-pooled")
         if self.trial_name.startswith(init_trials) or root.name.startswith(init_trials):
             raise ValueError("Reserved VAPO trial requires matching vapo_memory_init")
-        if self.vapo_memory_control or root.name.startswith(
-            _VAPO_MEMORY_CONTROL_PREFIXES
+        if (
+            shuffle
+            or self.vapo_memory_control
+            or root.name.startswith(_VAPO_MEMORY_CONTROL_PREFIXES)
         ):
             self._validate_vapo_memory_control(root)
             return

@@ -45,7 +45,8 @@ Options:
   --no-adv-center               Keep batch std. May pair with --actor-gae-lambda 1.0, --defer-memory or critic updates.
   --critic-updates-before-actor <K>  Run K full critic updates on the memory_scenario --no-adv-center main trial.
   --no-adv-norm                 Disable actor advantage normalization. Reuse the completed blind three-user fmt warmup.
-  --warmup-critic-input <name>  Reuse a different warmup (scenario or memory_scenario) with --no-adv-center.
+  --warmup-critic-input <name>  Use scenario, memory_scenario or memory_scenario_shuffle with --no-adv-center.
+                                memory_scenario_shuffle trains a separate 30-step shuffled MS critic.
                                 Main memory_scenario inherits the Scenario snapshot. Main scenario loads weights only.
   --align-user-adv-mean         Align actor advantage means across users in the memory_scenario --no-adv-center main trial.
   --memory-init reset|pooled    Reuse the three-user memory_scenario critic with --no-adv-center. Reset or pool warmup memory.
@@ -134,8 +135,8 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     --warmup-critic-input)
-      if [[ "${2:-}" != scenario && "${2:-}" != memory_scenario ]]; then
-        echo "ERROR: --warmup-critic-input requires scenario or memory_scenario" >&2
+      if [[ "${2:-}" != scenario && "${2:-}" != memory_scenario && "${2:-}" != memory_scenario_shuffle ]]; then
+        echo "ERROR: --warmup-critic-input requires scenario, memory_scenario or memory_scenario_shuffle" >&2
         exit 2
       fi
       CROSS_WARMUP_INPUT="$2"
@@ -364,6 +365,7 @@ if [[ -n "${MEMORY_INIT}${CROSS_WARMUP_INPUT}${ALIGN_TAG}" ]]; then
   fi
   case "${VAPO_CRITIC_INPUT}:${CROSS_WARMUP_INPUT}" in
     scenario:memory_scenario) CROSS_TAG="-from-ms" ;;
+    scenario:memory_scenario_shuffle) CROSS_TAG="-from-ms-shuffle" ;;
     memory_scenario:scenario) CROSS_TAG="-from-scenario" ;;
     memory_scenario:) ;;
     *)
@@ -467,7 +469,12 @@ PRIVILEGED=0
 
 WARMUP_CRITIC_TAG="${CRITIC_TAG}"
 WARMUP_CRITIC_INPUT="${VAPO_CRITIC_INPUT}"
-if [[ "${CROSS_WARMUP_INPUT}" == memory_scenario ]]; then
+if [[ "${CROSS_WARMUP_INPUT}" == memory_scenario_shuffle ]]; then
+  WARMUP_CRITIC_TAG="-ms-shuffle"
+  WARMUP_CRITIC_INPUT="memory_scenario"
+  VAPO_WARMUP_ARGS=(--critic-input memory_scenario --shuffle-warmup-memory)
+  REUSE_ONLY=""
+elif [[ "${CROSS_WARMUP_INPUT}" == memory_scenario ]]; then
   WARMUP_CRITIC_TAG="-ms"
   WARMUP_CRITIC_INPUT="memory_scenario"
 elif [[ -n "${DEFER_TAG}" || "${CROSS_WARMUP_INPUT}" == scenario ]]; then

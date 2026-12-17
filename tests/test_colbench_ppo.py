@@ -3155,6 +3155,170 @@ def test_colbench_scenario_from_matched_ms(
     assert submit(*options, "--seed", "44").returncode == 2
 
 
+def test_colbench_vapo_shuffled_memory_warmup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only shuffled MS pretraining may supply the shuffled Scenario-only trial."""
+    config_path = (
+        Path(__file__).resolve().parents[1]
+        / "examples/colbench/config_colbench_vapo.yaml"
+    )
+    warmup = tmp_path / "warmup-vapo-3user-ms-shuffle-colbench-s30-fmt"
+    checkpoint = warmup / "checkpoints/test/critic/epoch0epochstep29globalstep29"
+    trial = "colbench-vapo-3user-scenario-w30-fmt-nocenter-from-ms-shuffle"
+    common = ["--config", str(config_path), "critic_user_scenario=true"]
+    warm, _ = load_expr_config(
+        [
+            *common,
+            f"trial_name={warmup.name}",
+            f"cluster.fileroot={warmup}",
+            "critic.path=${actor.path}",
+            "seed=10042",
+            "total_train_steps=30",
+            "num_critic_only_steps=30",
+            "critic_user_memory=true",
+            "+vapo_shuffle_warmup_memory=true",
+        ],
+        ColBenchPPOConfig,
+    )
+    validate_colbench_recipe(warm)
+    trainer = _vapo_memory_trainer(monkeypatch)
+    trainer.config = warm
+    trainer._init_impl(warm)
+    assert trainer._expected_recovery_trainer_state(warm)["vapo_shuffle_warmup_memory"]
+    assert trainer._extra_recovery_trainer_state()["vapo_shuffle_warmup_memory"]
+    for overrides in (
+        {"vapo_shuffle_warmup_memory": False},
+        {"seed": 42},
+        {"num_critic_only_steps": 0},
+        {"critic_memory_include_user_name": False},
+        {"critic_user_scenario": False},
+        {"user_memory_init_path": str(warmup / "user_memory_state.json")},
+        {"trial_name": warmup.name.replace("-shuffle", "")},
+    ):
+        with pytest.raises(ValueError):
+            dataclasses.replace(warm, **overrides)
+
+    main, _ = load_expr_config(
+        [
+            *common,
+            f"trial_name={trial}",
+            f"cluster.fileroot={tmp_path / trial}",
+            f"critic.path={checkpoint}",
+            "+vapo_warmup_input=memory_scenario_shuffle",
+            "+vapo_scenario_only=true",
+            "+actor.center_advantages=false",
+        ],
+        ColBenchPPOConfig,
+    )
+    validate_colbench_recipe(main)
+    assert not main.vapo_shuffle_warmup_memory and not main.critic_user_memory
+    assert main.user_memory_init_path is None
+    for overrides in (
+        {"vapo_shuffle_warmup_memory": True},
+        {"vapo_warmup_input": "memory_scenario"},
+        {"user_memory_init_path": str(warmup / "user_memory_state.json")},
+        {
+            "critic": dataclasses.replace(
+                main.critic, path=str(checkpoint).replace("-shuffle", "")
+            )
+        },
+    ):
+        with pytest.raises(ValueError):
+            dataclasses.replace(main, **overrides)
+
+
+def test_colbench_shuffle_trajectory_memory_before_padding() -> None:
+    """Shuffle intact previous-step blocks while keeping rewards and updates real."""
+    import random
+    from types import SimpleNamespace
+
+    import torch
+
+    from examples.colbench.trainer import ColBenchPPOTrainer
+
+    trainer = object.__new__(ColBenchPPOTrainer)
+    trainer.config = SimpleNamespace(
+        algorithm="vapo",
+        seed=10042,
+        max_skipped_tasks_per_epoch=0,
+        critic_user_memory=True,
+        vapo_shuffle_warmup_memory=True,
+    )
+    trainer.actor = SimpleNamespace(parallel_strategy=SimpleNamespace(dp_size=2))
+    trainer.rollout = SimpleNamespace()
+    trainer.tokenizer = FakeChatMLTokenizer()
+    memory = _vapo_warmup_snapshot()
+    trainer._user_memory = memory
+    memory.step = 1
+    uids = [0, 0, 0, 1, 1, 2]
+    blocks = [memory.render_critic_memory_prefix(uid) for uid in uids]
+
+    def prepare(**kwargs):
+        return [
+            {
+                "input_ids": torch.tensor([[i, i + 1] for i in rows]),
+                "attention_mask": torch.ones((len(rows), 2), dtype=torch.bool),
+                "loss_mask": torch.tensor([[0, 1]] * len(rows)),
+                "rewards": torch.tensor([uids[i] / 2 for i in rows]),
+                "user_id": torch.tensor([uids[i] for i in rows]),
+                "critic_prefix_input_ids": torch.tensor([[65 + i] for i in rows]),
+                "critic_prefix_lengths": torch.ones(len(rows), dtype=torch.long),
+            }
+            for rows in (range(3), range(3, 5), range(5, 6))
+        ]
+
+    def read_blocks(batch):
+        return [
+            trainer.tokenizer.decode(row[:length].tolist())
+            for group in batch[:3]
+            for row, length in zip(
+                group["critic_prefix_input_ids"],
+                group["critic_prefix_lengths"],
+                strict=True,
+            )
+        ]
+
+    def attach_scenarios(prefixes):
+        return [prefix + chr(65 + i) for i, prefix in enumerate(prefixes)]
+
+    state = random.getstate()
+    original = prepare()
+    batch = trainer._prepare_training_batch(prepare)
+    assert len(batch) == 4 and batch[-1]["is_padding"].all()
+    assert random.getstate() == state
+    for before, after in zip(original, batch[:3], strict=True):
+        for key in ("input_ids", "user_id", "rewards", "loss_mask"):
+            torch.testing.assert_close(before[key], after[key])
+    prefixes = read_blocks(batch)
+    assert prefixes != attach_scenarios(blocks)
+    assert sorted(prefix[:-1] for prefix in prefixes) == sorted(blocks)
+    assert [prefix[-1] for prefix in prefixes] == list("ABCDEF")
+    assert read_blocks(trainer._prepare_training_batch(prepare)) == prefixes
+
+    trainer.config.vapo_shuffle_warmup_memory = False
+    control = trainer._prepare_training_batch(prepare)
+    assert read_blocks(control) == attach_scenarios(blocks)
+    expected = _vapo_warmup_snapshot()
+    expected.load_state_dict(memory.state_dict())
+    expected.process_batch(control)
+    trainer.config.vapo_shuffle_warmup_memory = True
+    trainer._process_rollout_batch(batch)
+    assert memory.state_dict() == expected.state_dict()
+    assert [memory.states[i].n for i in range(3)] == [1283, 1282, 1281]
+    assert read_blocks(batch) == prefixes
+    updated = [memory.render_critic_memory_prefix(uid) for uid in uids]
+    assert blocks != updated
+    next_batch = read_blocks(trainer._prepare_training_batch(prepare))
+    trainer._user_memory = _vapo_warmup_snapshot()
+    trainer._user_memory.load_state_dict(memory.state_dict())
+    assert read_blocks(trainer._prepare_training_batch(prepare)) == next_batch
+    assert sorted(prefix[:-1] for prefix in next_batch) == sorted(updated)
+    assert [p.split("interactions:")[0] for p in next_batch] != [
+        p.split("interactions:")[0] for p in prefixes
+    ]
+
+
 def test_colbench_vapo_memory_init_pools_raw_statistics_by_count() -> None:
     """Unequal counts distinguish a weighted pool from a mean across users."""
     from examples.colbench.trainer import apply_vapo_memory_init
@@ -3693,3 +3857,30 @@ def test_gigpo_launchers_emit_one_group_mixed_arm(tmp_path):
         "require_answer_format: true",
     ]:
         assert field in check.stdout + check.stderr
+
+
+def test_colbench_shuffle_launcher(tmp_path, vapo_dry_run_path):
+    arm = "3user_ensemble"
+    run, resolve, submit = _vapo_memory_commands(
+        tmp_path, vapo_dry_run_path, arm, "scenario"
+    )
+    opts = ("--no-adv-center", "--warmup-critic-input", "memory_scenario_shuffle")
+    stage_a = ("--critic-input", "memory_scenario", "--shuffle-warmup-memory")
+    plan = submit(*opts)
+    assert plan.returncode == 0, plan.stderr
+    assert "reuse-only" not in plan.stdout
+    assert "VAPO_WARMUP_ARGS=(" + " ".join(stage_a) + ")" in plan.stdout
+    assert "VAPO_MAIN_ARGS=(" + " ".join(opts) + ")" in plan.stdout
+    warm = resolve(run("warmup_3user", *stage_a))
+    assert warm.vapo_shuffle_warmup_memory and warm.seed == 10042
+    assert warm.critic_user_scenario and warm.critic_user_memory
+    assert warm.critic.path == warm.actor.path
+    assert warm.trial_name == "warmup-vapo-3user-ms-shuffle-colbench-s30-fmt"
+    main = resolve(run(arm, *opts))
+    assert main.trial_name.endswith("-nocenter-from-ms-shuffle")
+    assert main.user_memory_init_path is None and not main.critic_user_memory
+    assert main.critic_user_scenario and not main.vapo_shuffle_warmup_memory
+    assert Path(main.critic.path).is_relative_to(Path(warm.cluster.fileroot))
+    assert run(arm, *stage_a).returncode == 2
+    assert submit(*opts, "--seed", "43").returncode == 2
+    assert submit(*opts, "--align-user-adv-mean").returncode == 2

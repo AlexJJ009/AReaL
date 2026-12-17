@@ -40,8 +40,10 @@ Presets:
   --no-adv-center         Keep batch std. May pair with --actor-gae-lambda 1.0, --defer-memory or critic updates.
   --critic-updates-before-actor <K>  Run K full critic updates on the memory_scenario --no-adv-center main trial.
   --no-adv-norm           Disable actor advantage normalization. Reuse the completed blind three-user fmt warmup.
-  --warmup-critic-input <name>  Reuse a different warmup (scenario or memory_scenario) with --no-adv-center.
+  --warmup-critic-input <name>  Use scenario, memory_scenario or memory_scenario_shuffle with --no-adv-center.
+                                memory_scenario_shuffle trains a separate 30-step shuffled MS critic.
                                 Main memory_scenario inherits the Scenario snapshot. Main scenario loads weights only.
+  --shuffle-warmup-memory       Permute MS prefixes across trajectories in warmup_3user only.
   --align-user-adv-mean         Align actor advantage means across users in the memory_scenario --no-adv-center main trial.
   --memory-init reset|pooled    Reuse the three-user memory_scenario critic with --no-adv-center. Reset or pool warmup memory.
   --defer-memory          With memory_scenario, warm up on Scenario only and start main training with empty memory.
@@ -113,6 +115,7 @@ NO_NORM_TAG=""
 CRITIC_UPDATES=""
 MEMORY_INIT=""
 CROSS_WARMUP_INPUT=""
+SHUFFLE_WARMUP=""
 ALIGN_TAG=""
 PASSTHROUGH=()
 while [[ $# -gt 0 ]]; do
@@ -134,12 +137,16 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     --warmup-critic-input)
-      if [[ "${2:-}" != scenario && "${2:-}" != memory_scenario ]]; then
-        echo "ERROR: --warmup-critic-input requires scenario or memory_scenario" >&2
+      if [[ "${2:-}" != scenario && "${2:-}" != memory_scenario && "${2:-}" != memory_scenario_shuffle ]]; then
+        echo "ERROR: --warmup-critic-input requires scenario, memory_scenario or memory_scenario_shuffle" >&2
         exit 2
       fi
       CROSS_WARMUP_INPUT="$2"
       shift 2
+      ;;
+    --shuffle-warmup-memory)
+      SHUFFLE_WARMUP=1
+      shift
       ;;
     --align-user-adv-mean)
       ALIGN_TAG="-align"
@@ -264,6 +271,16 @@ if [[ "${VAPO_CRITIC_INPUT}" == memory || ( "${VAPO_CRITIC_INPUT}" == memory_sce
   fi
   TRAIN_MEMORY_WARMUP=1
 fi
+if [[ -n "${SHUFFLE_WARMUP}" ]]; then
+  if [[ "${PRESET}" != warmup_3user || "${VAPO_CRITIC_INPUT}" != memory_scenario ||
+        "${MODE}" != formal || "${REQUIRE_ANSWER_FORMAT}" != 1 || "${REWARD_MODE}" != pass_frac ||
+        "${WARMUP_STEPS}" != 30 || "${WARMUP_SEED}" != 10042 || "${TRAIN_STEPS}" != 160 || "${MAIN_SEED}" != 42 ||
+        -n "${DEFER_TAG}${LAMBDA_TAG}${SAO_TAG}${NO_CENTER_TAG}${NO_NORM_TAG}${CRITIC_UPDATES}${MEMORY_INIT}${ALIGN_TAG}${CROSS_WARMUP_INPUT}" ]]; then
+    echo "ERROR: --shuffle-warmup-memory requires the dedicated formal three-user MS format-gated warmup" >&2
+    exit 2
+  fi
+  TRAIN_MEMORY_WARMUP=1
+fi
 SINGLE_FROM_MS=""
 if [[ "${PRESET}" == 1user_27b && "${VAPO_CRITIC_INPUT}:${CROSS_WARMUP_INPUT}" == scenario:memory_scenario ]]; then
   SINGLE_FROM_MS=1
@@ -292,6 +309,7 @@ if [[ -n "${MEMORY_INIT}${CROSS_WARMUP_INPUT}${ALIGN_TAG}" ]]; then
   fi
   case "${VAPO_CRITIC_INPUT}:${CROSS_WARMUP_INPUT}" in
     scenario:memory_scenario) CROSS_TAG="-from-ms" ;;
+    scenario:memory_scenario_shuffle) CROSS_TAG="-from-ms-shuffle" ;;
     memory_scenario:scenario) CROSS_TAG="-from-scenario" ;;
     memory_scenario:) ;;
     *)
@@ -375,7 +393,9 @@ PRUNE_CRITIC_DURING_TRAIN="${PRUNE_CRITIC_DURING_TRAIN:-1}"
 CRITIC_IN_TRAIN_KEEP="${CRITIC_IN_TRAIN_KEEP:-1}"
 
 WARMUP_CRITIC_TAG="${CRITIC_TAG}"
-if [[ "${CROSS_WARMUP_INPUT}" == memory_scenario ]]; then
+if [[ -n "${SHUFFLE_WARMUP}" || "${CROSS_WARMUP_INPUT}" == memory_scenario_shuffle ]]; then
+  WARMUP_CRITIC_TAG="-ms-shuffle"
+elif [[ "${CROSS_WARMUP_INPUT}" == memory_scenario ]]; then
   WARMUP_CRITIC_TAG="-ms"
 elif [[ -n "${DEFER_TAG}" || "${CROSS_WARMUP_INPUT}" == scenario ]]; then
   WARMUP_CRITIC_TAG="-scenario"
@@ -409,13 +429,15 @@ require_stage_a_critic_ckpt() {
   local memory_path="${warmup_dir}/user_memory_state.json"
   # The pod checks both configs before a fresh Stage A. Predict the Saver path
   # only for that check. A partial warmup must still fail the checks below.
-  if [[ -n "${TRAIN_MEMORY_WARMUP}" && "${IS_CHECK_CONFIG}" == 1 && -z "${warmup_critic}" && ! -e "${memory_path}" ]]; then
+  if [[ ( -n "${TRAIN_MEMORY_WARMUP}" || "${CROSS_WARMUP_INPUT}" == memory_scenario_shuffle ) && "${IS_CHECK_CONFIG}" == 1 && -z "${warmup_critic}" && ! -e "${memory_path}" ]]; then
     local saver_user
     saver_user="$(python3 -c 'import getpass; print(getpass.getuser())')"
     PRESET_OVRS+=(
       "critic.path=${warmup_dir}/checkpoints/${saver_user}/\${experiment_name}/${warmup_arm_name}/critic/epoch0epochstep29globalstep29"
-      "user_memory_init_path=${memory_path}"
     )
+    if [[ "${VAPO_CRITIC_INPUT}" == memory* ]]; then
+      PRESET_OVRS+=("user_memory_init_path=${memory_path}")
+    fi
     return
   fi
   if [[ -n "${REUSE_ONLY}" || ( -n "${DEFER_TAG}" && "${IS_CHECK_CONFIG}" == 0 ) ]]; then
@@ -541,6 +563,9 @@ elif [[ -n "${ALIGN_TAG}" ]]; then
   PRESET_OVRS+=("+actor.align_user_adv_mean=true")
 elif [[ -n "${MEMORY_INIT}" ]]; then
   PRESET_OVRS+=("+vapo_memory_init=${MEMORY_INIT}")
+fi
+if [[ -n "${SHUFFLE_WARMUP}" ]]; then
+  PRESET_OVRS+=("+vapo_shuffle_warmup_memory=true")
 fi
 if [[ -n "${TRAIN_MEMORY_WARMUP}" && "${IS_WARMUP_STAGE}" == 1 ]]; then
   PRESET_OVRS+=('critic.path=${actor.path}')
