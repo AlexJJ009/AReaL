@@ -3062,6 +3062,21 @@ def test_colbench_vapo_cross_warmup_and_alignment(
     else:
         assert all(st.n == 0 for st in trainer._user_memory.states.values())
 
+    if align:
+        trial43 = trial.replace("-fmt-", "-fmt-seed43-")
+        dry43 = submit(*args, "--seed", "43")
+        assert dry43.returncode == 0, dry43.stderr
+        assert f"stage_b_vapo    : {trial43} " in dry43.stdout
+        assert f"stage_a_warmup  : {warmup.name} " in dry43.stdout
+        replica = resolve(run(arm, *args, MAIN_SEED="43"))
+        assert replica.seed == 43 and replica.trial_name == trial43
+        assert replica.actor.align_user_adv_mean and not replica.actor.center_advantages
+        assert replica.critic.path == main.critic.path
+        assert replica.user_memory_init_path == main.user_memory_init_path
+        assert replica.econfig.require_answer_format
+        with pytest.raises(ValueError):
+            dataclasses.replace(replica, seed=42)
+
     other = "scenario" if warmup_tag == "ms" else "ms"
     wrong = study / f"warmup-vapo-3user-{other}-colbench-s30-fmt"
     for overrides in (
@@ -3097,7 +3112,7 @@ def test_colbench_vapo_cross_warmup_and_alignment(
     for changes in (
         {"WARMUP_STEPS": "0"},
         {"WARMUP_SEED": "10043"},
-        {"MAIN_SEED": "44" if suffix == "from-ms" else "43"},
+        {"MAIN_SEED": "44" if suffix in ("from-ms", "align") else "43"},
         {"TRAIN_STEPS": "159"},
         {"REQUIRE_ANSWER_FORMAT": "0"},
         {"REWARD_MODE": "strict_pass"},

@@ -493,7 +493,9 @@ class ColBenchPPOConfig(PPOConfig):
             single_x = source == "memory_scenario" and not self.econfig.user_pool
             users = "1user-27b" if single_x else "3user"
             alternate_seed = (
-                source == "memory_scenario" and not single_x and self.seed == 43
+                (source == "memory_scenario" or align)
+                and not single_x
+                and self.seed == 43
             )
             if suffix:
                 prefix = (
@@ -555,6 +557,7 @@ class ColBenchPPOConfig(PPOConfig):
             return
         reserved = (
             f"{base}-align",
+            "colbench-vapo-3user-ms-w30-fmt-seed43-nocenter-align",
             f"{base}-from-scenario",
             f"{scenario}-nocenter-from-ms",
             f"{scenario}-seed43-nocenter-from-ms",

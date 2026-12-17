@@ -322,8 +322,9 @@ if [[ -n "${MEMORY_INIT}${CROSS_WARMUP_INPUT}${ALIGN_TAG}" ]]; then
         -n "${LAMBDA_TAG}${SAO_TAG}${NO_NORM_TAG}${DEFER_TAG}${CRITIC_UPDATES}" ||
         "${REQUIRE_ANSWER_FORMAT}" != 1 || "${REWARD_MODE}" != pass_frac ||
         "${WARMUP_STEPS}" != 30 || "${WARMUP_SEED}" != 10042 || "${TRAIN_STEPS}" != 160 ||
-        ( "${MAIN_SEED}" != 42 && ! ( "${MAIN_SEED}" == 43 && "${CROSS_TAG}" == -from-ms && -z "${SINGLE_FROM_MS}" ) ) ]]; then
-    echo "ERROR: --memory-init, --warmup-critic-input and --align-user-adv-mean require an approved formal arm with --no-adv-center alone, format-gated pass_frac, 30 warmup steps (seed 10042) and 160 main steps (seed 42, or 43 for three-user Scenario from MS)" >&2
+        ( "${MAIN_SEED}" != 42 && ! ( "${MAIN_SEED}" == 43 && -z "${SINGLE_FROM_MS}" &&
+          ( "${CROSS_TAG}" == -from-ms || -n "${ALIGN_TAG}" ) ) ) ]]; then
+    echo "ERROR: --memory-init, --warmup-critic-input and --align-user-adv-mean require an approved formal arm with --no-adv-center alone, format-gated pass_frac, 30 warmup steps (seed 10042) and 160 main steps (seed 42, or 43 for three-user Scenario from MS or user alignment)" >&2
     exit 2
   fi
 fi
