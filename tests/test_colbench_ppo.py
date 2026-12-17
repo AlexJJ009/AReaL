@@ -3097,7 +3097,7 @@ def test_colbench_vapo_cross_warmup_and_alignment(
     for changes in (
         {"WARMUP_STEPS": "0"},
         {"WARMUP_SEED": "10043"},
-        {"MAIN_SEED": "43"},
+        {"MAIN_SEED": "44" if suffix == "from-ms" else "43"},
         {"TRAIN_STEPS": "159"},
         {"REQUIRE_ANSWER_FORMAT": "0"},
         {"REWARD_MODE": "strict_pass"},
@@ -3111,7 +3111,48 @@ def test_colbench_vapo_cross_warmup_and_alignment(
     single, _, single_submit = _vapo_memory_commands(
         tmp_path, vapo_dry_run_path, "1user_27b", critic_input
     )
-    assert single("1user_27b", *args).returncode == single_submit(*args).returncode == 2
+    if suffix != "from-ms":
+        assert (
+            single("1user_27b", *args).returncode
+            == single_submit(*args).returncode
+            == 2
+        )
+
+
+@pytest.mark.parametrize(
+    ("arm", "users", "seed"),
+    [("3user_ensemble", "3user", 43), ("1user_27b", "1user-27b", 42)],
+)
+def test_colbench_scenario_from_matched_ms(
+    tmp_path, vapo_dry_run_path, arm, users, seed
+):
+    run, resolve, submit = _vapo_memory_commands(
+        tmp_path, vapo_dry_run_path, arm, "scenario"
+    )
+    options = ("--no-adv-center", "--warmup-critic-input", "memory_scenario")
+    warm = f"warmup-vapo-{users}-ms-colbench-s30-fmt"
+    path = (
+        tmp_path
+        / "colbench-user-aware-ppo"
+        / warm
+        / "checkpoints/test/critic/epoch0epochstep29globalstep29"
+    )
+    path.mkdir(parents=True)
+    (path / "config.json").write_text("{}")
+    (path / "model.safetensors").write_text("test")
+    tag = "-seed43" if seed == 43 else ""
+    trial = f"colbench-vapo-{users}-scenario-w30-fmt{tag}-nocenter-from-ms"
+    plan = submit(*options, "--seed", str(seed))
+    assert plan.returncode == 0, plan.stderr
+    assert f"stage_a_warmup  : {warm} " in plan.stdout and "reuse-only" in plan.stdout
+    assert f"stage_b_vapo    : {trial} " in plan.stdout
+    cfg = resolve(run(arm, *options, MAIN_SEED=str(seed)))
+    assert cfg.seed == seed and cfg.trial_name == trial and cfg.critic.path == str(path)
+    assert cfg.critic_user_scenario and not cfg.critic_user_memory
+    assert cfg.user_memory_init_path is None and cfg.econfig.require_answer_format
+    assert not cfg.actor.center_advantages and cfg.actor.adv_norm.std_level == "batch"
+    assert len(cfg.econfig.user_pool or []) == (3 if users == "3user" else 0)
+    assert submit(*options, "--seed", "44").returncode == 2
 
 
 def test_colbench_vapo_memory_init_pools_raw_statistics_by_count() -> None:

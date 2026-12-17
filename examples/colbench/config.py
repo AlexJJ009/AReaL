@@ -372,7 +372,7 @@ class ColBenchPPOConfig(PPOConfig):
 
     @property
     def vapo_control_suffix(self) -> str:
-        """Main-only controls using the three-user MS or Scenario checkpoint."""
+        """Main-only controls using an MS or Scenario checkpoint."""
         if self.vapo_warmup_input == "memory_scenario":
             return "-from-ms"
         if self.vapo_warmup_input == "scenario":
@@ -468,8 +468,23 @@ class ColBenchPPOConfig(PPOConfig):
         suffix = self.vapo_control_suffix
         if init != "inherit" or suffix or (self.algorithm == "vapo" and updates):
             scenario_main = source == "memory_scenario"
+            single_x = source == "memory_scenario" and not self.econfig.user_pool
+            users = "1user-27b" if single_x else "3user"
+            alternate_seed = (
+                source == "memory_scenario" and not single_x and self.seed == 43
+            )
             if suffix:
-                trial = (f"{scenario}-nocenter" if scenario_main else base) + suffix
+                prefix = (
+                    f"colbench-vapo-{users}-scenario-w30-fmt"
+                    if scenario_main
+                    else base.removesuffix("-nocenter")
+                )
+                trial = (
+                    prefix
+                    + ("-seed43" if alternate_seed else "")
+                    + "-nocenter"
+                    + suffix
+                )
                 option = "align_user_adv_mean" if align else "vapo_warmup_input"
             elif init != "inherit":
                 trial, option = f"{base}-{init}", "vapo_memory_init"
@@ -480,12 +495,13 @@ class ColBenchPPOConfig(PPOConfig):
                 or root.name != trial
                 or self.algorithm != "vapo"
                 or self.experiment_mode != "formal"
-                or self.seed != 42
+                or (self.seed != 42 and not alternate_seed)
                 or self.total_train_steps != 160
                 or self.num_critic_only_steps != 0
                 or self.econfig.reward_mode != "pass_frac"
                 or not self.econfig.require_answer_format
-                or len(self.econfig.user_pool or []) != 3
+                or (not single_x and len(self.econfig.user_pool or []) != 3)
+                or (single_x and self.econfig.user_llm != ColBenchEnvConfig.user_llm)
                 or self.actor.center_advantages
                 or self.actor.user_adv_norm
                 or self.actor.adv_norm is None
@@ -506,10 +522,10 @@ class ColBenchPPOConfig(PPOConfig):
             ):
                 raise ValueError(
                     f"{option} requires {trial} with 160 formal main steps at "
-                    "seed 42, matching critic inputs and no other ablations"
+                    "the matching seed, matching critic inputs and no other ablations"
                 )
             warmup_tag = "scenario" if source == "scenario" else "ms"
-            warmup = root.parent / f"warmup-vapo-3user-{warmup_tag}-colbench-s30-fmt"
+            warmup = root.parent / f"warmup-vapo-{users}-{warmup_tag}-colbench-s30-fmt"
             if scenario_main:
                 self._validate_scenario_checkpoint(warmup)
             else:
@@ -519,6 +535,8 @@ class ColBenchPPOConfig(PPOConfig):
             f"{base}-align",
             f"{base}-from-scenario",
             f"{scenario}-nocenter-from-ms",
+            f"{scenario}-seed43-nocenter-from-ms",
+            "colbench-vapo-1user-27b-scenario-w30-fmt-nocenter-from-ms",
         )
         if self.trial_name.startswith(reserved) or root.name.startswith(reserved):
             raise ValueError(

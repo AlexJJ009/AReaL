@@ -45,7 +45,7 @@ Options:
   --no-adv-center               Keep batch std. May pair with --actor-gae-lambda 1.0, --defer-memory or critic updates.
   --critic-updates-before-actor <K>  Run K full critic updates on the memory_scenario --no-adv-center main trial.
   --no-adv-norm                 Disable actor advantage normalization. Reuse the completed blind three-user fmt warmup.
-  --warmup-critic-input <name>  Reuse the other three-user warmup (scenario or memory_scenario) with --no-adv-center.
+  --warmup-critic-input <name>  Reuse a different warmup (scenario or memory_scenario) with --no-adv-center.
                                 Main memory_scenario inherits the Scenario snapshot. Main scenario loads weights only.
   --align-user-adv-mean         Align actor advantage means across users in the memory_scenario --no-adv-center main trial.
   --memory-init reset|pooled    Reuse the three-user memory_scenario critic with --no-adv-center. Reset or pool warmup memory.
@@ -326,8 +326,12 @@ if [[ "${VAPO_CRITIC_INPUT}" == memory || ( "${CANON_ARM}" == 1user_27b && "${VA
   fi
   TRAIN_MEMORY_WARMUP=1
 fi
-if [[ -n "${NO_CENTER_TAG}" && ( ( "${CANON_ARM}" != 3user_ensemble && -z "${TRAIN_MEMORY_WARMUP}" ) || "${REQUIRE_ANSWER_FORMAT}" != 1 ) ]]; then
-  echo "ERROR: --no-adv-center requires a format-gated three-user arm or single-user memory_scenario" >&2
+SINGLE_FROM_MS=""
+if [[ "${CANON_ARM}" == 1user_27b && "${VAPO_CRITIC_INPUT}:${CROSS_WARMUP_INPUT}" == scenario:memory_scenario ]]; then
+  SINGLE_FROM_MS=1
+fi
+if [[ -n "${NO_CENTER_TAG}" && ( ( "${CANON_ARM}" != 3user_ensemble && -z "${TRAIN_MEMORY_WARMUP}${SINGLE_FROM_MS}" ) || "${REQUIRE_ANSWER_FORMAT}" != 1 ) ]]; then
+  echo "ERROR: --no-adv-center requires a format-gated three-user arm or single-user MS warmup" >&2
   exit 2
 fi
 if [[ -n "${SAO_TAG}" && ( "${CANON_ARM}" != 3user_ensemble ||
@@ -367,12 +371,13 @@ if [[ -n "${MEMORY_INIT}${CROSS_WARMUP_INPUT}${ALIGN_TAG}" ]]; then
       exit 2
       ;;
   esac
-  if [[ "${CANON_ARM}" != 3user_ensemble ||
+  if [[ ( "${CANON_ARM}" != 3user_ensemble && -z "${SINGLE_FROM_MS}" ) ||
         -z "${NO_CENTER_TAG}" ||
         -n "${LAMBDA_TAG}${SAO_TAG}${NO_NORM_TAG}${DEFER_TAG}${CRITIC_UPDATES}" ||
         "${REQUIRE_ANSWER_FORMAT}" != 1 || "${REWARD_MODE}" != pass_frac ||
-        "${WARMUP_STEPS}" != 30 || "${WARMUP_SEED}" != 10042 || "${TRAIN_STEPS}" != 160 || "${MAIN_SEED}" != 42 ]]; then
-    echo "ERROR: --memory-init, --warmup-critic-input and --align-user-adv-mean require formal 3user_ensemble with --no-adv-center alone, format-gated pass_frac, 30 warmup steps (seed 10042) and 160 main steps (seed 42)" >&2
+        "${WARMUP_STEPS}" != 30 || "${WARMUP_SEED}" != 10042 || "${TRAIN_STEPS}" != 160 ||
+        ( "${MAIN_SEED}" != 42 && ! ( "${MAIN_SEED}" == 43 && "${CROSS_TAG}" == -from-ms && -z "${SINGLE_FROM_MS}" ) ) ]]; then
+    echo "ERROR: --memory-init, --warmup-critic-input and --align-user-adv-mean require an approved formal arm with --no-adv-center alone, format-gated pass_frac, 30 warmup steps (seed 10042) and 160 main steps (seed 42, or 43 for three-user Scenario from MS)" >&2
     exit 2
   fi
   if [[ -n "${CROSS_WARMUP_INPUT}" ]]; then
@@ -397,10 +402,10 @@ if [[ -n "${CRITIC_UPDATES}" ]]; then
   VAPO_MAIN_ARGS+=(--critic-updates-before-actor "${CRITIC_UPDATES}")
 fi
 if [[ "${VAPO_CRITIC_INPUT}" == scenario ]]; then
-  if [[ "${CANON_ARM}" != 3user_ensemble || "${REQUIRE_ANSWER_FORMAT}" != 1 ||
+  if [[ ( "${CANON_ARM}" != 3user_ensemble && -z "${SINGLE_FROM_MS}" ) || "${REQUIRE_ANSWER_FORMAT}" != 1 ||
         "${WARMUP_STEPS}" != 30 || "${TRAIN_STEPS}" != 160 || -n "${LAMBDA_TAG}${DEFER_TAG}" ||
         ( -z "${NO_CENTER_TAG}" && ( "${MAIN_SEED}" != 42 || "${WARMUP_SEED}" != 10042 || "${REWARD_MODE}" != pass_frac ) ) ]]; then
-    echo "ERROR: Scenario-only requires three users, format gate, 30 warmup steps and 160 main steps with optional --no-adv-center" >&2
+    echo "ERROR: Scenario-only requires three users or single-27B from MS, format gate, 30 warmup steps and 160 main steps with optional --no-adv-center" >&2
     exit 2
   fi
 elif [[ "${WARMUP_STEPS}" == 0 && ( "${VAPO_CRITIC_INPUT}" != memory_scenario ||
@@ -425,7 +430,7 @@ case "${VAPO_CRITIC_INPUT}" in
   blind) ;;
   scenario)
     CRITIC_TAG="-scenario"
-    DEFAULT_JOB_BASE="lgx-colbench-vapo-3user-scenario-4gpu"
+    DEFAULT_JOB_BASE="${DEFAULT_JOB_BASE%-4gpu}-scenario-4gpu"
     ;;
   memory)
     CRITIC_TAG="-memory"

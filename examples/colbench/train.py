@@ -288,7 +288,13 @@ def validate_colbench_recipe(config: ColBenchPPOConfig) -> None:
             or not econfig.require_answer_format
             or (
                 len(econfig.user_pool or []) != 3
-                and not (active == ["-lambda1"] and single_27b)
+                and not (
+                    single_27b
+                    and (
+                        active == ["-lambda1"]
+                        or config.vapo_warmup_input == "memory_scenario"
+                    )
+                )
                 and not config.vapo_memory_control
             )
             or (
@@ -300,7 +306,7 @@ def validate_colbench_recipe(config: ColBenchPPOConfig) -> None:
             raise ValueError(
                 "ColBench VAPO ablations require a separate matching trial for formal "
                 "three-user format-gated main training (also single-27B for -lambda1 "
-                "or Memory + Scenario without centering), "
+                "or an MS warmup without centering), "
                 "with a blind critic for -sao or -nonorm and Memory + Scenario for -defermem"
             )
 

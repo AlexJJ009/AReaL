@@ -40,7 +40,7 @@ Presets:
   --no-adv-center         Keep batch std. May pair with --actor-gae-lambda 1.0, --defer-memory or critic updates.
   --critic-updates-before-actor <K>  Run K full critic updates on the memory_scenario --no-adv-center main trial.
   --no-adv-norm           Disable actor advantage normalization. Reuse the completed blind three-user fmt warmup.
-  --warmup-critic-input <name>  Reuse the other three-user warmup (scenario or memory_scenario) with --no-adv-center.
+  --warmup-critic-input <name>  Reuse a different warmup (scenario or memory_scenario) with --no-adv-center.
                                 Main memory_scenario inherits the Scenario snapshot. Main scenario loads weights only.
   --align-user-adv-mean         Align actor advantage means across users in the memory_scenario --no-adv-center main trial.
   --memory-init reset|pooled    Reuse the three-user memory_scenario critic with --no-adv-center. Reset or pool warmup memory.
@@ -264,9 +264,13 @@ if [[ "${VAPO_CRITIC_INPUT}" == memory || ( "${VAPO_CRITIC_INPUT}" == memory_sce
   fi
   TRAIN_MEMORY_WARMUP=1
 fi
+SINGLE_FROM_MS=""
+if [[ "${PRESET}" == 1user_27b && "${VAPO_CRITIC_INPUT}:${CROSS_WARMUP_INPUT}" == scenario:memory_scenario ]]; then
+  SINGLE_FROM_MS=1
+fi
 if [[ -n "${NO_CENTER_TAG}" && ( "${MODE}" != formal || "${REQUIRE_ANSWER_FORMAT}" != 1 ||
-      ( "${PRESET}" != 3user_ensemble && ( "${PRESET}" != 1user_27b || -z "${TRAIN_MEMORY_WARMUP}" ) ) ) ]]; then
-  echo "ERROR: --no-adv-center requires formal 3user_ensemble or 1user_27b memory_scenario with format gate" >&2
+      ( "${PRESET}" != 3user_ensemble && ( "${PRESET}" != 1user_27b || -z "${TRAIN_MEMORY_WARMUP}${SINGLE_FROM_MS}" ) ) ) ]]; then
+  echo "ERROR: --no-adv-center requires formal 3user_ensemble or 1user_27b starting from memory_scenario with format gate" >&2
   exit 2
 fi
 if [[ -n "${SAO_TAG}" && ( "${PRESET}" != 3user_ensemble || "${MODE}" != formal ||
@@ -295,12 +299,13 @@ if [[ -n "${MEMORY_INIT}${CROSS_WARMUP_INPUT}${ALIGN_TAG}" ]]; then
       exit 2
       ;;
   esac
-  if [[ "${PRESET}" != 3user_ensemble || "${MODE}" != formal ||
+  if [[ ( "${PRESET}" != 3user_ensemble && -z "${SINGLE_FROM_MS}" ) || "${MODE}" != formal ||
         -z "${NO_CENTER_TAG}" ||
         -n "${LAMBDA_TAG}${SAO_TAG}${NO_NORM_TAG}${DEFER_TAG}${CRITIC_UPDATES}" ||
         "${REQUIRE_ANSWER_FORMAT}" != 1 || "${REWARD_MODE}" != pass_frac ||
-        "${WARMUP_STEPS}" != 30 || "${WARMUP_SEED}" != 10042 || "${TRAIN_STEPS}" != 160 || "${MAIN_SEED}" != 42 ]]; then
-    echo "ERROR: --memory-init, --warmup-critic-input and --align-user-adv-mean require formal 3user_ensemble with --no-adv-center alone, format-gated pass_frac, 30 warmup steps (seed 10042) and 160 main steps (seed 42)" >&2
+        "${WARMUP_STEPS}" != 30 || "${WARMUP_SEED}" != 10042 || "${TRAIN_STEPS}" != 160 ||
+        ( "${MAIN_SEED}" != 42 && ! ( "${MAIN_SEED}" == 43 && "${CROSS_TAG}" == -from-ms && -z "${SINGLE_FROM_MS}" ) ) ]]; then
+    echo "ERROR: --memory-init, --warmup-critic-input and --align-user-adv-mean require an approved formal arm with --no-adv-center alone, format-gated pass_frac, 30 warmup steps (seed 10042) and 160 main steps (seed 42, or 43 for three-user Scenario from MS)" >&2
     exit 2
   fi
 fi
@@ -337,10 +342,10 @@ CRITIC_TAG=""
 case "${VAPO_CRITIC_INPUT}" in
   blind) ;;
   scenario)
-    if [[ "${PRESET}" != 3user_ensemble || "${MODE}" != formal || "${REQUIRE_ANSWER_FORMAT}" != 1 ||
+    if [[ ( "${PRESET}" != 3user_ensemble && -z "${SINGLE_FROM_MS}" ) || "${MODE}" != formal || "${REQUIRE_ANSWER_FORMAT}" != 1 ||
           "${WARMUP_STEPS}" != 30 || "${TRAIN_STEPS}" != 160 || -n "${LAMBDA_TAG}" ||
           ( -z "${NO_CENTER_TAG}" && ( "${MAIN_SEED}" != 42 || "${WARMUP_SEED}" != 10042 || "${REWARD_MODE}" != pass_frac ) ) ]]; then
-      echo "ERROR: scenario requires formal format-gated 3user_ensemble with 30 warmup steps, 160 main steps and either --no-adv-center or standard whitening (seed 42)" >&2
+      echo "ERROR: scenario requires formal format-gated three users or single-27B from MS with 30 warmup steps, 160 main steps and either --no-adv-center or standard whitening (seed 42)" >&2
       exit 2
     fi
     CRITIC_TAG="-scenario"
