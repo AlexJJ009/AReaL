@@ -800,6 +800,7 @@ def colbench_config_summary(
         "user_memory_init_path": config.user_memory_init_path,
         "vapo_memory_init": config.vapo_memory_init,
         "vapo_warmup_input": config.vapo_warmup_input,
+        "vapo_shuffle_warmup_memory": config.vapo_shuffle_warmup_memory,
         "align_user_adv_mean": config.actor.align_user_adv_mean,
         "user_pool": [
             {"name": u.name, "llm": u.user_llm, "url": u.user_llm_base_url}

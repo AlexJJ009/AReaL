@@ -464,6 +464,7 @@ class OnlineUserMemory:
         tokenizer: Any,
         *,
         include_user_name: bool = True,
+        shuffle_rng: random.Random | None = None,
     ) -> list[RTensor]:
         """Prepend tokenized user-memory prefix to each group's critic prefix transport.
 
@@ -474,13 +475,16 @@ class OnlineUserMemory:
         """
         prefix_cache: dict[int, list[int]] = {}
         superseded: list[RTensor] = []
+        # Render from the pre-batch snapshot. Only complete memory blocks move,
+        # never the trajectory, its true user ID, or its scenario prefix.
+        blocks: list[list[int]] = []
+        group_ends: list[int] = []
         for group in groups:
             uids = (
                 RTensor.localize(group["user_id"]).tolist()
                 if "user_id" in group
                 else [0] * int(group["input_ids"].shape[0])
             )
-            mem_seqs: list[list[int]] = []
             for uid in uids:
                 uid_int = int(uid)
                 if uid_int not in prefix_cache:
@@ -491,8 +495,15 @@ class OnlineUserMemory:
                     if not ids:
                         raise ValueError("Empty user memory prefix tokenization")
                     prefix_cache[uid_int] = ids
-                mem_seqs.append(prefix_cache[uid_int])
+                blocks.append(prefix_cache[uid_int])
+            group_ends.append(len(blocks))
 
+        if shuffle_rng is not None:
+            shuffle_rng.shuffle(blocks)
+        offset = 0
+        for group, end in zip(groups, group_ends, strict=True):
+            mem_seqs = blocks[offset:end]
+            offset = end
             if "critic_prefix_input_ids" in group:
                 raw_ids = group["critic_prefix_input_ids"]
                 raw_lens = group["critic_prefix_lengths"]

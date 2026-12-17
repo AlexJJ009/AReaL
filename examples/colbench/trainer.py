@@ -7,6 +7,7 @@ import concurrent.futures
 import json
 import math
 import os
+import random
 from collections import Counter
 from datetime import UTC, datetime
 from functools import partial
@@ -211,6 +212,8 @@ class ColBenchPPOTrainer(PPOTrainer):
             expected["align_user_adv_mean"] = True
         if getattr(config, "vapo_warmup_input", None):
             expected["vapo_warmup_input"] = config.vapo_warmup_input
+        if getattr(config, "vapo_shuffle_warmup_memory", False):
+            expected["vapo_shuffle_warmup_memory"] = True
         return expected
 
     def _init_impl(self, config: ColBenchPPOConfig, *args: Any, **kwargs: Any) -> None:
@@ -342,9 +345,17 @@ class ColBenchPPOTrainer(PPOTrainer):
         if self._user_memory is not None and getattr(
             self.config, "critic_user_memory", False
         ):
+            # The memory step counts completed batches and survives recovery.
+            # A separate stream keeps the task and rollout RNGs untouched.
+            shuffle_rng = None
+            if getattr(self.config, "vapo_shuffle_warmup_memory", False):
+                shuffle_rng = random.Random(
+                    f"colbench-memory:{self.config.seed}:{self._user_memory.step}"
+                )
             superseded = self._user_memory.attach_critic_memory_prefix(
                 groups,
                 self.tokenizer,
+                shuffle_rng=shuffle_rng,
                 include_user_name=getattr(
                     self.config, "critic_memory_include_user_name", True
                 ),
@@ -419,6 +430,8 @@ class ColBenchPPOTrainer(PPOTrainer):
             state["align_user_adv_mean"] = True
         if getattr(self.config, "vapo_warmup_input", None):
             state["vapo_warmup_input"] = self.config.vapo_warmup_input
+        if getattr(self.config, "vapo_shuffle_warmup_memory", False):
+            state["vapo_shuffle_warmup_memory"] = True
         return state
 
     def _additional_stats(self) -> dict[str, float]:
