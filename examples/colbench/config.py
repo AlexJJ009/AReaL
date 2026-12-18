@@ -24,6 +24,8 @@ from areal.api.cli_args import PPOActorConfig, PPOConfig, PPOCriticConfig
 PINNED_ACTOR_MODEL = (
     "Qwen/Qwen3-4B-Instruct-2507@cdbee75f17c01a7cc42f958dc650907174af0554"
 )
+PINNED_ACTOR_MODEL_8B = "Qwen/Qwen3-8B@b968826d9c46dd6066d109eabc6255188de91218"
+PINNED_ACTOR_MODELS: tuple[str, ...] = (PINNED_ACTOR_MODEL, PINNED_ACTOR_MODEL_8B)
 
 _VAPO_WARMUP_TAGS = {
     "scenario": "scenario",

@@ -130,7 +130,26 @@ case "${REQUIRE_ANSWER_FORMAT}" in
   0|false|False) REQUIRE_ANSWER_FORMAT=0; REQUIRE_FMT_BOOL="false"; FMT_TAG="" ;;
   *) echo "ERROR: REQUIRE_ANSWER_FORMAT must be 0|1 (got ${REQUIRE_ANSWER_FORMAT})" >&2; exit 2 ;;
 esac
-SUFFIX_TAG="${FMT_TAG}${STEP_TAG}"
+COLBENCH_ACTOR_MODEL="${COLBENCH_ACTOR_MODEL:-qwen3-4b}"
+MODEL_TAG=""
+case "${COLBENCH_ACTOR_MODEL}" in
+  qwen3-4b|4b)
+    COLBENCH_ACTOR_MODEL="qwen3-4b"
+    export COLBENCH_ACTOR_PATH="${COLBENCH_ACTOR_PATH:-Qwen/Qwen3-4B-Instruct-2507@cdbee75f17c01a7cc42f958dc650907174af0554}"
+    ;;
+  qwen3-8b|8b)
+    COLBENCH_ACTOR_MODEL="qwen3-8b"
+    MODEL_TAG="-qwen3-8b"
+    export COLBENCH_ACTOR_PATH="${COLBENCH_ACTOR_PATH:-Qwen/Qwen3-8B@b968826d9c46dd6066d109eabc6255188de91218}"
+    export COLBENCH_GRPO_MAX_TOKENS_MB="${COLBENCH_GRPO_MAX_TOKENS_MB:-24576}"
+    export COLBENCH_GRPO_SGLANG_MEM_FRAC="${COLBENCH_GRPO_SGLANG_MEM_FRAC:-0.80}"
+    ;;
+  *)
+    echo "ERROR: COLBENCH_ACTOR_MODEL must be qwen3-4b|qwen3-8b (got ${COLBENCH_ACTOR_MODEL})" >&2
+    exit 2
+    ;;
+esac
+SUFFIX_TAG="${FMT_TAG}${STEP_TAG}${MODEL_TAG}"
 USER_SEQ_MIN_TOKENS="${USER_SEQ_MIN_TOKENS:-128}"
 USER_TURN_MIN_TOKENS="${USER_TURN_MIN_TOKENS:-64}"
 USER_EMA_LEN_CLIP_MIN="${USER_EMA_LEN_CLIP_MIN:-0.5}"
@@ -146,8 +165,8 @@ ONLINE_EVAL_ENABLED="${ONLINE_EVAL_ENABLED:-1}"
 PRUNE_CRITIC_DURING_TRAIN="${PRUNE_CRITIC_DURING_TRAIN:-0}"
 CRITIC_IN_TRAIN_KEEP="${CRITIC_IN_TRAIN_KEEP:-1}"
 
-WARMUP_ARM="${WARMUP_ARM:-warmup-uacritic-3user-colbench-s${WARMUP_STEPS}${FMT_TAG}}"
-BLIND_WARMUP_ARM="${BLIND_WARMUP_ARM:-warmup-blind-3user-colbench-s${WARMUP_STEPS}${FMT_TAG}}"
+WARMUP_ARM="${WARMUP_ARM:-warmup-uacritic-3user-colbench-s${WARMUP_STEPS}${FMT_TAG}${MODEL_TAG}}"
+BLIND_WARMUP_ARM="${BLIND_WARMUP_ARM:-warmup-blind-3user-colbench-s${WARMUP_STEPS}${FMT_TAG}${MODEL_TAG}}"
 ARM_1USER="${ARM_1USER:-colbench-base-1user-27b-whiten${SUFFIX_TAG}}"
 ARM_3USER="${ARM_3USER:-colbench-base-3user-whiten${SUFFIX_TAG}}"
 ARM_3USER_W20="${ARM_3USER_W20:-colbench-base-3user-whiten-w${WARMUP_STEPS}${SUFFIX_TAG}}"
@@ -648,6 +667,21 @@ if [[ ! -x "${PYTHON_BIN}" ]]; then
 fi
 CONFIG_PATH="${REPO_ROOT}/examples/colbench/${CONFIG_NAME}"
 
+MODEL_OVRS=()
+if [[ "${COLBENCH_ACTOR_MODEL}" == "qwen3-8b" ]]; then
+  if [[ "${PRESET}" != grpo_* && "${PRESET}" != gigpo_* && "${PRESET}" != 3user_groupmixed && "${PRESET}" != 3user_promptfixed ]]; then
+    # On d2p1t1 (2x H200), colocated 8B Actor + 8B Critic fp32 FSDP states total ~125 GiB/GPU
+    # before activations; TMS Critic offload swaps the inactive role to DDR5 so peak VRAM stays ~93-108 GiB.
+    MODEL_OVRS=(
+      "enable_offload=true"
+      "critic.offload=true"
+      "~actor.scheduling_spec.0.env_vars.PYTORCH_CUDA_ALLOC_CONF"
+      "actor.mb_spec.max_tokens_per_mb=12288"
+      "critic.mb_spec.max_tokens_per_mb=16384"
+    )
+  fi
+fi
+
 CMD=(
   "${PYTHON_BIN}" -u "${REPO_ROOT}/examples/colbench/train.py"
   --config "${CONFIG_PATH}"
@@ -657,6 +691,7 @@ CMD=(
   "econfig.require_answer_format=${REQUIRE_FMT_BOOL}"
   "${PRESET_OVRS[@]}"
   "${MODE_OVRS[@]}"
+  "${MODEL_OVRS[@]}"
   "${PASSTHROUGH[@]}"
 )
 

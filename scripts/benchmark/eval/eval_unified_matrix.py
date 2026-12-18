@@ -95,6 +95,19 @@ BASE_MODEL_SNAPSHOT = str(
     D
     / "_artifacts/sao/env/hf/hub/models--Qwen--Qwen3-4B-Instruct-2507/snapshots/cdbee75f17c01a7cc42f958dc650907174af0554"
 )
+QWEN3_8B_MODEL_SPEC = "Qwen/Qwen3-8B@b968826d9c46dd6066d109eabc6255188de91218"
+_SHARED_QWEN3_8B_SNAPSHOT = Path(
+    "/mnt/shared-storage-gpfs2/gpfs2-shared-public/huggingface/hub/models--Qwen--Qwen3-8B/snapshots/b968826d9c46dd6066d109eabc6255188de91218"
+)
+_LOCAL_QWEN3_8B_SNAPSHOT = (
+    D
+    / "_artifacts/sao/env/hf/hub/models--Qwen--Qwen3-8B/snapshots/b968826d9c46dd6066d109eabc6255188de91218"
+)
+QWEN3_8B_MODEL_SNAPSHOT = str(
+    _SHARED_QWEN3_8B_SNAPSHOT
+    if _SHARED_QWEN3_8B_SNAPSHOT.exists()
+    else _LOCAL_QWEN3_8B_SNAPSHOT
+)
 
 # Permanent local user-simulator gateway endpoints on GPU 0 & GPU 1
 LOCAL_27B_URL = "http://127.0.0.1:23000"
@@ -974,7 +987,14 @@ def discover_checkpoints(ckpt_prefixes: list[str] | None = None) -> list[dict]:
             "sglang_model": BASE_MODEL_SNAPSHOT,
             "parser": "qwen",
             "priority": 0,
-        }
+        },
+        {
+            "name": "qwen3-8b-step0",
+            "tau2_model": QWEN3_8B_MODEL_SPEC,
+            "sglang_model": QWEN3_8B_MODEL_SNAPSHOT,
+            "parser": "qwen",
+            "priority": 0,
+        },
     ]
 
     b1123 = (

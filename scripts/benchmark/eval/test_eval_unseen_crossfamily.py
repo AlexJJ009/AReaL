@@ -118,6 +118,8 @@ def test_write_unseen_nb_models_yaml_omits_thinking_for_ministral(tmp_path):
     assert "user_gemma_4_e4b" in txt
     assert "user_glm_4_7_flash" in txt
     assert "model: Qwen/Qwen3.8-27B-BF16" in txt
+    pol_block = txt.split("name: policy_agent")[1].split("user_ministral_3_3b")[0]
+    assert "enable_thinking: false" in pol_block
     # Ministral block sits before user_gemma_4_e4b and must not inject enable_thinking
     min_block = txt.split("user_ministral_3_3b")[1].split("user_gemma_4_e4b")[0]
     assert "enable_thinking" not in min_block
@@ -287,3 +289,26 @@ def test_plan_2gpu_layout_and_seen_users():
                 f"GPU0 local-fp8 budget too tight for {u}"
             )
             assert plan["policy_mem"] == 0.80
+
+
+def test_adjust_serial_plan_for_8b_policy_respects_vram_bounds():
+    all_users = uc.UNSEEN_USER_ORDER + uc.EXTRA3_USER_ORDER + uc.SEEN_USER_ORDER
+    ckpt_8b = [{"name": "qwen3-8b-step0", "tau2_model": "openai/Qwen/Qwen3-8B"}]
+    for judge_mode in ("external", "local-8b", "local-fp8"):
+        layout = uc.plan_eval_layout(judge_mode, [0], user_order=all_users)
+        for u, base_plan in layout["serial_user_plans"].items():
+            adj = uc._adjust_serial_plan_for_policy(base_plan, ckpt_8b)
+            tot = adj["user_mem"] + adj["judge_mem"] + adj["policy_mem"]
+            assert tot <= 0.90 + 1e-6, f"1-GPU 8B {judge_mode} {u} exceeded 0.90: {tot}"
+            if judge_mode == "local-fp8" and u == "glm-4.7-flash":
+                assert adj["user_mem"] >= 0.46
+                assert adj["judge_mem"] >= 0.24
+                assert adj["policy_mem"] >= 0.20
+            elif judge_mode == "local-8b" and u == "glm-4.7-flash":
+                assert adj["user_mem"] >= 0.46
+                assert adj["judge_mem"] >= 0.18
+                assert adj["policy_mem"] >= 0.26
+            else:
+                assert adj["policy_mem"] >= 0.28, (
+                    f"1-GPU 8B {judge_mode} {u} policy_mem={adj['policy_mem']} < 0.28"
+                )

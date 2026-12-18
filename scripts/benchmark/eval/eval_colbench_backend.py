@@ -188,12 +188,19 @@ _SERIAL_1GPU_USER_BUDGETS: dict[str, tuple[float, int]] = {
 }
 
 
+def _is_8b_policy_ckpt(ckpt: dict) -> bool:
+    hay = f"{ckpt.get('name', '')} {ckpt.get('sglang_model', '')} {ckpt.get('tau2_model', '')}".lower()
+    return "8b" in hay
+
+
 def plan_colbench_layout(
     pool_name: str,
     gpus: list[int],
     external_strong_url: str | None = None,
+    *,
+    is_8b_policy: bool = False,
 ) -> dict:
-    """Plan GPU layout: 1-GPU serial, 2-GPU (with external strong), or 3-GPU self-contained."""
+    """Plan GPU layout: 1-GPU serial, 2-GPU (with external strong), or 3/4-GPU self-contained waves."""
     order, _ = get_user_pool_specs(pool_name)
     if len(gpus) == 1:
         if external_strong_url:
@@ -201,57 +208,121 @@ def plan_colbench_layout(
                 "1-GPU serial mode is self-contained; omit --external-strong-url"
             )
         g0 = gpus[0]
+        pol_frac = 0.32 if is_8b_policy else 0.26
+        max_user_frac = round(0.88 - pol_frac, 2)
+        serial_budgets: dict[str, tuple[float, int]] = {}
+        for u in order:
+            uf, ubs = _SERIAL_1GPU_USER_BUDGETS.get(u, (0.50, 48))
+            serial_budgets[u] = (min(uf, max_user_frac), ubs)
         return {
             "gpus": [g0],
             "serial_1gpu": True,
             "policy_gpu": g0,
             "policy_port": 22020,
-            "policy_mem_fraction": 0.26,
-            "policy_max_bs": 128,
+            "policy_mem_fraction": pol_frac,
+            "policy_max_bs": 96 if is_8b_policy else 128,
             "user_slots": {},
-            "serial_user_budgets": {
-                u: _SERIAL_1GPU_USER_BUDGETS.get(u, (0.50, 48)) for u in order
-            },
+            "user_waves": [],
+            "serial_user_budgets": serial_budgets,
             "external_strong_user": None,
         }
-    if pool_name in ("all", "all_clean", "unseen5"):
-        raise ValueError(
-            f"--user-pool {pool_name} is supported in 1-GPU serial mode (--gpus 0)"
-        )
-    weak_u, mid_u, strong_u = order
-    if external_strong_url:
-        if len(gpus) < 2:
-            raise ValueError(f"External-strong mode needs >=2 GPUs, got {gpus}")
-        g_small, g_pol = gpus[0], gpus[1]
+    if len(order) == 3:
+        weak_u, mid_u, strong_u = order
+        if external_strong_url:
+            if len(gpus) < 2:
+                raise ValueError(f"External-strong mode needs >=2 GPUs, got {gpus}")
+            g_small, g_pol = gpus[0], gpus[1]
+            slots = {g_small: [(weak_u, 0.32, 64), (mid_u, 0.45, 64)]}
+            return {
+                "gpus": gpus[:2],
+                "serial_1gpu": False,
+                "policy_gpu": g_pol,
+                "policy_port": 22020,
+                "policy_mem_fraction": 0.80,
+                "policy_max_bs": 128,
+                "user_slots": slots,
+                "user_waves": [slots],
+                "serial_user_budgets": {},
+                "external_strong_user": strong_u,
+            }
+        if len(gpus) < 3:
+            raise ValueError(
+                f"Self-contained multi-GPU mode needs 1 or >=3 GPUs, got {gpus}"
+            )
+        if len(gpus) >= 4:
+            # 3 dedicated User GPUs + 1 dedicated Policy GPU
+            g0, g1, g2, g_pol = gpus[0], gpus[1], gpus[2], gpus[3]
+            slots = {
+                g0: [(strong_u, 0.80, 96)],
+                g1: [(mid_u, 0.80, 128)],
+                g2: [(weak_u, 0.80, 128)],
+            }
+            return {
+                "gpus": gpus[:4],
+                "serial_1gpu": False,
+                "policy_gpu": g_pol,
+                "policy_port": 22020,
+                "policy_mem_fraction": 0.82,
+                "policy_max_bs": 192,
+                "user_slots": slots,
+                "user_waves": [slots],
+                "serial_user_budgets": {},
+                "external_strong_user": None,
+            }
+        g_strong, g_small, g_pol = gpus[0], gpus[1], gpus[2]
+        slots = {
+            g_strong: [(strong_u, 0.75, 48)],
+            g_small: [(weak_u, 0.32, 64), (mid_u, 0.45, 64)],
+        }
         return {
-            "gpus": gpus[:2],
+            "gpus": gpus[:3],
             "serial_1gpu": False,
             "policy_gpu": g_pol,
             "policy_port": 22020,
             "policy_mem_fraction": 0.80,
             "policy_max_bs": 128,
-            "user_slots": {
-                g_small: [(weak_u, 0.32, 64), (mid_u, 0.45, 64)],
-            },
+            "user_slots": slots,
+            "user_waves": [slots],
             "serial_user_budgets": {},
-            "external_strong_user": strong_u,
+            "external_strong_user": None,
         }
+
+    # Multi-user pools (>3 users: unseen5, unseen7, all, all_clean) on >=3 GPUs:
+    # reserve the last GPU exclusively for Policy and pack users onto user_gpus in 1-2 waves.
+    if external_strong_url:
+        raise ValueError(
+            f"--external-strong-url is not supported with --user-pool {pool_name}"
+        )
     if len(gpus) < 3:
         raise ValueError(
-            f"Self-contained multi-GPU mode needs 1 or >=3 GPUs, got {gpus}"
+            f"Self-contained multi-GPU mode for --user-pool {pool_name} needs 1 or >=3 GPUs, got {gpus}"
         )
-    g_strong, g_small, g_pol = gpus[0], gpus[1], gpus[2]
+    used_gpus = gpus[:4] if len(gpus) >= 4 else gpus[:3]
+    user_gpus = used_gpus[:-1]
+    g_pol = used_gpus[-1]
+    seen_set = {"qwen3-4b", "qwen35-4b", "qwen38-27b"}
+    seen_part = tuple(u for u in order if u in seen_set)
+    unseen_part = tuple(u for u in order if u not in seen_set)
+    groups: list[tuple[str, ...]] = []
+    if seen_part and unseen_part:
+        groups = [seen_part, unseen_part]
+    else:
+        groups = [order]
+    max_per_wave = 5 if len(user_gpus) >= 3 else 3
+    waves: list[dict[int, list[tuple[str, float, int]]]] = []
+    for grp in groups:
+        for start in range(0, len(grp), max_per_wave):
+            chunk = grp[start : start + max_per_wave]
+            waves.append(uc._pack_users_onto_gpus(chunk, user_gpus, max_gpu_mem=0.84))
     return {
-        "gpus": gpus[:3],
+        "gpus": used_gpus,
         "serial_1gpu": False,
         "policy_gpu": g_pol,
         "policy_port": 22020,
-        "policy_mem_fraction": 0.80,
-        "policy_max_bs": 128,
-        "user_slots": {
-            g_strong: [(strong_u, 0.75, 48)],
-            g_small: [(weak_u, 0.32, 64), (mid_u, 0.45, 64)],
-        },
+        "policy_mem_fraction": 0.82 if len(used_gpus) >= 4 else 0.80,
+        "policy_max_bs": 192 if len(used_gpus) >= 4 else 128,
+        "user_slots": waves[0] if waves else {},
+        "user_waves": waves,
         "serial_user_budgets": {},
         "external_strong_user": None,
     }
@@ -363,7 +434,14 @@ def resolve_colbench_checkpoints(
             "sglang_model": ev.BASE_MODEL_SNAPSHOT,
             "parser": "qwen",
             "priority": 0,
-        }
+        },
+        "qwen3-8b-step0": {
+            "name": "qwen3-8b-step0",
+            "tau2_model": ev.QWEN3_8B_MODEL_SPEC,
+            "sglang_model": ev.QWEN3_8B_MODEL_SNAPSHOT,
+            "parser": "qwen",
+            "priority": 0,
+        },
     }
     try:
         for c in ev.discover_checkpoints():
@@ -565,7 +643,7 @@ def run_single_episode(
             agent_messages,
             max_tokens=agent_max_tokens,
             temperature=temperature,
-            disable_thinking=False,
+            disable_thinking=True,
         )
         asst_tokens += comp_t
         reply, is_final, extracted_answer = parse_agent_reply(raw_reply)
@@ -851,13 +929,19 @@ def main() -> None:
 
     gpus = [int(x) for x in args.gpus.split(",") if x.strip()]
     user_order, user_specs = get_user_pool_specs(args.user_pool)
-    layout = plan_colbench_layout(args.user_pool, gpus, args.external_strong_url)
     ckpt_names = [x.strip() for x in args.ckpts.split(",") if x.strip()]
     all_ckpts = resolve_colbench_checkpoints(
         ckpt_names,
         auto_restore_gdrive=args.auto_restore_gdrive,
     )
     unique_ckpts, ckpt_aliases = deduplicate_checkpoints(all_ckpts)
+    any_8b = any(_is_8b_policy_ckpt(c) for c in unique_ckpts)
+    layout = plan_colbench_layout(
+        args.user_pool,
+        gpus,
+        args.external_strong_url,
+        is_8b_policy=any_8b,
+    )
 
     ev.log(
         f"ColBench-Backend plan: require_answer_format={args.require_answer_format} pool={args.user_pool} num_tasks={args.num_tasks} "
@@ -906,11 +990,16 @@ def main() -> None:
             disable_thinking=user_specs[su]["disable_thinking"],
         )
 
+    user_waves: list[dict[int, list[tuple[str, float, int]]]] = layout.get(
+        "user_waves"
+    ) or ([layout["user_slots"]] if layout.get("user_slots") else [])
+    single_static_wave = not layout["serial_1gpu"] and len(user_waves) == 1
+
     try:
-        if not layout["serial_1gpu"]:
+        if single_static_wave:
 
             def _boot_gpu(g: int) -> None:
-                for uname, frac, bs in layout["user_slots"].get(g, []):
+                for uname, frac, bs in user_waves[0].get(g, []):
                     _start_colbench_user(
                         uname,
                         user_specs[uname],
@@ -920,16 +1009,15 @@ def main() -> None:
                         logs_dir / f"user_{uname}_gpu{g}.log",
                     )
 
-            with ThreadPoolExecutor(
-                max_workers=max(len(layout["user_slots"]), 1)
-            ) as ex:
-                futs = [ex.submit(_boot_gpu, g) for g in sorted(layout["user_slots"])]
+            with ThreadPoolExecutor(max_workers=max(len(user_waves[0]), 1)) as ex:
+                futs = [ex.submit(_boot_gpu, g) for g in sorted(user_waves[0])]
                 for f in as_completed(futs):
                     f.result()
 
         pol_gpu = layout["policy_gpu"]
         pol_port = layout["policy_port"]
         agent_url = f"http://127.0.0.1:{pol_port}"
+        summary_lock = threading.Lock()
 
         restore_script = ev.REPO / "scripts/ailab/ppo_gdrive_restore.sh"
         for c in unique_ckpts:
@@ -942,8 +1030,22 @@ def main() -> None:
                         if src_j.is_file():
                             shutil.copyfile(src_j, dst_j)
 
+            def _sync_and_write_summary(primary_name: str) -> None:
+                with summary_lock:
+                    _sync_aliases(primary_name)
+                    write_summary(
+                        args.out_root,
+                        all_ckpts,
+                        user_order,
+                        len(tasks),
+                        require_answer_format=args.require_answer_format,
+                        prompt_format=args.prompt_format,
+                    )
+
             # Check if any user still has pending tasks before booting policy
-            pending_users: list[tuple[str, list[tuple[int, dict]], set[int], Path]] = []
+            pending_by_user: dict[
+                str, tuple[list[tuple[int, dict]], set[int], Path]
+            ] = {}
             for u in user_order:
                 out_jsonl = args.out_root / f"{c['name']}__{u}.jsonl"
                 done_ids: set[int] = set()
@@ -957,10 +1059,10 @@ def main() -> None:
                             done_ids.add(int(record["task_idx"]))
                 todo = [(idx, t) for idx, t in enumerate(tasks) if idx not in done_ids]
                 if todo:
-                    pending_users.append((u, todo, done_ids, out_jsonl))
+                    pending_by_user[u] = (todo, done_ids, out_jsonl)
                 else:
                     ev.log(f"[ColBench] SKIP {c['name']} x {u} (all {len(tasks)} done)")
-            if not pending_users:
+            if not pending_by_user:
                 _sync_aliases(c["name"])
                 continue
 
@@ -986,11 +1088,69 @@ def main() -> None:
                 hicache_write_policy=args.policy_hicache_policy,
                 sglang_stack="qwen38",
             )
+
+            def _eval_one_user(u: str, per_user_conc: int) -> None:
+                todo, done_ids, out_jsonl = pending_by_user[u]
+                sp = user_specs[u]
+                u_url = (
+                    ext_strong_url
+                    if u == layout["external_strong_user"]
+                    else f"http://127.0.0.1:{sp['port']}"
+                )
+                u_key = (
+                    ext_strong_key if u == layout["external_strong_user"] else "EMPTY"
+                )
+                ev.log(
+                    f"[ColBench] START {c['name']} x {u}: {len(todo)}/{len(tasks)} pending (conc={per_user_conc})"
+                )
+                t0 = time.time()
+                write_lock = threading.Lock()
+                completed = 0
+                with (
+                    open(out_jsonl, "a", encoding="utf-8") as wf,
+                    ThreadPoolExecutor(max_workers=per_user_conc) as ex,
+                ):
+                    futs = {
+                        ex.submit(
+                            run_single_episode,
+                            idx,
+                            t,
+                            agent_url=agent_url,
+                            agent_model=c["name"],
+                            user_url=u_url,
+                            user_model=sp["served_name"],
+                            user_api_key=u_key,
+                            user_disable_thinking=sp["disable_thinking"],
+                            user_reasoning_effort=sp.get("reasoning_effort"),
+                            max_steps=args.max_steps,
+                            temperature=args.temperature,
+                            prompt_format=args.prompt_format,
+                            agent_max_tokens=args.agent_max_tokens,
+                            require_answer_format=args.require_answer_format,
+                        ): idx
+                        for idx, t in todo
+                    }
+                    for fut in as_completed(futs):
+                        rec = fut.result()
+                        with write_lock:
+                            wf.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                            wf.flush()
+                            completed += 1
+                        if completed % 50 == 0 or completed == len(todo):
+                            ev.log(
+                                f"[ColBench] {c['name']} x {u}: "
+                                f"{len(done_ids) + completed}/{len(tasks)} "
+                                f"({(time.time() - t0) / 60:.1f}m)"
+                            )
+                            _sync_and_write_summary(c["name"])
+                _sync_and_write_summary(c["name"])
+
             try:
-                for u, todo, done_ids, out_jsonl in pending_users:
-                    sp = user_specs[u]
-                    u_proc: subprocess.Popen | None = None
-                    if layout["serial_1gpu"]:
+                if layout["serial_1gpu"]:
+                    for u in user_order:
+                        if u not in pending_by_user:
+                            continue
+                        sp = user_specs[u]
                         u_frac, u_bs = layout["serial_user_budgets"][u]
                         u_proc = _start_colbench_user(
                             u,
@@ -1000,80 +1160,82 @@ def main() -> None:
                             u_bs,
                             logs_dir / f"user_{u}_gpu{pol_gpu}.log",
                         )
-                    try:
-                        u_url = (
-                            ext_strong_url
-                            if u == layout["external_strong_user"]
-                            else f"http://127.0.0.1:{sp['port']}"
-                        )
-                        u_key = (
-                            ext_strong_key
-                            if u == layout["external_strong_user"]
-                            else "EMPTY"
-                        )
-                        ev.log(
-                            f"[ColBench] START {c['name']} x {u}: {len(todo)}/{len(tasks)} pending"
-                        )
-                        t0 = time.time()
-                        write_lock = threading.Lock()
-                        completed = 0
-                        with (
-                            open(out_jsonl, "a", encoding="utf-8") as wf,
-                            ThreadPoolExecutor(max_workers=args.concurrency) as ex,
-                        ):
-                            futs = {
-                                ex.submit(
-                                    run_single_episode,
-                                    idx,
-                                    t,
-                                    agent_url=agent_url,
-                                    agent_model=c["name"],
-                                    user_url=u_url,
-                                    user_model=sp["served_name"],
-                                    user_api_key=u_key,
-                                    user_disable_thinking=sp["disable_thinking"],
-                                    user_reasoning_effort=sp.get("reasoning_effort"),
-                                    max_steps=args.max_steps,
-                                    temperature=args.temperature,
-                                    prompt_format=args.prompt_format,
-                                    agent_max_tokens=args.agent_max_tokens,
-                                    require_answer_format=args.require_answer_format,
-                                ): idx
-                                for idx, t in todo
-                            }
-                            for fut in as_completed(futs):
-                                rec = fut.result()
-                                with write_lock:
-                                    wf.write(json.dumps(rec, ensure_ascii=False) + "\n")
-                                    wf.flush()
-                                    completed += 1
-                                if completed % 50 == 0 or completed == len(todo):
-                                    ev.log(
-                                        f"[ColBench] {c['name']} x {u}: "
-                                        f"{len(done_ids) + completed}/{len(tasks)} "
-                                        f"({(time.time() - t0) / 60:.1f}m)"
-                                    )
-                                    _sync_aliases(c["name"])
-                                    write_summary(
-                                        args.out_root,
-                                        all_ckpts,
-                                        user_order,
-                                        len(tasks),
-                                        require_answer_format=args.require_answer_format,
-                                        prompt_format=args.prompt_format,
-                                    )
-                        _sync_aliases(c["name"])
-                        write_summary(
-                            args.out_root,
-                            all_ckpts,
-                            user_order,
-                            len(tasks),
-                            require_answer_format=args.require_answer_format,
-                            prompt_format=args.prompt_format,
-                        )
-                    finally:
-                        if u_proc is not None:
+                        try:
+                            _eval_one_user(u, args.concurrency)
+                        finally:
                             ev.stop_process(u_proc)
+                            time.sleep(3)
+                elif single_static_wave:
+                    active_users = [u for u in user_order if u in pending_by_user]
+                    per_u_conc = max(32, args.concurrency // max(len(active_users), 1))
+                    with ThreadPoolExecutor(
+                        max_workers=max(len(active_users), 1)
+                    ) as w_ex:
+                        wfuts = [
+                            w_ex.submit(_eval_one_user, u, per_u_conc)
+                            for u in active_users
+                        ]
+                        for wf_item in as_completed(wfuts):
+                            wf_item.result()
+                else:
+                    for w_idx, wave_slots in enumerate(user_waves, start=1):
+                        wave_users = [
+                            uname
+                            for g in sorted(wave_slots)
+                            for uname, _, _ in wave_slots[g]
+                            if uname in pending_by_user
+                        ]
+                        if not wave_users:
+                            continue
+                        ev.log(
+                            f"[ColBench] Wave {w_idx}/{len(user_waves)} for {c['name']}: users={wave_users}"
+                        )
+                        wave_procs: list[subprocess.Popen] = []
+                        proc_lock = threading.Lock()
+                        try:
+
+                            def _boot_wave_gpu(
+                                g: int, slots_for_g: list[tuple[str, float, int]]
+                            ) -> None:
+                                for uname, frac, bs in slots_for_g:
+                                    if uname not in pending_by_user:
+                                        continue
+                                    p = _start_colbench_user(
+                                        uname,
+                                        user_specs[uname],
+                                        g,
+                                        frac,
+                                        bs,
+                                        logs_dir / f"user_{uname}_gpu{g}.log",
+                                    )
+                                    with proc_lock:
+                                        wave_procs.append(p)
+
+                            with ThreadPoolExecutor(
+                                max_workers=max(len(wave_slots), 1)
+                            ) as b_ex:
+                                bfuts = [
+                                    b_ex.submit(_boot_wave_gpu, g, wave_slots[g])
+                                    for g in sorted(wave_slots)
+                                ]
+                                for bf in as_completed(bfuts):
+                                    bf.result()
+
+                            per_u_conc = max(
+                                32, args.concurrency // max(len(wave_users), 1)
+                            )
+                            with ThreadPoolExecutor(
+                                max_workers=max(len(wave_users), 1)
+                            ) as w_ex:
+                                wfuts = [
+                                    w_ex.submit(_eval_one_user, u, per_u_conc)
+                                    for u in wave_users
+                                ]
+                                for wf_item in as_completed(wfuts):
+                                    wf_item.result()
+                        finally:
+                            for p in wave_procs:
+                                ev.stop_process(p)
                             time.sleep(3)
             finally:
                 ev.stop_process(pol_proc)

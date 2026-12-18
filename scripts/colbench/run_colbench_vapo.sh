@@ -120,6 +120,14 @@ ALIGN_TAG=""
 PASSTHROUGH=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --actor-model)
+      if [[ -z "${2:-}" ]]; then
+        echo "ERROR: --actor-model requires qwen3-4b or qwen3-8b" >&2
+        exit 2
+      fi
+      COLBENCH_ACTOR_MODEL="$2"
+      shift 2
+      ;;
     --critic-input)
       if [[ -z "${2:-}" ]]; then
         echo "ERROR: --critic-input requires blind, memory, memory_scenario or scenario" >&2
@@ -242,6 +250,23 @@ case "${REQUIRE_ANSWER_FORMAT}" in
   0|false|False) REQUIRE_ANSWER_FORMAT=0; REQUIRE_FMT_BOOL="false"; FMT_TAG="" ;;
   *) echo "ERROR: REQUIRE_ANSWER_FORMAT must be 0|1 (got ${REQUIRE_ANSWER_FORMAT})" >&2; exit 2 ;;
 esac
+COLBENCH_ACTOR_MODEL="${COLBENCH_ACTOR_MODEL:-qwen3-4b}"
+MODEL_TAG=""
+case "${COLBENCH_ACTOR_MODEL}" in
+  qwen3-4b|4b)
+    COLBENCH_ACTOR_MODEL="qwen3-4b"
+    export COLBENCH_ACTOR_PATH="${COLBENCH_ACTOR_PATH:-Qwen/Qwen3-4B-Instruct-2507@cdbee75f17c01a7cc42f958dc650907174af0554}"
+    ;;
+  qwen3-8b|8b)
+    COLBENCH_ACTOR_MODEL="qwen3-8b"
+    MODEL_TAG="-qwen3-8b"
+    export COLBENCH_ACTOR_PATH="${COLBENCH_ACTOR_PATH:-Qwen/Qwen3-8B@b968826d9c46dd6066d109eabc6255188de91218}"
+    ;;
+  *)
+    echo "ERROR: COLBENCH_ACTOR_MODEL must be qwen3-4b|qwen3-8b (got ${COLBENCH_ACTOR_MODEL})" >&2
+    exit 2
+    ;;
+esac
 if [[ -n "${LAMBDA_TAG}" && ( "${PRESET}" == warmup_* || "${MODE}" != formal || "${REQUIRE_ANSWER_FORMAT}" != 1 ) ]]; then
   echo "ERROR: --actor-gae-lambda 1.0 requires formal 3user_ensemble or 1user_27b with REQUIRE_ANSWER_FORMAT=1" >&2
   exit 2
@@ -356,7 +381,7 @@ if [[ "${VAPO_CRITIC_INPUT}" == scenario || -n "${LAMBDA_TAG}${NO_CENTER_TAG}" |
       ( "${PRESET}" == 3user_ensemble && "${MODE}" == formal && -n "${MAIN_TAG}" && -z "${DEFER_TAG}" ) ]]; then
   REUSE_ONLY=1
 fi
-SUFFIX_TAG="${FMT_TAG}${STEP_TAG}"
+SUFFIX_TAG="${FMT_TAG}${STEP_TAG}${MODEL_TAG}"
 CRITIC_TAG=""
 case "${VAPO_CRITIC_INPUT}" in
   blind) ;;
@@ -401,8 +426,8 @@ elif [[ "${CROSS_WARMUP_INPUT}" == memory_scenario ]]; then
 elif [[ -n "${DEFER_TAG}" || "${CROSS_WARMUP_INPUT}" == scenario ]]; then
   WARMUP_CRITIC_TAG="-scenario"
 fi
-WARMUP_3USER_ARM="${WARMUP_3USER_ARM:-warmup-vapo-3user${WARMUP_CRITIC_TAG}-colbench-s${WARMUP_STEPS}${FMT_TAG}}"
-WARMUP_1USER_ARM="${WARMUP_1USER_ARM:-warmup-vapo-1user-27b${WARMUP_CRITIC_TAG}-colbench-s${WARMUP_STEPS}${FMT_TAG}}"
+WARMUP_3USER_ARM="${WARMUP_3USER_ARM:-warmup-vapo-3user${WARMUP_CRITIC_TAG}-colbench-s${WARMUP_STEPS}${FMT_TAG}${MODEL_TAG}}"
+WARMUP_1USER_ARM="${WARMUP_1USER_ARM:-warmup-vapo-1user-27b${WARMUP_CRITIC_TAG}-colbench-s${WARMUP_STEPS}${FMT_TAG}${MODEL_TAG}}"
 ARM_VAPO_3USER="${ARM_VAPO_3USER:-colbench-vapo-3user${CRITIC_TAG}-w${WARMUP_STEPS}${SUFFIX_TAG}}"
 ARM_VAPO_1USER="${ARM_VAPO_1USER:-colbench-vapo-1user-27b${CRITIC_TAG}-w${WARMUP_STEPS}${SUFFIX_TAG}}"
 
@@ -652,6 +677,17 @@ if [[ ! -x "${PYTHON_BIN}" ]]; then
 fi
 CONFIG_PATH="${REPO_ROOT}/examples/colbench/config_colbench_vapo.yaml"
 
+MODEL_OVRS=()
+if [[ "${COLBENCH_ACTOR_MODEL}" == "qwen3-8b" ]]; then
+  MODEL_OVRS=(
+    "enable_offload=true"
+    "critic.offload=true"
+    "~actor.scheduling_spec.0.env_vars.PYTORCH_CUDA_ALLOC_CONF"
+    "actor.mb_spec.max_tokens_per_mb=12288"
+    "critic.mb_spec.max_tokens_per_mb=16384"
+  )
+fi
+
 CMD=(
   "${PYTHON_BIN}" -u "${REPO_ROOT}/examples/colbench/train.py"
   --config "${CONFIG_PATH}"
@@ -661,6 +697,7 @@ CMD=(
   "econfig.require_answer_format=${REQUIRE_FMT_BOOL}"
   "${PRESET_OVRS[@]}"
   "${MODE_OVRS[@]}"
+  "${MODEL_OVRS[@]}"
   "${PASSTHROUGH[@]}"
 )
 

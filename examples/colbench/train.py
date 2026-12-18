@@ -17,7 +17,7 @@ from datasets import Dataset
 from omegaconf import OmegaConf
 
 from examples.colbench.config import (
-    PINNED_ACTOR_MODEL,
+    PINNED_ACTOR_MODELS,
     ColBenchEnvConfig,
     ColBenchPPOConfig,
 )
@@ -239,6 +239,19 @@ def validate_colbench_recipe(config: ColBenchPPOConfig) -> None:
     critic = config.critic
 
     config.validate_vapo_critic_controls()
+    if config.enable_offload or (critic is not None and critic.offload):
+        for role_name, specs in (
+            ("actor", actor.scheduling_spec),
+            ("critic", critic.scheduling_spec if critic is not None else ()),
+        ):
+            for spec in specs:
+                alloc_conf = (spec.env_vars or {}).get("PYTORCH_CUDA_ALLOC_CONF", "")
+                if "expandable_segments:True" in alloc_conf:
+                    raise ValueError(
+                        f"{role_name}.scheduling_spec env_vars sets "
+                        f"PYTORCH_CUDA_ALLOC_CONF={alloc_conf!r}, which disables "
+                        "torch_memory_saver when enable_offload/critic.offload is active"
+                    )
     vapo_no_norm = config.algorithm == "vapo" and actor.adv_norm is None
     ablations = {
         "-lambda1": config.vapo_actor_lambda1,
@@ -315,9 +328,7 @@ def validate_colbench_recipe(config: ColBenchPPOConfig) -> None:
             f"ColBench RL training requires econfig.prompt_format='chat', got {econfig.prompt_format!r}"
         )
     if econfig.enable_thinking:
-        raise ValueError(
-            "ColBench Qwen3-4B-Instruct-2507 recipe requires enable_thinking=False"
-        )
+        raise ValueError("ColBench RL recipe requires enable_thinking=False")
     if config.gconfig.max_new_tokens != econfig.max_completion_tokens:
         raise ValueError(
             f"gconfig.max_new_tokens ({config.gconfig.max_new_tokens}) must match "
@@ -381,9 +392,9 @@ def validate_colbench_recipe(config: ColBenchPPOConfig) -> None:
 
     if config.algorithm == "ppo":
         actor_is_local = _safe_is_dir(Path(actor.path))
-        if not actor_is_local and actor.path != PINNED_ACTOR_MODEL:
+        if not actor_is_local and actor.path not in PINNED_ACTOR_MODELS:
             raise ValueError(
-                f"ColBench PPO requires pinned actor {PINNED_ACTOR_MODEL!r} "
+                f"ColBench PPO requires pinned actor in {PINNED_ACTOR_MODELS!r} "
                 f"(or an existing local snapshot dir), got {actor.path!r}"
             )
         if critic is None or not critic.is_critic:
@@ -457,9 +468,9 @@ def validate_colbench_recipe(config: ColBenchPPOConfig) -> None:
             )
     elif config.algorithm in ("grpo", "gigpo"):
         actor_is_local = _safe_is_dir(Path(actor.path))
-        if not actor_is_local and actor.path != PINNED_ACTOR_MODEL:
+        if not actor_is_local and actor.path not in PINNED_ACTOR_MODELS:
             raise ValueError(
-                f"ColBench GRPO requires pinned actor {PINNED_ACTOR_MODEL!r} "
+                f"ColBench GRPO requires pinned actor in {PINNED_ACTOR_MODELS!r} "
                 f"(or an existing local snapshot dir), got {actor.path!r}"
             )
         if critic is not None:
@@ -540,9 +551,9 @@ def validate_colbench_recipe(config: ColBenchPPOConfig) -> None:
             )
     elif config.algorithm == "vapo":
         actor_is_local = _safe_is_dir(Path(actor.path))
-        if not actor_is_local and actor.path != PINNED_ACTOR_MODEL:
+        if not actor_is_local and actor.path not in PINNED_ACTOR_MODELS:
             raise ValueError(
-                f"ColBench VAPO requires pinned actor {PINNED_ACTOR_MODEL!r} "
+                f"ColBench VAPO requires pinned actor in {PINNED_ACTOR_MODELS!r} "
                 f"(or an existing local snapshot dir), got {actor.path!r}"
             )
         if critic is None or not critic.is_critic:
@@ -824,6 +835,14 @@ def colbench_config_summary(
         "rollout_backend": config.rollout.backend,
         "actor_backend": config.actor.backend,
         "critic_backend": config.critic.backend if config.critic else None,
+        "enable_offload": bool(config.enable_offload),
+        "critic_offload": bool(config.critic.offload) if config.critic else None,
+        "actor_worker_env_vars": dict(config.actor.scheduling_spec[0].env_vars),
+        "critic_worker_env_vars": (
+            dict(config.critic.scheduling_spec[0].env_vars) if config.critic else None
+        ),
+        "actor_max_tokens_per_mb": config.actor.mb_spec.max_tokens_per_mb,
+        "sglang_mem_fraction_static": config.sglang.mem_fraction_static,
         "radix_cache_enabled": not config.sglang.disable_radix_cache,
         "saver_freq_steps": config.saver.freq_steps,
         "evaluator_freq_steps": config.evaluator.freq_steps,

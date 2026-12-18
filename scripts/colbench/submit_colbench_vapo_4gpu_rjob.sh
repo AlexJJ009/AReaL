@@ -37,6 +37,7 @@ Usage:
 
 Options:
   --arm <name>                  VAPO arm: 3user_ensemble (VAPO + Ensemble Users) or 1user_27b (VAPO + Single User)
+  --actor-model <name>          Actor backbone: qwen3-4b (default) | qwen3-8b
   --critic-input <name>         blind (default), memory_scenario, scenario or memory
                                 scenario reuses a Scenario warmup with optional --no-adv-center.
                                 memory (three users) and single-user memory_scenario need --no-adv-center.
@@ -70,6 +71,7 @@ EOF
 
 DO_SUBMIT=0
 TARGET_ARM=""
+COLBENCH_ACTOR_MODEL="${COLBENCH_ACTOR_MODEL:-qwen3-4b}"
 VAPO_CRITIC_INPUT="${VAPO_CRITIC_INPUT:-blind}"
 LAMBDA_TAG=""
 SAO_TAG=""
@@ -116,6 +118,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --arm)
       TARGET_ARM="$2"
+      shift 2
+      ;;
+    --actor-model)
+      COLBENCH_ACTOR_MODEL="$2"
       shift 2
       ;;
     --critic-input)
@@ -451,11 +457,30 @@ case "${VAPO_CRITIC_INPUT}" in
 esac
 export VAPO_CRITIC_INPUT
 
+MODEL_TAG=""
+CKPT_GIB_EST=8
+DEFAULT_EVAL_BASE_MODEL="/root/phai-data/lgx/models/Qwen3-4B-Instruct-2507"
+case "${COLBENCH_ACTOR_MODEL}" in
+  qwen3-4b|4b)
+    COLBENCH_ACTOR_MODEL="qwen3-4b"
+    ;;
+  qwen3-8b|8b)
+    COLBENCH_ACTOR_MODEL="qwen3-8b"
+    MODEL_TAG="-qwen3-8b"
+    CKPT_GIB_EST=16
+    DEFAULT_EVAL_BASE_MODEL="/mnt/shared-storage-gpfs2/gpfs2-shared-public/huggingface/hub/models--Qwen--Qwen3-8B/snapshots/b968826d9c46dd6066d109eabc6255188de91218"
+    ;;
+  *)
+    echo "ERROR: --actor-model must be qwen3-4b|qwen3-8b (got ${COLBENCH_ACTOR_MODEL})" >&2
+    exit 2
+    ;;
+esac
+
 STEP_TAG=""
 if [[ "${TRAIN_STEPS}" -ne 160 ]]; then
   STEP_TAG="-s${TRAIN_STEPS}"
 fi
-SUFFIX_TAG="${FMT_TAG}${STEP_TAG}"
+SUFFIX_TAG="${FMT_TAG}${STEP_TAG}${MODEL_TAG}"
 
 case "${NODE_TAG}" in
   auto) NODE_TAG="" ;;
@@ -465,7 +490,11 @@ esac
 
 NUM_GPUS=4
 NUM_CPUS="${NUM_CPUS:-32}"
-MEM_MIB="${MEM_MIB:-393216}"
+if [[ "${COLBENCH_ACTOR_MODEL}" == "qwen3-8b" ]]; then
+  MEM_MIB="${MEM_MIB:-524288}"
+else
+  MEM_MIB="${MEM_MIB:-393216}"
+fi
 PRIVILEGED=0
 
 WARMUP_CRITIC_TAG="${CRITIC_TAG}"
@@ -482,8 +511,8 @@ elif [[ -n "${DEFER_TAG}" || "${CROSS_WARMUP_INPUT}" == scenario ]]; then
   WARMUP_CRITIC_TAG="-scenario"
   WARMUP_CRITIC_INPUT="scenario"
 fi
-WARMUP_3USER_ARM="warmup-vapo-3user${WARMUP_CRITIC_TAG}-colbench-s${WARMUP_STEPS}${FMT_TAG}"
-WARMUP_1USER_ARM="warmup-vapo-1user-27b${WARMUP_CRITIC_TAG}-colbench-s${WARMUP_STEPS}${FMT_TAG}"
+WARMUP_3USER_ARM="warmup-vapo-3user${WARMUP_CRITIC_TAG}-colbench-s${WARMUP_STEPS}${FMT_TAG}${MODEL_TAG}"
+WARMUP_1USER_ARM="warmup-vapo-1user-27b${WARMUP_CRITIC_TAG}-colbench-s${WARMUP_STEPS}${FMT_TAG}${MODEL_TAG}"
 ARM_VAPO_3USER="colbench-vapo-3user${CRITIC_TAG}-w${WARMUP_STEPS}${SUFFIX_TAG}"
 ARM_VAPO_1USER="colbench-vapo-1user-27b${CRITIC_TAG}-w${WARMUP_STEPS}${SUFFIX_TAG}"
 
@@ -504,9 +533,11 @@ else
 fi
 FINAL_GLOBALSTEP="$(( TRAIN_STEPS - 1 ))"
 EXPECTED_CKPTS=$(( (TRAIN_STEPS + CHECKPOINT_EVERY - 1) / CHECKPOINT_EVERY ))
-AUTO_BETWEEN_GIB=$(( EXPECTED_CKPTS * 8 + 34 ))
-if (( AUTO_BETWEEN_GIB < 140 )); then
+AUTO_BETWEEN_GIB=$(( EXPECTED_CKPTS * CKPT_GIB_EST + 30 ))
+if [[ "${COLBENCH_ACTOR_MODEL}" != "qwen3-8b" ]] && (( AUTO_BETWEEN_GIB < 140 )); then
   AUTO_BETWEEN_GIB=140
+elif (( AUTO_BETWEEN_GIB < 90 )); then
+  AUTO_BETWEEN_GIB=90
 fi
 BETWEEN_ARM_MIN_FREE_GIB="${BETWEEN_ARM_MIN_FREE_GIB:-${AUTO_BETWEEN_GIB}}"
 GPFS_WAIT_MAX_SEC="${GPFS_WAIT_MAX_SEC:-14400}"
@@ -537,13 +568,13 @@ fi
 # over GPFS; `POD_CMD` always runs `--check-config` on the 32-core GPU worker at pod start).
 if [[ "${CHECK_CONFIG_ON_SUBMIT:-0}" == "1" ]]; then
   if [[ -z "${REUSE_ONLY}" ]]; then
-    WARMUP_STEPS="${WARMUP_STEPS}" WARMUP_SEED="${WARMUP_SEED}" MAIN_SEED="${MAIN_SEED}" \
+  COLBENCH_ACTOR_MODEL="${COLBENCH_ACTOR_MODEL}" WARMUP_STEPS="${WARMUP_STEPS}" WARMUP_SEED="${WARMUP_SEED}" MAIN_SEED="${MAIN_SEED}" \
     TRAIN_STEPS="${TRAIN_STEPS}" TRAIN_EPOCHS="${TRAIN_EPOCHS}" CHECKPOINT_EVERY="${CHECKPOINT_EVERY}" \
     REQUIRE_ANSWER_FORMAT="${REQUIRE_ANSWER_FORMAT}" REWARD_MODE="${REWARD_MODE}" ONLINE_EVAL_ENABLED=0 \
       bash "${REPO_ROOT}/scripts/colbench/run_colbench_vapo.sh" "${WARMUP_PRESET}" formal --check-config "${VAPO_WARMUP_ARGS[@]}" >/dev/null
   fi
 
-  WARMUP_STEPS="${WARMUP_STEPS}" WARMUP_SEED="${WARMUP_SEED}" MAIN_SEED="${MAIN_SEED}" \
+  COLBENCH_ACTOR_MODEL="${COLBENCH_ACTOR_MODEL}" WARMUP_STEPS="${WARMUP_STEPS}" WARMUP_SEED="${WARMUP_SEED}" MAIN_SEED="${MAIN_SEED}" \
   TRAIN_STEPS="${TRAIN_STEPS}" TRAIN_EPOCHS="${TRAIN_EPOCHS}" CHECKPOINT_EVERY="${CHECKPOINT_EVERY}" \
   REQUIRE_ANSWER_FORMAT="${REQUIRE_ANSWER_FORMAT}" REWARD_MODE="${REWARD_MODE}" ONLINE_EVAL_ENABLED=0 \
     bash "${REPO_ROOT}/scripts/colbench/run_colbench_vapo.sh" "${MAIN_PRESET}" formal --check-config "${VAPO_MAIN_ARGS[@]}" >/dev/null
@@ -677,7 +708,11 @@ eval_and_prune_vapo_arm() {
   stop_seen_users
   mkdir -p "\$EVAL_STATE_DIR/cuda-lib" "\$D/sglang-qwen38-serve/workspace" "\${arm_root}/launch"
   ln -sfn "\$STACK/venv/lib/python3.12/site-packages/nvidia/cu13/lib/libcudart.so.13" "\$EVAL_STATE_DIR/cuda-lib/libcudart.so"
-  local base_model="/root/phai-data/lgx/models/Qwen3-4B-Instruct-2507"
+  local base_model
+  base_model="\$(find "\${arm_root}/checkpoints" -type d -path '*/default/epoch*globalstep*' 2>/dev/null | sort | tail -n 1 || true)"
+  if [[ -z "\$base_model" || ! -f "\$base_model/config.json" ]]; then
+    base_model="${DEFAULT_EVAL_BASE_MODEL}"
+  fi
   local cu13_inc="\$STACK/venv/lib/python3.12/site-packages/nvidia/cu13/include"
   local _port=30091
 
@@ -808,6 +843,7 @@ VAPO_ENV=(
   CUDA_DEVICE_ORDER=PCI_BUS_ID
   COLBENCH_PPO_ARTIFACT_ROOT="\$D/ppo-runs"
   COLBENCH_STUDY_NAME=colbench-user-aware-ppo
+  COLBENCH_ACTOR_MODEL="$COLBENCH_ACTOR_MODEL"
   COLBENCH_TRAIN_GPUS="\$TRAIN_3_GPUS"
   ONLINE_EVAL_ENABLED=0
   WARMUP_STEPS="$WARMUP_STEPS"

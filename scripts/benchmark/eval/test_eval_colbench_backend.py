@@ -97,6 +97,40 @@ def test_plan_colbench_layout_3gpu_2gpu_and_1gpu_serial():
     with pytest.raises(ValueError, match=">=3 GPUs"):
         cb.plan_colbench_layout("unseen", [0, 1])
 
+    # 4-GPU parallel wave layout for 8-user all_clean pool (Wave 1 Seen-3 + Wave 2 Unseen-5)
+    l4_8b = cb.plan_colbench_layout("all_clean", [0, 1, 2, 3], is_8b_policy=True)
+    assert l4_8b["serial_1gpu"] is False
+    assert l4_8b["policy_gpu"] == 3
+    assert l4_8b["policy_mem_fraction"] == 0.82
+    assert l4_8b["policy_max_bs"] == 192
+    assert len(l4_8b["user_waves"]) == 2
+    wave1_users = {
+        u for slot_list in l4_8b["user_waves"][0].values() for u, _, _ in slot_list
+    }
+    wave2_users = {
+        u for slot_list in l4_8b["user_waves"][1].values() for u, _, _ in slot_list
+    }
+    assert wave1_users == {"qwen3-4b", "qwen35-4b", "qwen38-27b"}
+    assert wave2_users == {
+        "ministral-3-3b",
+        "gemma-4-e4b",
+        "glm-4.7-flash",
+        "glm-4.6v-flash",
+        "gemma-4-12b",
+    }
+    for wave in l4_8b["user_waves"]:
+        assert 3 not in wave
+        for slot_list in wave.values():
+            assert sum(frac for _, frac, _ in slot_list) <= 0.85
+
+    l1_8b = cb.plan_colbench_layout("all_clean", [0], is_8b_policy=True)
+    assert l1_8b["serial_1gpu"] is True
+    assert l1_8b["policy_mem_fraction"] == 0.32
+    assert all(
+        l1_8b["policy_mem_fraction"] + frac <= 0.90
+        for frac, _ in l1_8b["serial_user_budgets"].values()
+    )
+
 
 def test_summarize_records_and_write_summary(tmp_path):
     recs = [
@@ -155,8 +189,9 @@ def test_prompt_format_chat_vs_legacy_in_run_single_episode(monkeypatch):
     captured_agent_calls: list[list[dict[str, str]]] = []
 
     def fake_chat_complete(base_url, model_name, messages, **kwargs):
-        _ = (model_name, kwargs)
+        _ = model_name
         if "agent" in base_url:
+            assert kwargs.get("disable_thinking") is True
             captured_agent_calls.append(messages)
             if len(captured_agent_calls) in (1, 3):
                 return "What constant should solve(x) add?", 50, 12
@@ -292,3 +327,11 @@ def test_resolve_colbench_checkpoints_discovers_steps_best_latest_and_explicit(
     assert aliases[f"{arm}-step20"] == [f"{arm}-best"]
     assert uniq[1]["ephemeral_restore"] is True
     assert uniq[1]["archived_rel_path"].endswith("epoch1epochstep1globalstep79")
+
+    step0_8b = cb.resolve_colbench_checkpoints(
+        ["qwen3-8b-step0"], ppo_runs_root=tmp_path
+    )
+    assert len(step0_8b) == 1
+    assert step0_8b[0]["name"] == "qwen3-8b-step0"
+    assert step0_8b[0]["tau2_model"] == cb.ev.QWEN3_8B_MODEL_SPEC
+    assert cb._is_8b_policy_ckpt(step0_8b[0]) is True

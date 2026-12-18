@@ -28,6 +28,7 @@ COLBENCH_ADV_NORM="${COLBENCH_ADV_NORM:-std_only}"
 COLBENCH_LOSS_AGG="${COLBENCH_LOSS_AGG:-none}"
 WARMUP_KIND="${WARMUP_KIND:-auto}"
 COLBENCH_ARM_NAME="${COLBENCH_ARM_NAME:-}"
+COLBENCH_ACTOR_MODEL="${COLBENCH_ACTOR_MODEL:-qwen3-4b}"
 EXTRA_OVRS=()
 NODE_TAG="${NODE_TAG:-}"
 PRIORITY="${PRIORITY:-2}"
@@ -65,6 +66,7 @@ Options:
   --loss-agg MODE              [custom] none | user_bal | turn_mean | turn_sqrt | user_seq | user_ema_len
   --warmup MODE                [custom] none (0) | uacritic (1) | blind | auto (default: auto)
   --arm-name DIR_NAME          [custom] Explicit output directory name under study root
+  --actor-model MODEL          Actor backbone: qwen3-4b (default) | qwen3-8b
   --ovr KEY=VAL                [custom] Repeatable extra Hydra/CLI override passed to train.py
   --checkpoint-every N         Save cadence in steps (default: 20)
   --train-steps N              Total training steps (default: 160; 3 full epochs ~= 230-234)
@@ -97,6 +99,7 @@ while [[ $# -gt 0 ]]; do
     --loss-agg) COLBENCH_LOSS_AGG="$2"; CUSTOM_FLAG_SET=1; shift 2 ;;
     --warmup) WARMUP_KIND="$2"; CUSTOM_FLAG_SET=1; shift 2 ;;
     --arm-name) COLBENCH_ARM_NAME="$2"; CUSTOM_FLAG_SET=1; shift 2 ;;
+    --actor-model) COLBENCH_ACTOR_MODEL="$2"; shift 2 ;;
     --ovr) EXTRA_OVRS+=("$2"); CUSTOM_FLAG_SET=1; shift 2 ;;
     --checkpoint-every) CHECKPOINT_EVERY="$2"; shift 2 ;;
     --train-steps) TRAIN_STEPS="$2"; shift 2 ;;
@@ -209,7 +212,13 @@ if [[ "${DO_SUBMIT}" -eq 1 ]]; then
   SUB_FLAG="--submit"
 fi
 
-echo "[PLAN] colbench train: arm=${ARM} (users=${EFF_USERS} cmem=${COLBENCH_CRITIC_MEM} adv=${COLBENCH_ADV_NORM} agg=${COLBENCH_LOSS_AGG} warmup=${WARMUP_KIND} fmt_gate=${REQUIRE_ANSWER_FORMAT} name=${COLBENCH_ARM_NAME:-<auto>}) epochs=${TRAIN_EPOCHS} steps=${TRAIN_STEPS} ckpt_every=${CHECKPOINT_EVERY} online_eval=${ONLINE_EVAL_ENABLED} post_eval_prune=${POST_TRAIN_EVAL_PRUNE} best_metric=${EVAL_BEST_METRIC} unseen_eval=${POST_TRAIN_UNSEEN_EVAL} (${POST_TRAIN_UNSEEN_POOL}) priority=${PRIORITY} node_tag=${NODE_TAG:-<any>}"
+case "${COLBENCH_ACTOR_MODEL}" in
+  qwen3-4b|4b) COLBENCH_ACTOR_MODEL="qwen3-4b" ;;
+  qwen3-8b|8b) COLBENCH_ACTOR_MODEL="qwen3-8b" ;;
+  *) echo "ERROR: --actor-model must be qwen3-4b|qwen3-8b (got '${COLBENCH_ACTOR_MODEL}')" >&2; exit 2 ;;
+esac
+
+echo "[PLAN] colbench train: arm=${ARM} model=${COLBENCH_ACTOR_MODEL} (users=${EFF_USERS} cmem=${COLBENCH_CRITIC_MEM} adv=${COLBENCH_ADV_NORM} agg=${COLBENCH_LOSS_AGG} warmup=${WARMUP_KIND} fmt_gate=${REQUIRE_ANSWER_FORMAT} name=${COLBENCH_ARM_NAME:-<auto>}) epochs=${TRAIN_EPOCHS} steps=${TRAIN_STEPS} ckpt_every=${CHECKPOINT_EVERY} online_eval=${ONLINE_EVAL_ENABLED} post_eval_prune=${POST_TRAIN_EVAL_PRUNE} best_metric=${EVAL_BEST_METRIC} unseen_eval=${POST_TRAIN_UNSEEN_EVAL} (${POST_TRAIN_UNSEEN_POOL}) priority=${PRIORITY} node_tag=${NODE_TAG:-<any>}"
 if [[ "${DO_SUBMIT}" -eq 0 ]] && ! command -v rjob >/dev/null 2>&1; then
   echo "[DRY-RUN] Would invoke scripts/colbench/submit_colbench_4gpu_rjob.sh --arm ${ARM} ${SUB_FLAG}"
   echo "[DRY-RUN] (rjob CLI not installed locally; plan validated successfully)"
@@ -239,5 +248,6 @@ exec env \
   COLBENCH_LOSS_AGG="${COLBENCH_LOSS_AGG}" \
   WARMUP_KIND="${WARMUP_KIND}" \
   COLBENCH_ARM_NAME="${COLBENCH_ARM_NAME}" \
+  COLBENCH_ACTOR_MODEL="${COLBENCH_ACTOR_MODEL}" \
   EXTRA_OVRS_B64="${EXTRA_OVRS_B64}" \
   bash "${REPO_ROOT}/scripts/colbench/submit_colbench_4gpu_rjob.sh" --arm "${ARM}" "${SUB_FLAG}"

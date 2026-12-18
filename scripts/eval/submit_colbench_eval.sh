@@ -153,7 +153,7 @@ if [[ "${NUM_GPUS}" -eq 2 ]]; then
 fi
 CONC="${PER_GPU_CONCURRENCY}"
 if [[ "${CONC}" == "auto" ]]; then
-  if (( NUM_GPUS == 1 )); then CONC=64; else CONC=96; fi
+  if (( NUM_GPUS == 1 )); then CONC=64; elif (( NUM_GPUS >= 4 )); then CONC=192; else CONC=128; fi
 fi
 NUM_CPUS="${NUM_CPUS:-$(( NUM_GPUS * 12 ))}"
 MEM_MIB="${MEM_MIB:-$(( NUM_GPUS * 131072 ))}"

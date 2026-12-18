@@ -3899,3 +3899,103 @@ def test_colbench_shuffle_launcher(tmp_path, vapo_dry_run_path):
     assert run(arm, *stage_a).returncode == 2
     assert submit(*opts, "--seed", "43").returncode == 2
     assert submit(*opts, "--align-user-adv-mean").returncode == 2
+
+
+def test_qwen3_8b_actor_model_isolation_and_tms_offload(tmp_path: Path):
+    import os
+    import re
+    import subprocess
+
+    import yaml
+
+    from examples.colbench.config import PINNED_ACTOR_MODEL_8B
+
+    repo_root = Path(__file__).resolve().parents[1]
+    env = {
+        **os.environ,
+        "COLBENCH_PPO_ARTIFACT_ROOT": str(tmp_path),
+        "COLBENCH_ACTOR_MODEL": "qwen3-8b",
+        "REQUIRE_ANSWER_FORMAT": "1",
+        "CHECKPOINT_EVERY": "40",
+        "ONLINE_EVAL_ENABLED": "0",
+    }
+
+    def _check_summary(script_rel: str, *args: str) -> dict:
+        proc = subprocess.run(
+            ["bash", str(repo_root / script_rel), *args, "--check-config"],
+            cwd=repo_root,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        marker = "ColBench PPO resolved summary:\n"
+        clean_stdout = re.sub(r"\x1b\[[0-9;]*m", "", proc.stdout + proc.stderr)
+        idx = clean_stdout.index(marker) + len(marker)
+        return yaml.safe_load(clean_stdout[idx:])
+
+    # 1. VAPO Stage A warmup (8B isolated trial + d2p1t1 TMS Critic offload)
+    warm_vapo = _check_summary(
+        "scripts/colbench/run_colbench_vapo.sh", "warmup_3user", "formal"
+    )
+    assert warm_vapo["trial_name"] == "warmup-vapo-3user-colbench-s30-fmt-qwen3-8b"
+    assert warm_vapo["actor_path"] == PINNED_ACTOR_MODEL_8B
+    assert warm_vapo["critic_path"] == PINNED_ACTOR_MODEL_8B
+    assert warm_vapo["enable_offload"] is True
+    assert warm_vapo["critic_offload"] is True
+    assert warm_vapo["actor_worker_env_vars"] == {}
+    assert warm_vapo["critic_worker_env_vars"] == {}
+    assert warm_vapo["actor_max_tokens_per_mb"] == 12288
+
+    # Fake Stage-A 8B Critic checkpoint so Stage-B VAPO resolves it cleanly
+    warm_critic = (
+        tmp_path
+        / "colbench-user-aware-ppo"
+        / "warmup-vapo-3user-colbench-s30-fmt-qwen3-8b"
+        / "checkpoints/root/colbench-vapo-baseline/warmup/critic/epoch0epochstep29globalstep29"
+    )
+    warm_critic.mkdir(parents=True)
+
+    main_vapo = _check_summary(
+        "scripts/colbench/run_colbench_vapo.sh", "3user_ensemble", "formal"
+    )
+    assert main_vapo["trial_name"] == "colbench-vapo-3user-w30-fmt-qwen3-8b"
+    assert main_vapo["actor_path"] == PINNED_ACTOR_MODEL_8B
+    assert main_vapo["critic_path"] == str(warm_critic)
+    assert main_vapo["enable_offload"] is True
+    assert main_vapo["critic_offload"] is True
+    assert main_vapo["saver_freq_steps"] == 40
+
+    # 2. PPO 3-user baseline (8B isolated trial + d2p1t1 TMS Critic offload)
+    ppo_3u = _check_summary(
+        "scripts/colbench/run_colbench_ppo.sh", "3user_whiten", "formal"
+    )
+    assert ppo_3u["trial_name"] == "colbench-base-3user-whiten-fmt-qwen3-8b"
+    assert ppo_3u["actor_path"] == PINNED_ACTOR_MODEL_8B
+    assert ppo_3u["critic_path"] == PINNED_ACTOR_MODEL_8B
+    assert ppo_3u["enable_offload"] is True
+    assert ppo_3u["critic_offload"] is True
+    assert ppo_3u["actor_max_tokens_per_mb"] == 12288
+
+    # 3. GRPO & GiGPO 3-user baselines (critic=None -> no offload, mb=24576, sglang=0.80)
+    for preset, exp_trial, exp_alg in (
+        (
+            "grpo_3user_groupmixed",
+            "colbench-grpo-3user-groupmixed-fmt-qwen3-8b",
+            "grpo",
+        ),
+        (
+            "gigpo_3user_groupmixed",
+            "colbench-gigpo-3user-groupmixed-fmt-qwen3-8b",
+            "gigpo",
+        ),
+    ):
+        got = _check_summary("scripts/colbench/run_colbench_ppo.sh", preset, "formal")
+        assert got["trial_name"] == exp_trial
+        assert got["algorithm"] == exp_alg
+        assert got["actor_path"] == PINNED_ACTOR_MODEL_8B
+        assert got["critic_path"] is None
+        assert got["enable_offload"] is False
+        assert got["critic_offload"] is None
+        assert got["actor_max_tokens_per_mb"] == 24576
+        assert got["sglang_mem_fraction_static"] == pytest.approx(0.80)

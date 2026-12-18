@@ -48,6 +48,10 @@ while [[ $# -gt 0 ]]; do
       TARGET_ARM="$2"
       shift 2
       ;;
+    --actor-model)
+      COLBENCH_ACTOR_MODEL="$2"
+      shift 2
+      ;;
     --submit-3jobs)
       SUBMIT_3JOBS=1
       shift
@@ -75,11 +79,35 @@ if [[ "${SUBMIT_3JOBS}" -eq 1 ]]; then
   exit 0
 fi
 
+COLBENCH_ACTOR_MODEL="${COLBENCH_ACTOR_MODEL:-qwen3-4b}"
+MODEL_TAG=""
+CKPT_GIB_EST=8
+DEFAULT_EVAL_BASE_MODEL="/root/phai-data/lgx/models/Qwen3-4B-Instruct-2507"
+case "${COLBENCH_ACTOR_MODEL}" in
+  qwen3-4b|4b)
+    COLBENCH_ACTOR_MODEL="qwen3-4b"
+    ;;
+  qwen3-8b|8b)
+    COLBENCH_ACTOR_MODEL="qwen3-8b"
+    MODEL_TAG="-qwen3-8b"
+    CKPT_GIB_EST=16
+    DEFAULT_EVAL_BASE_MODEL="/mnt/shared-storage-gpfs2/gpfs2-shared-public/huggingface/hub/models--Qwen--Qwen3-8B/snapshots/b968826d9c46dd6066d109eabc6255188de91218"
+    ;;
+  *)
+    echo "ERROR: --actor-model / COLBENCH_ACTOR_MODEL must be qwen3-4b|qwen3-8b (got ${COLBENCH_ACTOR_MODEL})" >&2
+    exit 2
+    ;;
+esac
+
 PRIORITY="${PRIORITY:-2}"
 NODE_TAG="${NODE_TAG:-}"
 NUM_GPUS=4
 NUM_CPUS="${NUM_CPUS:-32}"
-MEM_MIB="${MEM_MIB:-393216}"
+if [[ "${COLBENCH_ACTOR_MODEL}" == "qwen3-8b" ]]; then
+  MEM_MIB="${MEM_MIB:-524288}"
+else
+  MEM_MIB="${MEM_MIB:-393216}"
+fi
 PRIVILEGED="${PRIVILEGED:-0}"
 if [[ "${PRIVILEGED}" == "auto" ]]; then
   # Default to non-privileged (Volcano device-plugin GPU isolation) so pods never
@@ -120,7 +148,7 @@ case "${REQUIRE_ANSWER_FORMAT}" in
   0|false|False) REQUIRE_ANSWER_FORMAT=0; FMT_TAG="" ;;
   *) echo "ERROR: REQUIRE_ANSWER_FORMAT must be 0|1 (got ${REQUIRE_ANSWER_FORMAT})" >&2; exit 2 ;;
 esac
-SUFFIX_TAG="${FMT_TAG}${STEP_TAG}"
+SUFFIX_TAG="${FMT_TAG}${STEP_TAG}${MODEL_TAG}"
 USER_SEQ_MIN_TOKENS="${USER_SEQ_MIN_TOKENS:-128}"
 USER_TURN_MIN_TOKENS="${USER_TURN_MIN_TOKENS:-64}"
 USER_EMA_LEN_CLIP_MIN="${USER_EMA_LEN_CLIP_MIN:-0.5}"
@@ -147,23 +175,25 @@ STAGE2_EVAL_CONCURRENCY="${STAGE2_EVAL_CONCURRENCY:-192}"
 MIN_FREE_GIB="${MIN_FREE_GIB:-45}"
 EXPECTED_CKPTS=$(( (TRAIN_STEPS + CHECKPOINT_EVERY - 1) / CHECKPOINT_EVERY ))
 if [[ "${BASE_TARGET_ARM}" == grpo_* || "${BASE_TARGET_ARM}" == gigpo_* ]]; then
-  # GRPO has no 4B Critic checkpoint saves (~8 GiB/ckpt vs ~16 GiB/ckpt for PPO).
-  AUTO_BETWEEN_GIB=$(( EXPECTED_CKPTS * 8 + 16 ))
-  if (( AUTO_BETWEEN_GIB < 80 )); then
-    AUTO_BETWEEN_GIB=80
+  # GRPO has no Critic checkpoint saves.
+  AUTO_BETWEEN_GIB=$(( EXPECTED_CKPTS * CKPT_GIB_EST + 16 ))
+  if (( AUTO_BETWEEN_GIB < 75 )); then
+    AUTO_BETWEEN_GIB=75
   fi
 else
-  AUTO_BETWEEN_GIB=$(( EXPECTED_CKPTS * 8 + 26 ))
-  if (( AUTO_BETWEEN_GIB < 140 )); then
+  AUTO_BETWEEN_GIB=$(( EXPECTED_CKPTS * CKPT_GIB_EST + 26 ))
+  if [[ "${COLBENCH_ACTOR_MODEL}" != "qwen3-8b" ]] && (( AUTO_BETWEEN_GIB < 140 )); then
     AUTO_BETWEEN_GIB=140
+  elif (( AUTO_BETWEEN_GIB < 90 )); then
+    AUTO_BETWEEN_GIB=90
   fi
 fi
 BETWEEN_ARM_MIN_FREE_GIB="${BETWEEN_ARM_MIN_FREE_GIB:-${AUTO_BETWEEN_GIB}}"
 GPFS_WAIT_MAX_SEC="${GPFS_WAIT_MAX_SEC:-14400}"
 FINAL_GLOBALSTEP="$(( TRAIN_STEPS - 1 ))"
 
-WARMUP_ARM="${WARMUP_ARM:-warmup-uacritic-3user-colbench-s${WARMUP_STEPS}${FMT_TAG}}"
-BLIND_WARMUP_ARM="${BLIND_WARMUP_ARM:-warmup-blind-3user-colbench-s${WARMUP_STEPS}${FMT_TAG}}"
+WARMUP_ARM="${WARMUP_ARM:-warmup-uacritic-3user-colbench-s${WARMUP_STEPS}${FMT_TAG}${MODEL_TAG}}"
+BLIND_WARMUP_ARM="${BLIND_WARMUP_ARM:-warmup-blind-3user-colbench-s${WARMUP_STEPS}${FMT_TAG}${MODEL_TAG}}"
 ARM_1USER="${ARM_1USER:-colbench-base-1user-27b-whiten${SUFFIX_TAG}}"
 ARM_UASEQ="${ARM_UASEQ:-colbench-m1-uacritic-userseq${USER_SEQ_MIN_TOKENS}-${WARM_TAG}${SUFFIX_TAG}}"
 ARM_UABAL="${ARM_UABAL:-colbench-m1-uacritic-bal-${WARM_TAG}${SUFFIX_TAG}}"
@@ -570,7 +600,11 @@ eval_and_prune_arm() {
   stop_seen_users
   mkdir -p "\$EVAL_STATE_DIR/cuda-lib" "\$D/sglang-qwen38-serve/workspace" "\${arm_root}/launch"
   ln -sfn "\$STACK/venv/lib/python3.12/site-packages/nvidia/cu13/lib/libcudart.so.13" "\$EVAL_STATE_DIR/cuda-lib/libcudart.so"
-  local base_model="/root/phai-data/lgx/models/Qwen3-4B-Instruct-2507"
+  local base_model
+  base_model="\$(find "\${arm_root}/checkpoints" -type d -path '*/default/epoch*globalstep*' 2>/dev/null | sort | tail -n 1 || true)"
+  if [[ -z "\$base_model" || ! -f "\$base_model/config.json" ]]; then
+    base_model="${DEFAULT_EVAL_BASE_MODEL}"
+  fi
   local cu13_inc="\$STACK/venv/lib/python3.12/site-packages/nvidia/cu13/include"
   local _port=30091
 
@@ -710,6 +744,7 @@ COMMON_ENV=(
   CUDA_DEVICE_ORDER=PCI_BUS_ID
   COLBENCH_PPO_ARTIFACT_ROOT="\$D/ppo-runs"
   COLBENCH_STUDY_NAME=colbench-user-aware-ppo
+  COLBENCH_ACTOR_MODEL="$COLBENCH_ACTOR_MODEL"
   COLBENCH_TRAIN_GPUS="\$TRAIN_3_GPUS"
   ONLINE_EVAL_ENABLED="$ONLINE_EVAL_ENABLED"
   USE_WARMUP="$USE_WARMUP"

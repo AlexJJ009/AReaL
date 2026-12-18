@@ -1394,6 +1394,8 @@ def write_unseen_nb_models_yaml(
         f"    model: {ckpt_name}",
         f"    base_url: http://127.0.0.1:{policy_port}/v1/chat/completions",
         "    max_tokens: 4096",
+        "    chat_template_kwargs:",
+        "      enable_thinking: false",
         "    headers:",
         '      Authorization: "Bearer EMPTY"',
         "",
@@ -1489,6 +1491,50 @@ def make_pod_areal_env(gpu_id: int, port_base: int) -> dict[str, str]:
     env["AREAL_ALLOW_DEFAULT_ADMIN_KEY"] = "1"
     env["TAU2_LOCAL_USER_API_KEY"] = "EMPTY"
     return env
+
+
+def _adjust_serial_plan_for_policy(uplan: dict, ckpts: list[dict]) -> dict:
+    """Ensure adequate policy VRAM on 1-GPU colocated stages when evaluating an 8B policy."""
+    has_8b = any(
+        "8b"
+        in f"{c.get('name', '')} {c.get('sglang_model', '')} {c.get('tau2_model', '')}".lower()
+        for c in ckpts
+    )
+    out = dict(uplan)
+    if not has_8b:
+        return out
+    colocated_judge = out.get("judge_mem", 0.0) > 0 and not out.get(
+        "judge_on_policy_gpu"
+    )
+    # 3-way 1-GPU colocation with ~56 GiB GLM-4.7-Flash + ~27 GiB FP8 Judge + 15.3 GiB 8B Policy:
+    if (
+        colocated_judge
+        and out.get("user_mem", 0.0) >= 0.45
+        and out["judge_mem"] >= 0.28
+    ):
+        out["user_mem"] = 0.46
+        out["judge_mem"] = 0.24
+        out["policy_mem"] = max(out["policy_mem"], 0.20)
+        return out
+    target_pol = 0.28
+    if out["policy_mem"] >= target_pol:
+        return out
+    delta = round(target_pol - out["policy_mem"], 2)
+    out["policy_mem"] = target_pol
+    if colocated_judge:
+        min_judge = 0.28 if out["judge_mem"] >= 0.30 else 0.18
+        if out["judge_mem"] > min_judge:
+            take_j = min(delta, round(out["judge_mem"] - min_judge, 2))
+            out["judge_mem"] = round(out["judge_mem"] - take_j, 2)
+            delta = round(delta - take_j, 2)
+    if delta > 0:
+        min_user = 0.46 if out["user_mem"] >= 0.46 else 0.18
+        out["user_mem"] = round(max(min_user, out["user_mem"] - delta), 2)
+    if not out.get("judge_on_policy_gpu"):
+        max_pol = round(0.90 - out["user_mem"] - out.get("judge_mem", 0.0), 2)
+        if out["policy_mem"] > max_pol:
+            out["policy_mem"] = max(0.20, max_pol)
+    return out
 
 
 def is_tau2_done(tau2_out: Path, ckpt_name: str, user_name: str) -> bool:
@@ -2343,7 +2389,9 @@ def main() -> None:
                     ev.log(f"[{stage_tag}] SKIP user {u} (all ckpts complete)")
                     continue
 
-                uplan = layout["serial_user_plans"][u]
+                uplan = _adjust_serial_plan_for_policy(
+                    layout["serial_user_plans"][u], [c for c, _, _ in user_ckpts]
+                )
                 ev.log(
                     f"[{stage_tag}] User stage {u} ({len(user_ckpts)} ckpts pending): "
                     f"user_gpu={user_gpu} policy_gpu={pol_gpu} "

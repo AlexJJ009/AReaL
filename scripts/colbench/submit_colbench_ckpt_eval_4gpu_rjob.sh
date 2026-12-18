@@ -211,7 +211,14 @@ else
 fi
 
 echo "=== [2/3] Booting \${#POLICY_GPUS[@]} full-GPU Policy SGLang server(s) (\${POLICY_URLS_CSV}) ==="
-BASE_MODEL="/root/phai-data/lgx/models/Qwen3-4B-Instruct-2507"
+BASE_MODEL="\$(find "$RUN_ROOT/checkpoints" -type d -path '*/default/epoch*globalstep*' 2>/dev/null | sort | tail -n 1 || true)"
+if [[ -z "\$BASE_MODEL" || ! -f "\$BASE_MODEL/config.json" ]]; then
+  if [[ "$ARM_NAME" == *-qwen3-8b* ]]; then
+    BASE_MODEL="/mnt/shared-storage-gpfs2/gpfs2-shared-public/huggingface/hub/models--Qwen--Qwen3-8B/snapshots/b968826d9c46dd6066d109eabc6255188de91218"
+  else
+    BASE_MODEL="/root/phai-data/lgx/models/Qwen3-4B-Instruct-2507"
+  fi
+fi
 CU13_INC="\$STACK/venv/lib/python3.12/site-packages/nvidia/cu13/include"
 start_policy_srv() {
   local gpu="\$1" port="\$2"

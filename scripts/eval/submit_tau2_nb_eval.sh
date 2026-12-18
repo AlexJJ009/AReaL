@@ -329,12 +329,21 @@ elif [[ "${EVAL_MODE}" == "ckpt" ]]; then
   run_eval_stage "$SEEN_OUT" "$CKPTS" "qwen3-4b,qwen35-4b,qwen38-27b" \
     2>&1 | tee -a "$SEEN_OUT/rjob_${NUM_GPUS}gpu.log"
 
-  if (( ${NUM_GPUS} == 6 )); then
-    echo "=== [6-GPU single-pass ckpt] Unseen-4 (ministral-3-3b, gemma-4-e4b, gemma-4-12b, glm-4.7-flash mt=\${GLM_MT}) ==="
+  if (( ${NUM_GPUS} == 6 )) || ( (( ${NUM_GPUS} == 4 )) && [[ "\${JUDGE_ARGS[1]:-}" == "external" ]] ); then
+    echo "=== [${NUM_GPUS}-GPU single-pass ckpt] Unseen-4 (ministral-3-3b, gemma-4-e4b, gemma-4-12b, glm-4.7-flash mt=\${GLM_MT}) ==="
     run_eval_stage "$BATCH1_OUT" "$CKPTS" "ministral-3-3b,gemma-4-e4b,gemma-4-12b,glm-4.7-flash" \
       --user-max-tokens-map "glm-4.7-flash:\${GLM_MT}" \
       --user-out-roots "ministral-3-3b=$BATCH1_OUT,gemma-4-e4b=$BATCH1_OUT,gemma-4-12b=$EXTRA3_OUT,glm-4.7-flash=$GLM_OUT" \
-      2>&1 | tee -a "$BATCH1_OUT/rjob_6gpu_unseen4.log"
+      2>&1 | tee -a "$BATCH1_OUT/rjob_${NUM_GPUS}gpu_unseen4.log"
+  elif (( ${NUM_GPUS} == 4 )); then
+    echo "=== [4-GPU ckpt Wave 1/2] Unseen ministral-3-3b,gemma-4-e4b,gemma-4-12b (2 User GPUs + 1 Judge GPU + 1 Policy GPU) ==="
+    run_eval_stage "$BATCH1_OUT" "$CKPTS" "ministral-3-3b,gemma-4-e4b,gemma-4-12b" \
+      --user-out-roots "ministral-3-3b=$BATCH1_OUT,gemma-4-e4b=$BATCH1_OUT,gemma-4-12b=$EXTRA3_OUT" \
+      2>&1 | tee -a "$BATCH1_OUT/rjob_4gpu_wave1.log"
+
+    echo "=== [4-GPU ckpt Wave 2/2] Unseen glm-4.7-flash solo (max_tokens=\${GLM_MT}) ==="
+    run_eval_stage "$GLM_OUT" "$CKPTS" "glm-4.7-flash" --user-max-tokens "\${GLM_MT}" \
+      2>&1 | tee -a "$GLM_OUT/rjob_4gpu_wave2.log"
   else
     echo "=== [${NUM_GPUS}-GPU ckpt 2/4] Unseen ministral-3-3b,gemma-4-e4b ==="
     run_eval_stage "$BATCH1_OUT" "$CKPTS" "ministral-3-3b,gemma-4-e4b" \
