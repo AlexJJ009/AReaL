@@ -706,6 +706,23 @@ def test_actor_per_user_grad_cosine_acute_and_obtuse():
     res_opp = actor._compute_user_grad_cosine(opp, current_version=1)
     assert math.isclose(res_opp["grad_cos/u0_vs_u1"], -1.0, abs_tol=1e-5)
 
+    # 3-user batch exercises all 6 upper-triangle pairwise chunked dot products:
+    tri = {
+        "input_ids": torch.zeros((3, 3), dtype=torch.long),
+        "attention_mask": torch.ones((3, 3), dtype=torch.bool),
+        "loss_mask": torch.ones((3, 3), dtype=torch.bool),
+        "logprobs": torch.full((3, 3), -1.3863),
+        "prox_logp": torch.full((3, 3), -1.3863),
+        "user_id": torch.tensor([0, 1, 2], dtype=torch.int64),
+        "advantages": torch.tensor(
+            [[1.0, 1.0, 1.0], [-2.0, -2.0, -2.0], [0.5, 0.5, 0.5]]
+        ),
+    }
+    res_tri = actor._compute_user_grad_cosine(tri, current_version=1)
+    assert math.isclose(res_tri["grad_cos/u0_vs_u1"], -1.0, abs_tol=1e-5)
+    assert math.isclose(res_tri["grad_cos/u0_vs_u2"], 1.0, abs_tol=1e-5)
+    assert math.isclose(res_tri["grad_cos/u1_vs_u2"], -1.0, abs_tol=1e-5)
+
 
 def test_actor_per_user_grad_cosine_packed_multi_microbatch():
     """Regression: FSDP _prepare_mb_list splits into multiple packed microbatches where

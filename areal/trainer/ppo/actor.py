@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import functools
+import gc
 import math
 from typing import Any
 
@@ -887,12 +888,21 @@ class PPOActor:
                     list(engine.model.parameters()), tp_rank
                 )
                 if grads:
-                    user_vecs[uid] = torch.cat(
-                        [
-                            to_local_if_dtensor(g).detach().reshape(-1).cpu().float()
-                            for g in grads
-                        ]
-                    )
+                    local_grads = [
+                        to_local_if_dtensor(g).detach().reshape(-1) for g in grads
+                    ]
+                    total_numel = sum(g.numel() for g in local_grads)
+                    buf = torch.empty(total_numel, dtype=torch.bfloat16, device="cpu")
+                    offset = 0
+                    for g_flat in local_grads:
+                        n_elem = g_flat.numel()
+                        if n_elem > 0:
+                            buf[offset : offset + n_elem].copy_(
+                                g_flat.to(dtype=torch.bfloat16)
+                            )
+                            offset += n_elem
+                    del local_grads
+                    user_vecs[uid] = buf
                 del grads
                 engine.optimizer_zero_grad()
                 if torch.cuda.is_available():
@@ -904,20 +914,27 @@ class PPOActor:
 
         present = sorted(user_vecs.keys())
         if len(present) < 2:
+            user_vecs.clear()
             return {}
         pairs = [
             (present[i], present[j])
             for i in range(len(present))
             for j in range(i, len(present))
         ]
-        local_dots = [
-            float(
-                torch.dot(
-                    user_vecs[a].to(torch.float64), user_vecs[b].to(torch.float64)
-                ).item()
-            )
-            for a, b in pairs
+        pairs_idx = [
+            (i, j) for i in range(len(present)) for j in range(i, len(present))
         ]
+        local_dots = [0.0 for _ in pairs]
+        total_len = user_vecs[present[0]].numel()
+        chunk_size = 16_777_216
+        for start in range(0, total_len, chunk_size):
+            end = min(start + chunk_size, total_len)
+            chunks = [user_vecs[u][start:end].to(torch.float64) for u in present]
+            for pidx, (i, j) in enumerate(pairs_idx):
+                local_dots[pidx] += float(torch.dot(chunks[i], chunks[j]).item())
+            del chunks
+        user_vecs.clear()
+        gc.collect()
         dot_t = torch.tensor(local_dots, dtype=torch.float64, device=engine.device)
         if dist.is_initialized():
             if fsdp_group is not None:

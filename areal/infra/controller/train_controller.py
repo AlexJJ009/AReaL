@@ -435,7 +435,10 @@ class TrainController:
                         )
                         for rank, worker in enumerate(self.workers)
                     ]
-                    return await asyncio.gather(*tasks, return_exceptions=True)
+                    return await asyncio.wait_for(
+                        asyncio.gather(*tasks, return_exceptions=True),
+                        timeout=30.0,
+                    )
 
                 results = run_async_task(_destroy_all_engines)
                 # Surface per-worker failures instead of silently swallowing them.

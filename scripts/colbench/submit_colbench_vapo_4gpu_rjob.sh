@@ -491,7 +491,7 @@ esac
 NUM_GPUS=4
 NUM_CPUS="${NUM_CPUS:-32}"
 if [[ "${COLBENCH_ACTOR_MODEL}" == "qwen3-8b" ]]; then
-  MEM_MIB="${MEM_MIB:-524288}"
+  MEM_MIB="${MEM_MIB:-860160}"
 else
   MEM_MIB="${MEM_MIB:-393216}"
 fi
