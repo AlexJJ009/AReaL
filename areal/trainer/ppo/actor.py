@@ -834,6 +834,8 @@ class PPOActor:
 
         user_vecs: dict[int, torch.Tensor] = {}
         dp_mult = float(getattr(getattr(engine, "parallel_helper", None), "dp_size", 1))
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
         try:
             for uid in all_uids:
                 masked_mbs = []
@@ -887,13 +889,18 @@ class PPOActor:
                 if grads:
                     user_vecs[uid] = torch.cat(
                         [
-                            to_local_if_dtensor(g).detach().float().reshape(-1).cpu()
+                            to_local_if_dtensor(g).detach().reshape(-1).cpu().float()
                             for g in grads
                         ]
                     )
+                del grads
                 engine.optimizer_zero_grad()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
         finally:
             engine.optimizer_zero_grad()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
 
         present = sorted(user_vecs.keys())
         if len(present) < 2:

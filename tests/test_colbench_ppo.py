@@ -492,6 +492,7 @@ def test_gpu0_async_seen3_evaluator_hot_reload_and_macro_metrics(monkeypatch):
             reload_calls.append((url, dict(payload)))
             return {"success": True}
         if "30090" in url:
+            assert payload.get("chat_template_kwargs") == {"enable_thinking": False}
             msgs = payload["messages"]
             if len(msgs) == 2:
                 return {

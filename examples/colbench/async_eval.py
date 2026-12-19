@@ -186,6 +186,7 @@ def _eval_one_task(
                 "max_tokens": max_completion_tokens,
                 "temperature": temperature,
                 "top_p": 1.0,
+                "chat_template_kwargs": {"enable_thinking": False},
             },
             api_key=policy_api_key,
             timeout_s=request_timeout,
