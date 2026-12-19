@@ -52,6 +52,26 @@ while [[ $# -gt 0 ]]; do
       COLBENCH_ACTOR_MODEL="$2"
       shift 2
       ;;
+    --priority)
+      PRIORITY="$2"
+      shift 2
+      ;;
+    --node-tag)
+      NODE_TAG="$2"
+      shift 2
+      ;;
+    --checkpoint-every)
+      CHECKPOINT_EVERY="$2"
+      shift 2
+      ;;
+    --checkpoint-keep)
+      CHECKPOINT_KEEP="$2"
+      shift 2
+      ;;
+    --job-name)
+      JOB_NAME="$2"
+      shift 2
+      ;;
     --submit-3jobs)
       SUBMIT_3JOBS=1
       shift
@@ -101,6 +121,11 @@ esac
 
 PRIORITY="${PRIORITY:-2}"
 NODE_TAG="${NODE_TAG:-}"
+case "${NODE_TAG}" in
+  auto) NODE_TAG="" ;;
+  0111) NODE_TAG="node/gpu-lg-cmc-h-h200-0111.host.h.pjlab.org.cn" ;;
+  1745) NODE_TAG="node/gpu-lg-cmc-h-h200-1745.host.h.pjlab.org.cn" ;;
+esac
 NUM_GPUS=4
 NUM_CPUS="${NUM_CPUS:-32}"
 if [[ "${COLBENCH_ACTOR_MODEL}" == "qwen3-8b" ]]; then

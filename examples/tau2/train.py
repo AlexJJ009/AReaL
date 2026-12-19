@@ -344,6 +344,14 @@ def validate_tau2_recipe(
 
 SAO_ACTOR_LAMBDA = "areal.trainer.ppo.lambda_fn.sao_length_adaptive_gae"
 VAPO_ACTOR_LAMBDA = "areal.trainer.ppo.lambda_fn.vapo_length_adaptive_gae"
+PINNED_TAU2_ACTOR_MODEL = (
+    "Qwen/Qwen3-4B-Instruct-2507@cdbee75f17c01a7cc42f958dc650907174af0554"
+)
+PINNED_TAU2_ACTOR_MODEL_8B = "Qwen/Qwen3-8B@b968826d9c46dd6066d109eabc6255188de91218"
+PINNED_TAU2_ACTOR_MODELS: tuple[str, ...] = (
+    PINNED_TAU2_ACTOR_MODEL,
+    PINNED_TAU2_ACTOR_MODEL_8B,
+)
 
 
 def _ppo_actor_lambda_allowed(actor) -> bool:
@@ -364,12 +372,9 @@ def validate_ppo_contract(config: Tau2PPOConfig, *, evaluation: bool = False) ->
     actor, critic = config.actor, config.critic
     # Offline evaluation selects its actor via --model-path; resolved training
     # configs may already contain a local snapshot instead of the pinned ID.
-    if not evaluation and (
-        actor.path
-        != "Qwen/Qwen3-4B-Instruct-2507@cdbee75f17c01a7cc42f958dc650907174af0554"
-    ):
+    if not evaluation and actor.path not in PINNED_TAU2_ACTOR_MODELS:
         raise ValueError(
-            "This PPO recipe requires the pinned Qwen3-4B-Instruct-2507 actor"
+            "This PPO recipe requires a pinned Qwen3-4B-Instruct-2507 or Qwen3-8B actor"
         )
     if critic is None or not critic.is_critic:
         raise ValueError("PPO requires a learned scalar critic")
@@ -482,12 +487,9 @@ def validate_ppo_contract(config: Tau2PPOConfig, *, evaluation: bool = False) ->
 def validate_vapo_contract(config: Tau2PPOConfig, *, evaluation: bool = False) -> None:
     """Standalone VAPO baseline contract (arXiv:2504.05118) isolated from UA-PPO."""
     actor, critic = config.actor, config.critic
-    if not evaluation and (
-        actor.path
-        != "Qwen/Qwen3-4B-Instruct-2507@cdbee75f17c01a7cc42f958dc650907174af0554"
-    ):
+    if not evaluation and actor.path not in PINNED_TAU2_ACTOR_MODELS:
         raise ValueError(
-            "This VAPO recipe requires the pinned Qwen3-4B-Instruct-2507 actor"
+            "This VAPO recipe requires a pinned Qwen3-4B-Instruct-2507 or Qwen3-8B actor"
         )
     if critic is None or not critic.is_critic:
         raise ValueError("VAPO requires a learned scalar critic")

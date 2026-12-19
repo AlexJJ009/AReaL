@@ -1034,7 +1034,9 @@ def discover_checkpoints(ckpt_prefixes: list[str] | None = None) -> list[dict]:
             if not ckpt_dirs:
                 continue
             prefix = ARM_ALIASES.get(arm, arm)
-            is_best_latest = arm.startswith("retail-grpo-") or arm.endswith("-w20")
+            is_best_latest = (
+                arm.startswith("retail-grpo-") or arm.endswith("-w20") or "-w30" in arm
+            )
             for idx, cdir in enumerate(ckpt_dirs):
                 step_num = parse_step_num(cdir)
                 if step_num < 100 and not is_best_latest:

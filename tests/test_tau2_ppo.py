@@ -753,3 +753,105 @@ def test_tau2_vapo_standalone_contract_seed_isolation_and_6gpu_rjob_dryrun(
         "--positive-tags node/gpu-lg-cmc-h-h200-0111.host.h.pjlab.org.cn" in dry.stdout
     )
     assert "--privileged" not in dry.stdout
+
+    # Qwen3-8B τ² VAPO contract, launcher --check-config readback, and 6-GPU RJob dry-run:
+    cfg_8b = deepcopy(cfg)
+    cfg_8b.actor.path = train.PINNED_TAU2_ACTOR_MODEL_8B
+    cfg_8b.critic.path = train.PINNED_TAU2_ACTOR_MODEL_8B
+    cfg_8b.enable_offload = True
+    cfg_8b.critic.offload = True
+    assert train.validate_tau2_recipe(cfg_8b) == ("retail",)
+    assert cfg_8b.actor.scheduling_spec[0].env_vars == {}
+
+    bad_8b = deepcopy(cfg_8b)
+    bad_8b.actor.path = "Qwen/Qwen3-8B@unpinned-revision"
+    with pytest.raises(ValueError, match="Qwen3-8B"):
+        train.validate_tau2_recipe(bad_8b)
+
+    bad_cli = subprocess.run(
+        [
+            "bash",
+            str(repo_root / "scripts/tau2/submit_tau2_vapo_6gpu_rjob.sh"),
+            "--domain",
+            "retail",
+            "--actor-model",
+            "qwen3-14b",
+            "--dry-run",
+        ],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+    )
+    assert bad_cli.returncode == 2
+    assert "qwen3-4b|qwen3-8b" in bad_cli.stderr
+
+    dry_8b = subprocess.run(
+        [
+            "bash",
+            str(repo_root / "scripts/tau2/submit_tau2_vapo_6gpu_rjob.sh"),
+            "--domain",
+            "retail",
+            "--arm",
+            "3user_ensemble",
+            "--actor-model",
+            "qwen3-8b",
+            "--node-tag",
+            "0111",
+            "--priority",
+            "2",
+            "--dry-run",
+        ],
+        cwd=str(repo_root),
+        env={**os.environ},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "actor_model=qwen3-8b" in dry_8b.stdout
+    assert "warmup-vapo-3user-retail-s30-qwen3-8b" in dry_8b.stdout
+    assert "retail-vapo-3user-w30-qwen3-8b" in dry_8b.stdout
+    assert "lgx-retail-vapo-3u-w30-qwen3-8b-6g" in dry_8b.stdout
+    assert "--gpu 6" in dry_8b.stdout
+    assert "--priority 2" in dry_8b.stdout
+    assert (
+        "--positive-tags node/gpu-lg-cmc-h-h200-0111.host.h.pjlab.org.cn"
+        in dry_8b.stdout
+    )
+
+    import json
+
+    argv_printer = tmp_path / "argv_printer.py"
+    argv_printer.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys\n"
+        "print(json.dumps({'argv': sys.argv, 'actor': os.environ.get('TAU2_ACTOR_PATH')}))\n",
+        encoding="utf-8",
+    )
+    argv_printer.chmod(0o755)
+    check_8b = subprocess.run(
+        [
+            "bash",
+            str(repo_root / "scripts/tau2/run_tau2_vapo.sh"),
+            "warmup_3user",
+            "retail",
+            "formal",
+            "--actor-model",
+            "qwen3-8b",
+            "--check-config",
+        ],
+        cwd=str(repo_root),
+        env={
+            **os.environ,
+            "AREAL_PYTHON": str(argv_printer),
+            "TAU2_AREAL_PACK": str(fake_pack),
+            "TAU2_PPO_ARTIFACT_ROOT": str(tmp_path / "ppo-runs-8b"),
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    captured_8b = json.loads(check_8b.stdout.strip())
+    assert captured_8b["actor"] == train.PINNED_TAU2_ACTOR_MODEL_8B
+    assert "trial_name=warmup-vapo-3user-retail-s30-qwen3-8b" in captured_8b["argv"]
+    assert "enable_offload=true" in captured_8b["argv"]
+    assert "critic.offload=true" in captured_8b["argv"]

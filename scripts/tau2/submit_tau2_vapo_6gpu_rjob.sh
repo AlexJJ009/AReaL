@@ -37,6 +37,7 @@ Usage:
 Options:
   --domain <retail|mixed>        Training task pack domain [default: retail]
   --arm <3user_ensemble>         VAPO arm [default: 3user_ensemble]
+  --actor-model <name>           Actor backbone: qwen3-4b (default) | qwen3-8b
   --warmup-steps <int>           Stage-A blind Value-Pretraining steps [default: 30]
   --warmup-seed <int>            Stage-A randomized shuffle seed [default: 10042] (must != --seed)
   --seed <int>                   Stage-B main RL task seed [default: 42]
@@ -58,6 +59,7 @@ EOF
 DO_SUBMIT=0
 DOMAIN="${DOMAIN:-retail}"
 TARGET_ARM="3user_ensemble"
+TAU2_ACTOR_MODEL="${TAU2_ACTOR_MODEL:-qwen3-4b}"
 WARMUP_STEPS="${WARMUP_STEPS:-30}"
 WARMUP_SEED="${WARMUP_SEED:-10042}"
 MAIN_SEED="${MAIN_SEED:-42}"
@@ -74,7 +76,7 @@ JUDGE_API_KEY_FILE="${JUDGE_API_KEY_FILE:-/root/phai-data/root-config/phai-dev/h
 PRIORITY="${PRIORITY:-2}"
 NODE_TAG="${NODE_TAG:-}"
 JOB_NAME="${JOB_NAME:-}"
-MIN_FREE_GIB="${MIN_FREE_GIB:-80}"
+MIN_FREE_GIB_EXPLICIT="${MIN_FREE_GIB:-}"
 GPFS_WAIT_MAX_SEC="${GPFS_WAIT_MAX_SEC:-1800}"
 
 SEEN_OUT="${SEEN_OUT:-/root/phai-data/lgx/eval-runs/20261129-unified-tau2-noisebench}"
@@ -89,6 +91,7 @@ while [[ $# -gt 0 ]]; do
     --dry-run) DO_SUBMIT=0; shift ;;
     --domain) DOMAIN="$2"; shift 2 ;;
     --arm) TARGET_ARM="$2"; shift 2 ;;
+    --actor-model) TAU2_ACTOR_MODEL="$2"; shift 2 ;;
     --warmup-steps) WARMUP_STEPS="$2"; shift 2 ;;
     --warmup-seed) WARMUP_SEED="$2"; shift 2 ;;
     --seed) MAIN_SEED="$2"; shift 2 ;;
@@ -127,24 +130,42 @@ if [[ "${WARMUP_SEED}" == "${MAIN_SEED}" ]]; then
   exit 2
 fi
 
+MODEL_TAG=""
+DEFAULT_MIN_FREE_GIB=80
+case "${TAU2_ACTOR_MODEL}" in
+  qwen3-4b|4b)
+    TAU2_ACTOR_MODEL="qwen3-4b"
+    ;;
+  qwen3-8b|8b)
+    TAU2_ACTOR_MODEL="qwen3-8b"
+    MODEL_TAG="-qwen3-8b"
+    DEFAULT_MIN_FREE_GIB=130
+    ;;
+  *)
+    echo "ERROR: --actor-model must be qwen3-4b|qwen3-8b (got ${TAU2_ACTOR_MODEL})" >&2
+    exit 2
+    ;;
+esac
+MIN_FREE_GIB="${MIN_FREE_GIB_EXPLICIT:-${DEFAULT_MIN_FREE_GIB}}"
+
 case "${DOMAIN}" in
   retail)
     AREAL_PACK="/root/phai-data/lgx/datasets/tau2-packs/areal-retail-563"
-    WARMUP_DIR="warmup-vapo-3user-retail-s${WARMUP_STEPS}"
-    TARGET_DIR="retail-vapo-3user-w${WARMUP_STEPS}"
+    WARMUP_DIR="warmup-vapo-3user-retail-s${WARMUP_STEPS}${MODEL_TAG}"
+    TARGET_DIR="retail-vapo-3user-w${WARMUP_STEPS}${MODEL_TAG}"
     MAIN_EPOCHS="24"
     STEPS_PER_EPOCH=5
     WARMUP_BIAS_INIT="0.39"
-    DEFAULT_JOB_BASE="lgx-retail-vapo-3u-w${WARMUP_STEPS}-6g"
+    DEFAULT_JOB_BASE="lgx-retail-vapo-3u-w${WARMUP_STEPS}${MODEL_TAG}-6g"
     ;;
   mixed)
     AREAL_PACK="/root/phai-data/lgx/datasets/tau2-packs/areal-all-1982"
-    WARMUP_DIR="mixed-warmup-vapo-3user-s${WARMUP_STEPS}"
-    TARGET_DIR="mixed-vapo-3user-w${WARMUP_STEPS}"
+    WARMUP_DIR="mixed-warmup-vapo-3user-s${WARMUP_STEPS}${MODEL_TAG}"
+    TARGET_DIR="mixed-vapo-3user-w${WARMUP_STEPS}${MODEL_TAG}"
     MAIN_EPOCHS="8"
     STEPS_PER_EPOCH=15
     WARMUP_BIAS_INIT="0.35"
-    DEFAULT_JOB_BASE="lgx-mixed-vapo-3u-w${WARMUP_STEPS}-6g"
+    DEFAULT_JOB_BASE="lgx-mixed-vapo-3u-w${WARMUP_STEPS}${MODEL_TAG}-6g"
     ;;
   *)
     echo "ERROR: --domain must be retail|mixed (got ${DOMAIN})" >&2
@@ -194,16 +215,16 @@ JOB_NAME="${JOB_NAME:-${DEFAULT_JOB_NAME}}"
 # 3-core/6GiB shared AiLab dev host stays pure-Bash <0.2s; `POD_CMD` always executes
 # Stage-A and Stage-B `--check-config` on the 64-CPU 6-GPU worker at pod startup).
 if [[ "${CHECK_CONFIG_ON_SUBMIT:-0}" == "1" ]]; then
-  WARMUP_STEPS="${WARMUP_STEPS}" WARMUP_SEED="${WARMUP_SEED}" MAIN_SEED="${MAIN_SEED}" \
+  TAU2_ACTOR_MODEL="${TAU2_ACTOR_MODEL}" WARMUP_STEPS="${WARMUP_STEPS}" WARMUP_SEED="${WARMUP_SEED}" MAIN_SEED="${MAIN_SEED}" \
   TAU2_CHECKPOINT_EVERY="${CHECKPOINT_EVERY}" TAU2_AREAL_PACK="${AREAL_PACK}" \
     bash "${REPO_ROOT}/scripts/tau2/run_tau2_vapo.sh" warmup_3user "${DOMAIN}" formal --check-config >/dev/null
-  WARMUP_STEPS="${WARMUP_STEPS}" WARMUP_SEED="${WARMUP_SEED}" MAIN_SEED="${MAIN_SEED}" \
+  TAU2_ACTOR_MODEL="${TAU2_ACTOR_MODEL}" WARMUP_STEPS="${WARMUP_STEPS}" WARMUP_SEED="${WARMUP_SEED}" MAIN_SEED="${MAIN_SEED}" \
   TAU2_CHECKPOINT_EVERY="${CHECKPOINT_EVERY}" TAU2_AREAL_PACK="${AREAL_PACK}" \
     bash "${REPO_ROOT}/scripts/tau2/run_tau2_vapo.sh" 3user_ensemble "${DOMAIN}" formal --check-config >/dev/null
 fi
 
 echo "=== [τ²-Bench VAPO 6-GPU Plan] ==="
-echo "  domain / arm    : ${DOMAIN} / ${CANON_ARM} (3 Seen Qwen users stratified)"
+echo "  domain / arm    : ${DOMAIN} / ${CANON_ARM} (actor_model=${TAU2_ACTOR_MODEL}, 3 Seen Qwen users stratified)"
 echo "  stage_a_warmup  : ${WARMUP_DIR} (steps=${WARMUP_STEPS}, warmup_seed=${WARMUP_SEED}, bias_init=${WARMUP_BIAS_INIT}, blind critic)"
 echo "  stage_b_vapo    : ${TARGET_DIR} (epochs=${MAIN_EPOCHS}, steps=${TOTAL_MAIN_STEPS}, main_seed=${MAIN_SEED}, ckpt_every=${CHECKPOINT_EVERY})"
 echo "  phase_2_seen3   : enabled=${POST_TRAIN_EVAL} (judge_mode=${JUDGE_MODE}, url=${JUDGE_URL}) -> prune best+latest"
@@ -245,6 +266,7 @@ export SAO_ARTIFACT_ROOT="\$D/_artifacts/sao"
 export HF_HUB_CACHE="\$D/_artifacts/sao/env/hf/hub"
 export TAU2_DATA_DIR="\$D/datasets/tau2-data-fixed-v3/data"
 export TAU2_USER_ENV_FILE="\$D/home/.config/local-user-gateway.env"
+export TAU2_ACTOR_MODEL="${TAU2_ACTOR_MODEL}"
 export TAU2_CHECKPOINT_EVERY="${CHECKPOINT_EVERY}"
 export TAU2_CHECKPOINT_KEEP=99
 export TAU2_CRITIC_CHECKPOINT_KEEP=1

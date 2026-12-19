@@ -22,7 +22,7 @@ REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 usage() {
   cat <<'EOF'
 Usage:
-  run_tau2_vapo.sh <warmup_3user|3user_ensemble> [retail|mixed] [formal|smoke] [--check-config] [overrides...]
+  run_tau2_vapo.sh <warmup_3user|3user_ensemble> [retail|mixed] [formal|smoke] [--actor-model qwen3-4b|qwen3-8b] [--check-config] [overrides...]
 
 Presets:
   warmup_3user     Stage A: 30-step pure blind-Critic Value-Pretraining on 3 Qwen users (WARMUP_SEED=10042)
@@ -34,6 +34,7 @@ Required env for formal/smoke training (not required for --check-config unless p
   SAO_ARTIFACT_ROOT, HF_HUB_CACHE, TAU2_DATA_DIR, TAU2_USER_ENV_FILE
 
 Optional env:
+  TAU2_ACTOR_MODEL         qwen3-4b (default) | qwen3-8b
   WARMUP_STEPS             [default: 30]
   WARMUP_SEED              [default: 10042] (must != MAIN_SEED)
   MAIN_SEED                [default: 42]
@@ -88,12 +89,52 @@ if [[ $# -gt 0 ]]; then
 fi
 
 IS_CHECK_CONFIG=0
-for arg in "$@"; do
-  if [[ "${arg}" == "--check-config" ]]; then
-    IS_CHECK_CONFIG=1
-  fi
+TAU2_ACTOR_MODEL="${TAU2_ACTOR_MODEL:-qwen3-4b}"
+PASSTHROUGH=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --actor-model)
+      if [[ -z "${2:-}" ]]; then
+        echo "ERROR: --actor-model requires qwen3-4b|qwen3-8b" >&2
+        exit 2
+      fi
+      TAU2_ACTOR_MODEL="$2"
+      shift 2
+      ;;
+    --check-config)
+      IS_CHECK_CONFIG=1
+      PASSTHROUGH+=("$1")
+      shift
+      ;;
+    *)
+      PASSTHROUGH+=("$1")
+      shift
+      ;;
+  esac
 done
-PASSTHROUGH=("$@")
+
+MODEL_TAG=""
+MODEL_OVRS=()
+case "${TAU2_ACTOR_MODEL}" in
+  qwen3-4b|4b)
+    TAU2_ACTOR_MODEL="qwen3-4b"
+    DEFAULT_ACTOR_PATH="Qwen/Qwen3-4B-Instruct-2507@cdbee75f17c01a7cc42f958dc650907174af0554"
+    ;;
+  qwen3-8b|8b)
+    TAU2_ACTOR_MODEL="qwen3-8b"
+    MODEL_TAG="-qwen3-8b"
+    DEFAULT_ACTOR_PATH="Qwen/Qwen3-8B@b968826d9c46dd6066d109eabc6255188de91218"
+    MODEL_OVRS=(
+      "enable_offload=true"
+      "critic.offload=true"
+      "stats_logger.wandb.tags=[tau2,vapo,qwen3-8b,multi-user-vapo]"
+    )
+    ;;
+  *)
+    echo "ERROR: TAU2_ACTOR_MODEL / --actor-model must be qwen3-4b|qwen3-8b (got ${TAU2_ACTOR_MODEL})" >&2
+    exit 2
+    ;;
+esac
 
 WARMUP_STEPS="${WARMUP_STEPS:-30}"
 WARMUP_SEED="${WARMUP_SEED:-10042}"
@@ -106,8 +147,8 @@ fi
 case "${DOMAIN}" in
   retail)
     DEFAULT_PACK="/root/phai-data/lgx/datasets/tau2-packs/areal-retail-563"
-    DEFAULT_WARMUP_ARM="warmup-vapo-3user-retail-s${WARMUP_STEPS}"
-    DEFAULT_MAIN_ARM="retail-vapo-3user-w${WARMUP_STEPS}"
+    DEFAULT_WARMUP_ARM="warmup-vapo-3user-retail-s${WARMUP_STEPS}${MODEL_TAG}"
+    DEFAULT_MAIN_ARM="retail-vapo-3user-w${WARMUP_STEPS}${MODEL_TAG}"
     TRAIN_DOMAINS_OVR="domains=[retail]"
     EVAL_DOMAINS_OVR="eval_domains=[airline,retail]"
     ECONFIG_DOMAIN_OVR="econfig.domain=mixed"
@@ -117,8 +158,8 @@ case "${DOMAIN}" in
     ;;
   mixed)
     DEFAULT_PACK="/root/phai-data/lgx/datasets/tau2-packs/areal-all-1982"
-    DEFAULT_WARMUP_ARM="mixed-warmup-vapo-3user-s${WARMUP_STEPS}"
-    DEFAULT_MAIN_ARM="mixed-vapo-3user-w${WARMUP_STEPS}"
+    DEFAULT_WARMUP_ARM="mixed-warmup-vapo-3user-s${WARMUP_STEPS}${MODEL_TAG}"
+    DEFAULT_MAIN_ARM="mixed-vapo-3user-w${WARMUP_STEPS}${MODEL_TAG}"
     TRAIN_DOMAINS_OVR="domains=[airline,retail]"
     EVAL_DOMAINS_OVR="eval_domains=[airline,retail]"
     ECONFIG_DOMAIN_OVR="econfig.domain=mixed"
@@ -248,7 +289,7 @@ export TAU2_TRIAL_NAME="${ARM}"
 export TAU2_USER_KEY_NAME="${TAU2_USER_KEY_NAME:-TAU2_LOCAL_USER_API_KEY}"
 export CUDA_VISIBLE_DEVICES="${TAU2_TRAIN_GPUS:-2,3,4,5}"
 export AREAL_PORT_RANGE="${AREAL_PORT_RANGE:-10000:29999}"
-export TAU2_ACTOR_PATH="${TAU2_ACTOR_PATH:-Qwen/Qwen3-4B-Instruct-2507@cdbee75f17c01a7cc42f958dc650907174af0554}"
+export TAU2_ACTOR_PATH="${TAU2_ACTOR_PATH:-${DEFAULT_ACTOR_PATH}}"
 export PYTHONPATH="${REPO_ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
 export LITELLM_LOCAL_MODEL_COST_MAP=True
 
@@ -275,6 +316,7 @@ CMD=(
   "${ECONFIG_DOMAIN_OVR}"
   "${PRESET_OVRS[@]}"
   "${MODE_OVRS[@]}"
+  "${MODEL_OVRS[@]}"
   "${PASSTHROUGH[@]}"
 )
 

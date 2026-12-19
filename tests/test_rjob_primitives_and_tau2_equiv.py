@@ -1270,3 +1270,82 @@ def test_tau2_vapo_contract_argv_replay_and_seed_isolation(
     assert "num_critic_only_steps=0" in stage_b_argv
     assert f"critic.path={fake_warm_critic}" in stage_b_argv
     assert "saver.freq_steps=20" in stage_b_argv
+
+    # Qwen3-8B τ² VAPO contract, full load_expr_config check, and 6-GPU RJob dry-run:
+    argv_dump_8b = tmp_path / "vapo_argv_8b.jsonl"
+    fake_warm_critic_8b = (
+        art_root
+        / "user-aware-ppo"
+        / "warmup-vapo-3user-retail-s30-qwen3-8b"
+        / "checkpoints/root/tau2-multi-user-ppo/w/critic/epoch5epochstep4globalstep29"
+    )
+    fake_warm_critic_8b.mkdir(parents=True)
+    for preset in ("warmup_3user", "3user_ensemble"):
+        subprocess.run(
+            [
+                "bash",
+                str(REPO_ROOT / "scripts/tau2/run_tau2_vapo.sh"),
+                preset,
+                "retail",
+                "formal",
+                "--actor-model",
+                "qwen3-8b",
+                "--check-config",
+            ],
+            cwd=REPO_ROOT,
+            env={
+                **os.environ,
+                "AREAL_PYTHON": str(printer),
+                "ARGV_DUMP": str(argv_dump_8b),
+                "TAU2_PPO_ARTIFACT_ROOT": str(art_root),
+                "TAU2_AREAL_PACK": str(fake_pack),
+            },
+            check=True,
+        )
+    calls_8b = [
+        json.loads(ln) for ln in argv_dump_8b.read_text(encoding="utf-8").splitlines()
+    ]
+    assert len(calls_8b) == 2
+    stage_a_8b, stage_b_8b = calls_8b
+    assert "trial_name=warmup-vapo-3user-retail-s30-qwen3-8b" in stage_a_8b
+    assert "trial_name=retail-vapo-3user-w30-qwen3-8b" in stage_b_8b
+    assert "enable_offload=true" in stage_b_8b
+    assert "critic.offload=true" in stage_b_8b
+    assert f"critic.path={fake_warm_critic_8b}" in stage_b_8b
+
+    monkeypatch.setenv("TAU2_ACTOR_PATH", train.PINNED_TAU2_ACTOR_MODEL_8B)
+    monkeypatch.setenv("TAU2_TRIAL_NAME", "retail-vapo-3user-w30-qwen3-8b")
+    monkeypatch.setenv("TAU2_RUN_ROOT", str(tmp_path / "run-8b"))
+    resolved_8b, _ = load_expr_config(
+        [x for x in stage_b_8b[1:] if x != "--check-config"],
+        Tau2PPOConfig,
+    )
+    assert resolved_8b.actor.path == train.PINNED_TAU2_ACTOR_MODEL_8B
+    assert resolved_8b.enable_offload is True
+    assert resolved_8b.critic.offload is True
+    assert resolved_8b.actor.scheduling_spec[0].env_vars == {}
+    assert train.validate_tau2_recipe(resolved_8b) == ("retail",)
+
+    bad_8b = copy.deepcopy(resolved_8b)
+    bad_8b.actor.path = "Qwen/Qwen3-8B@wrong-revision"
+    with pytest.raises(ValueError, match="Qwen3-8B"):
+        train.validate_tau2_recipe(bad_8b)
+
+    pod_8b = capture_pod_cmd(
+        tmp_path,
+        "scripts/tau2/submit_tau2_vapo_6gpu_rjob.sh",
+        "--domain",
+        "retail",
+        "--actor-model",
+        "qwen3-8b",
+        "--node-tag",
+        "0111",
+        "--priority",
+        "2",
+        "--dry-run",
+    )
+    assert 'export TAU2_ACTOR_MODEL="qwen3-8b"' in pod_8b
+    assert 'wait_for_gpfs_headroom "130"' in pod_8b
+    assert 'WARMUP_ROOT="$STUDY_ROOT/warmup-vapo-3user-retail-s30-qwen3-8b"' in pod_8b
+    assert 'RUN_ROOT="$STUDY_ROOT/retail-vapo-3user-w30-qwen3-8b"' in pod_8b
+    subprocess.run(["bash", "-n"], input=pod_8b, text=True, check=True)
