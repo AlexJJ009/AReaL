@@ -127,6 +127,8 @@ case "${TAU2_ACTOR_MODEL}" in
     MODEL_OVRS=(
       "enable_offload=true"
       "critic.offload=true"
+      "actor.per_episode_microbatching=true"
+      "critic.per_episode_microbatching=true"
       "stats_logger.wandb.tags=[tau2,vapo,qwen3-8b,multi-user-vapo]"
     )
     ;;

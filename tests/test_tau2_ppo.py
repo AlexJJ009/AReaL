@@ -855,3 +855,5 @@ def test_tau2_vapo_standalone_contract_seed_isolation_and_6gpu_rjob_dryrun(
     assert "trial_name=warmup-vapo-3user-retail-s30-qwen3-8b" in captured_8b["argv"]
     assert "enable_offload=true" in captured_8b["argv"]
     assert "critic.offload=true" in captured_8b["argv"]
+    assert "actor.per_episode_microbatching=true" in captured_8b["argv"]
+    assert "critic.per_episode_microbatching=true" in captured_8b["argv"]

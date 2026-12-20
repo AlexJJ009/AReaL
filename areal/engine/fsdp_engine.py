@@ -1025,6 +1025,7 @@ class FSDPEngine(TrainEngine):
                 with trace_scope("fsdp_engine.forward"):
                     outputs = self.model(**inputs)
                 logits = self._extract_model_forward_output(outputs).squeeze(0)
+                del outputs
                 if self._scalar_value_artifact and logits.shape[-1] != 1:
                     raise ValueError(
                         "Sealed value model must output one scalar per token"
@@ -1033,13 +1034,17 @@ class FSDPEngine(TrainEngine):
                 # Release tree attention metadata after forward pass
                 for key in tree_attn_keys:
                     del inputs[key]
+                del inputs
 
                 ctx_dict = ctx.to_dict()
+                del ctx
                 loss = process_output_fn(logits, ctx_dict)
+                del logits, ctx_dict
 
                 if not forward_only and loss is not None:
                     with trace_scope("fsdp_engine.backward"):
                         loss.backward()
+                del loss
 
     def _extract_model_forward_output(self, outputs: Any) -> torch.Tensor:
         logits = outputs.logits
@@ -1059,6 +1064,8 @@ class FSDPEngine(TrainEngine):
     ) -> dict[str, float]:
         self._ensure_ready()
         self.optimizer_zero_grad()
+        if is_tms_enabled():
+            current_platform.empty_cache()
         from areal.trainer.ppo.dis import DirectDISLoss
 
         direct_dis = isinstance(loss_fn, DirectDISLoss)

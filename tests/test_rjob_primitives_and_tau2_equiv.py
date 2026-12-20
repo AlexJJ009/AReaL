@@ -1311,6 +1311,10 @@ def test_tau2_vapo_contract_argv_replay_and_seed_isolation(
     assert "trial_name=retail-vapo-3user-w30-qwen3-8b" in stage_b_8b
     assert "enable_offload=true" in stage_b_8b
     assert "critic.offload=true" in stage_b_8b
+    assert "actor.per_episode_microbatching=true" in stage_a_8b
+    assert "critic.per_episode_microbatching=true" in stage_a_8b
+    assert "actor.per_episode_microbatching=true" in stage_b_8b
+    assert "critic.per_episode_microbatching=true" in stage_b_8b
     assert f"critic.path={fake_warm_critic_8b}" in stage_b_8b
 
     monkeypatch.setenv("TAU2_ACTOR_PATH", train.PINNED_TAU2_ACTOR_MODEL_8B)
@@ -1323,6 +1327,8 @@ def test_tau2_vapo_contract_argv_replay_and_seed_isolation(
     assert resolved_8b.actor.path == train.PINNED_TAU2_ACTOR_MODEL_8B
     assert resolved_8b.enable_offload is True
     assert resolved_8b.critic.offload is True
+    assert resolved_8b.actor.per_episode_microbatching is True
+    assert resolved_8b.critic.per_episode_microbatching is True
     assert resolved_8b.actor.scheduling_spec[0].env_vars == {}
     assert train.validate_tau2_recipe(resolved_8b) == ("retail",)
 
@@ -1349,3 +1355,100 @@ def test_tau2_vapo_contract_argv_replay_and_seed_isolation(
     assert 'WARMUP_ROOT="$STUDY_ROOT/warmup-vapo-3user-retail-s30-qwen3-8b"' in pod_8b
     assert 'RUN_ROOT="$STUDY_ROOT/retail-vapo-3user-w30-qwen3-8b"' in pod_8b
     subprocess.run(["bash", "-n"], input=pod_8b, text=True, check=True)
+
+
+def test_fsdp_forward_backward_batch_releases_logits_before_backward():
+    """`forward_backward_batch` must drop Python refs to `outputs`/`logits` before `backward()`.
+
+    Holding `outputs` and `logits` (`[32768, 151936]` = ~10 GiB on Qwen3-8B) as frame
+    locals pins the previous microbatch's full-vocab logits buffer throughout 36-layer
+    backward recomputation and into the next microbatch's forward pass (`~20 GiB` overlap).
+    """
+    import weakref
+    from types import SimpleNamespace
+
+    import torch
+
+    from areal.engine.fsdp_engine import FSDPEngine
+    from areal.utils.data import MicroBatchList
+
+    observed_in_backward: list[tuple[bool, bool]] = []
+    weak_refs: dict[str, weakref.ReferenceType] = {}
+
+    class _NoSaveLossFn(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, logits: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+            ctx.save_for_backward(weight)
+            ctx.logits_shape = logits.shape
+            ctx.logits_dtype = logits.dtype
+            return (logits.detach().sum() + 1.0) * weight.sum()
+
+        @staticmethod
+        def backward(ctx, grad_out: torch.Tensor):
+            (weight,) = ctx.saved_tensors
+            outputs_dead = weak_refs["outputs"]() is None
+            logits_dead = weak_refs["logits"]() is None
+            observed_in_backward.append((outputs_dead, logits_dead))
+            return (
+                torch.zeros(ctx.logits_shape, dtype=ctx.logits_dtype),
+                torch.ones_like(weight) * grad_out,
+            )
+
+    class _DummyOutput:
+        def __init__(self, logits: torch.Tensor):
+            self.logits = logits
+
+    class _DummyModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.ones(4, dtype=torch.float32))
+
+        def forward(self, **inputs):
+            seq_len = inputs["input_ids"].shape[-1]
+            logits = self.weight.sum() * torch.ones(
+                (1, seq_len, 8), dtype=torch.float32
+            )
+            out = _DummyOutput(logits)
+            weak_refs["outputs"] = weakref.ref(out)
+            weak_refs["logits"] = weakref.ref(logits)
+            return out
+
+    dummy_model = _DummyModel()
+    fake_engine = SimpleNamespace(
+        model=dummy_model,
+        enable_tree_training=False,
+        _scalar_value_artifact=False,
+        device=torch.device("cpu"),
+        parallel_helper=SimpleNamespace(sp_size=1),
+        get_version=lambda: 0,
+    )
+    fake_engine._prepare_mb_inputs = FSDPEngine._prepare_mb_inputs.__get__(
+        fake_engine, FSDPEngine
+    )
+    fake_engine._extract_model_forward_output = (
+        FSDPEngine._extract_model_forward_output.__get__(fake_engine, FSDPEngine)
+    )
+    fake_engine.model_config = SimpleNamespace(model_type="qwen3")
+    fake_engine.config = SimpleNamespace(is_critic=False, use_lora=False)
+
+    mbs = [
+        {"input_ids": torch.ones((1, 6), dtype=torch.long)},
+        {"input_ids": torch.ones((1, 8), dtype=torch.long)},
+    ]
+    mb_list = MicroBatchList(
+        data=mbs[0],
+        mb_spec=SimpleNamespace(),
+        mbs=mbs,
+        group_lens=[6, 8],
+        padded_mbs=mbs,
+        padding_lengths=[0, 0],
+        padded_to_lengths=[6, 8],
+    )
+
+    def _process_output(logits: torch.Tensor, _ctx_dict: dict) -> torch.Tensor:
+        return _NoSaveLossFn.apply(logits, dummy_model.weight)
+
+    FSDPEngine.forward_backward_batch(
+        fake_engine, mb_list, _process_output, forward_only=False
+    )
+    assert observed_in_backward == [(True, True), (True, True)]
