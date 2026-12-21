@@ -39,7 +39,11 @@ Options:
   --gpus <4|6>                   Total GPUs for training + post-train Seen-3/Unseen-4 eval [default: 6]
   --arm <3user_ensemble>         VAPO arm [default: 3user_ensemble]
   --actor-model <name>           Actor backbone: qwen3-4b (default) | qwen3-8b
-  --warmup-steps <int>           Stage-A blind Value-Pretraining steps [default: 30]
+  --critic-input <blind|memory>  Stage-A & Stage-B critic input [default: blind]
+  --no-adv-center                Keep uncentered batch-std advantage A/sigma [Stage B]
+  --loss-agg <mode>              Stage-B loss agg: none (default) | batch_turn_sqrt | turn_sqrt | turn_mean | user_bal
+  --turn-min-tokens <int>        Actor-turn token floor for turn-level loss agg [default: 64]
+  --warmup-steps <int>           Stage-A Value-Pretraining steps [default: 30]
   --warmup-seed <int>            Stage-A randomized shuffle seed [default: 10042] (must != --seed)
   --seed <int>                   Stage-B main RL task seed [default: 42]
   --checkpoint-every <int>       Checkpoint save cadence in steps [default: 10]
@@ -47,7 +51,8 @@ Options:
   --min-free-gib <auto|int>      GPFS free-space precheck gate in GiB [default: auto -> 130 (4B) / 230 (8B)]
   --post-train-eval <0|1>        Run Phase 2 Seen-3 curve eval + prune [default: 1]
   --unseen-eval <0|1>            Run Phase 3 Unseen-4 eval on best+latest [default: 1]
-  --run-nb <0|1>                 Also run AgentNoiseBench ms200 in Phase 3 [default: 0]
+  --run-nb <0|1>                 Also run AgentNoiseBench ms200 in Phase 3 [default: 1]
+  --nb-domains <domains>         AgentNoiseBench domains CSV (`retail` or `airline,retail`) [default: retail]
   --judge-mode <mode>            external | local-fp8 | local-8b [default: external]
   --judge-url <url>              External Judge base URL [default: http://100.96.66.174:23010/v1]
   --priority <int>               Volcano RJob priority [default: 2]
@@ -64,6 +69,10 @@ DOMAIN="${DOMAIN:-retail}"
 NUM_GPUS="${NUM_GPUS:-6}"
 TARGET_ARM="3user_ensemble"
 TAU2_ACTOR_MODEL="${TAU2_ACTOR_MODEL:-qwen3-4b}"
+TAU2_VAPO_CRITIC_INPUT="${TAU2_VAPO_CRITIC_INPUT:-blind}"
+TAU2_VAPO_NO_CENTER="${TAU2_VAPO_NO_CENTER:-0}"
+TAU2_VAPO_LOSS_AGG="${TAU2_VAPO_LOSS_AGG:-none}"
+TAU2_VAPO_TURN_MIN_TOKENS="${TAU2_VAPO_TURN_MIN_TOKENS:-64}"
 WARMUP_STEPS="${WARMUP_STEPS:-30}"
 WARMUP_SEED="${WARMUP_SEED:-10042}"
 MAIN_SEED="${MAIN_SEED:-42}"
@@ -72,7 +81,8 @@ BEST_METRIC_ARG="${BEST_METRIC_ARG:-auto}"
 POST_TRAIN_EVAL="${POST_TRAIN_EVAL:-1}"
 UNSEEN_EVAL="${UNSEEN_EVAL:-1}"
 POST_EVAL_ARCHIVE_MODE="${POST_EVAL_ARCHIVE_MODE:-move}"
-RUN_NB="${RUN_NB:-0}"
+RUN_NB="${RUN_NB:-1}"
+NB_DOMAINS="${NB_DOMAINS:-retail}"
 JUDGE_MODE="${JUDGE_MODE:-external}"
 JUDGE_URL="${JUDGE_URL:-http://100.96.66.174:23010/v1}"
 JUDGE_MODEL="${JUDGE_MODEL:-}"
@@ -98,6 +108,10 @@ while [[ $# -gt 0 ]]; do
     --gpus) NUM_GPUS="$2"; shift 2 ;;
     --arm) TARGET_ARM="$2"; shift 2 ;;
     --actor-model) TAU2_ACTOR_MODEL="$2"; shift 2 ;;
+    --critic-input) TAU2_VAPO_CRITIC_INPUT="$2"; shift 2 ;;
+    --no-adv-center) TAU2_VAPO_NO_CENTER=1; shift ;;
+    --loss-agg) TAU2_VAPO_LOSS_AGG="$2"; shift 2 ;;
+    --turn-min-tokens) TAU2_VAPO_TURN_MIN_TOKENS="$2"; shift 2 ;;
     --warmup-steps) WARMUP_STEPS="$2"; shift 2 ;;
     --warmup-seed) WARMUP_SEED="$2"; shift 2 ;;
     --seed) MAIN_SEED="$2"; shift 2 ;;
@@ -107,6 +121,7 @@ while [[ $# -gt 0 ]]; do
     --post-train-eval) POST_TRAIN_EVAL="$2"; shift 2 ;;
     --unseen-eval) UNSEEN_EVAL="$2"; shift 2 ;;
     --run-nb) RUN_NB="$2"; shift 2 ;;
+    --nb-domains) NB_DOMAINS="$2"; shift 2 ;;
     --judge-mode) JUDGE_MODE="$2"; shift 2 ;;
     --judge-url) JUDGE_URL="$2"; shift 2 ;;
     --judge-model) JUDGE_MODEL="$2"; shift 2 ;;
@@ -178,25 +193,73 @@ else
   exit 2
 fi
 
+CRITIC_TAG=""
+JOB_CRITIC_TAG=""
+case "${TAU2_VAPO_CRITIC_INPUT}" in
+  blind) ;;
+  memory)
+    CRITIC_TAG="-memory"
+    JOB_CRITIC_TAG="-mem"
+    ;;
+  *)
+    echo "ERROR: --critic-input must be blind|memory (got ${TAU2_VAPO_CRITIC_INPUT})" >&2
+    exit 2
+    ;;
+esac
+
+NO_CENTER_TAG=""
+case "${TAU2_VAPO_NO_CENTER}" in
+  0|false|False) TAU2_VAPO_NO_CENTER=0 ;;
+  1|true|True) TAU2_VAPO_NO_CENTER=1; NO_CENTER_TAG="-nocenter" ;;
+  *) echo "ERROR: --no-adv-center must be boolean" >&2; exit 2 ;;
+esac
+
+if ! [[ "${TAU2_VAPO_TURN_MIN_TOKENS}" =~ ^[0-9]+$ ]]; then
+  echo "ERROR: --turn-min-tokens must be a non-negative integer (got ${TAU2_VAPO_TURN_MIN_TOKENS})" >&2
+  exit 2
+fi
+LOSS_AGG_TAG=""
+case "${TAU2_VAPO_LOSS_AGG}" in
+  none) ;;
+  batch_turn_sqrt) LOSS_AGG_TAG="-btsqrt${TAU2_VAPO_TURN_MIN_TOKENS}" ;;
+  turn_sqrt) LOSS_AGG_TAG="-tsqrt${TAU2_VAPO_TURN_MIN_TOKENS}" ;;
+  turn_mean) LOSS_AGG_TAG="-tmean${TAU2_VAPO_TURN_MIN_TOKENS}" ;;
+  user_bal) LOSS_AGG_TAG="-ubal" ;;
+  *)
+    echo "ERROR: --loss-agg must be none|batch_turn_sqrt|turn_sqrt|turn_mean|user_bal (got ${TAU2_VAPO_LOSS_AGG})" >&2
+    exit 2
+    ;;
+esac
+MAIN_TAG="${NO_CENTER_TAG}${LOSS_AGG_TAG}"
+
+VAPO_WARMUP_FLAGS=(--critic-input "${TAU2_VAPO_CRITIC_INPUT}")
+VAPO_MAIN_FLAGS=(--critic-input "${TAU2_VAPO_CRITIC_INPUT}")
+if [[ "${TAU2_VAPO_NO_CENTER}" -eq 1 ]]; then
+  VAPO_MAIN_FLAGS+=(--no-adv-center)
+fi
+if [[ "${TAU2_VAPO_LOSS_AGG}" != "none" ]]; then
+  VAPO_MAIN_FLAGS+=(--loss-agg "${TAU2_VAPO_LOSS_AGG}" --turn-min-tokens "${TAU2_VAPO_TURN_MIN_TOKENS}")
+fi
+
 case "${DOMAIN}" in
   retail)
     AREAL_PACK="/root/phai-data/lgx/datasets/tau2-packs/areal-retail-563"
-    WARMUP_DIR="warmup-vapo-3user-retail-s${WARMUP_STEPS}${MODEL_TAG}"
-    TARGET_DIR="retail-vapo-3user-w${WARMUP_STEPS}${MODEL_TAG}"
+    WARMUP_DIR="warmup-vapo-3user${CRITIC_TAG}-retail-s${WARMUP_STEPS}${MODEL_TAG}"
+    TARGET_DIR="retail-vapo-3user${CRITIC_TAG}-w${WARMUP_STEPS}${MODEL_TAG}${MAIN_TAG}"
     MAIN_EPOCHS="24"
     STEPS_PER_EPOCH=5
     WARMUP_BIAS_INIT="0.39"
-    DEFAULT_JOB_BASE="lgx-retail-vapo-3u-w${WARMUP_STEPS}${MODEL_TAG}-${NUM_GPUS}g"
+    DEFAULT_JOB_BASE="lgx-retail-vapo-3u${JOB_CRITIC_TAG}-w${WARMUP_STEPS}${MODEL_TAG}${MAIN_TAG}-${NUM_GPUS}g"
     DEFAULT_BEST_METRIC="retail"
     ;;
   mixed)
     AREAL_PACK="/root/phai-data/lgx/datasets/tau2-packs/areal-all-1982"
-    WARMUP_DIR="mixed-warmup-vapo-3user-s${WARMUP_STEPS}${MODEL_TAG}"
-    TARGET_DIR="mixed-vapo-3user-w${WARMUP_STEPS}${MODEL_TAG}"
+    WARMUP_DIR="mixed-warmup-vapo-3user${CRITIC_TAG}-s${WARMUP_STEPS}${MODEL_TAG}"
+    TARGET_DIR="mixed-vapo-3user${CRITIC_TAG}-w${WARMUP_STEPS}${MODEL_TAG}${MAIN_TAG}"
     MAIN_EPOCHS="8"
     STEPS_PER_EPOCH=15
     WARMUP_BIAS_INIT="0.35"
-    DEFAULT_JOB_BASE="lgx-mixed-vapo-3u-w${WARMUP_STEPS}${MODEL_TAG}-${NUM_GPUS}g"
+    DEFAULT_JOB_BASE="lgx-mixed-vapo-3u${JOB_CRITIC_TAG}-w${WARMUP_STEPS}${MODEL_TAG}${MAIN_TAG}-${NUM_GPUS}g"
     DEFAULT_BEST_METRIC="all"
     ;;
   *)
@@ -270,18 +333,18 @@ JOB_NAME="${JOB_NAME:-${DEFAULT_JOB_NAME}}"
 if [[ "${CHECK_CONFIG_ON_SUBMIT:-0}" == "1" ]]; then
   TAU2_ACTOR_MODEL="${TAU2_ACTOR_MODEL}" WARMUP_STEPS="${WARMUP_STEPS}" WARMUP_SEED="${WARMUP_SEED}" MAIN_SEED="${MAIN_SEED}" \
   TAU2_CHECKPOINT_EVERY="${CHECKPOINT_EVERY}" TAU2_AREAL_PACK="${AREAL_PACK}" \
-    bash "${REPO_ROOT}/scripts/tau2/run_tau2_vapo.sh" warmup_3user "${DOMAIN}" formal --check-config >/dev/null
+    bash "${REPO_ROOT}/scripts/tau2/run_tau2_vapo.sh" warmup_3user "${DOMAIN}" formal "${VAPO_WARMUP_FLAGS[@]}" --check-config >/dev/null
   TAU2_ACTOR_MODEL="${TAU2_ACTOR_MODEL}" WARMUP_STEPS="${WARMUP_STEPS}" WARMUP_SEED="${WARMUP_SEED}" MAIN_SEED="${MAIN_SEED}" \
   TAU2_CHECKPOINT_EVERY="${CHECKPOINT_EVERY}" TAU2_AREAL_PACK="${AREAL_PACK}" \
-    bash "${REPO_ROOT}/scripts/tau2/run_tau2_vapo.sh" 3user_ensemble "${DOMAIN}" formal --check-config >/dev/null
+    bash "${REPO_ROOT}/scripts/tau2/run_tau2_vapo.sh" 3user_ensemble "${DOMAIN}" formal "${VAPO_MAIN_FLAGS[@]}" --check-config >/dev/null
 fi
 
-echo "=== [τ²-Bench VAPO 6-GPU Plan] ==="
+echo "=== [τ²-Bench VAPO ${NUM_GPUS}-GPU Plan] ==="
 echo "  domain / arm    : ${DOMAIN} / ${CANON_ARM} (actor_model=${TAU2_ACTOR_MODEL}, 3 Seen Qwen users stratified)"
-echo "  stage_a_warmup  : ${WARMUP_DIR} (steps=${WARMUP_STEPS}, warmup_seed=${WARMUP_SEED}, bias_init=${WARMUP_BIAS_INIT}, blind critic)"
-echo "  stage_b_vapo    : ${TARGET_DIR} (epochs=${MAIN_EPOCHS}, steps=${TOTAL_MAIN_STEPS}, main_seed=${MAIN_SEED}, ckpt_every=${CHECKPOINT_EVERY})"
+echo "  stage_a_warmup  : ${WARMUP_DIR} (steps=${WARMUP_STEPS}, warmup_seed=${WARMUP_SEED}, bias_init=${WARMUP_BIAS_INIT}, ${TAU2_VAPO_CRITIC_INPUT} critic)"
+echo "  stage_b_vapo    : ${TARGET_DIR} (epochs=${MAIN_EPOCHS}, steps=${TOTAL_MAIN_STEPS}, main_seed=${MAIN_SEED}, ckpt_every=${CHECKPOINT_EVERY}, loss_agg=${TAU2_VAPO_LOSS_AGG})"
 echo "  phase_2_seen3   : enabled=${POST_TRAIN_EVAL} (judge_mode=${JUDGE_MODE}, url=${JUDGE_URL}) -> prune best+latest"
-echo "  phase_3_unseen4 : enabled=${UNSEEN_EVAL} (run_nb=${RUN_NB}, archive_mode=${POST_EVAL_ARCHIVE_MODE})"
+echo "  phase_3_unseen4 : enabled=${UNSEEN_EVAL} (run_nb=${RUN_NB}, nb_domains=${NB_DOMAINS}, archive_mode=${POST_EVAL_ARCHIVE_MODE})"
 echo "  rjob_spec       : job=${JOB_NAME} gpu=${NUM_GPUS} priority=${PRIORITY} privileged=${PRIVILEGED} node_tag=${NODE_TAG:-<any>}"
 
 if [[ "${NUM_GPUS}" -eq 4 ]]; then
@@ -358,10 +421,12 @@ export MAIN_SEED="${MAIN_SEED}"
 export WARMUP_BIAS_INIT="${WARMUP_BIAS_INIT}"
 export WARMUP_ARM="${WARMUP_DIR}"
 export MAIN_ARM="${TARGET_DIR}"
+VAPO_WARMUP_FLAGS=(${VAPO_WARMUP_FLAGS[*]})
+VAPO_MAIN_FLAGS=(${VAPO_MAIN_FLAGS[*]})
 
 echo "=== [Precheck] Verifying Stage-A and Stage-B τ² VAPO configs inside GPU pod ==="
-bash "\$REPO/scripts/tau2/run_tau2_vapo.sh" warmup_3user "${DOMAIN}" formal --check-config >/dev/null
-bash "\$REPO/scripts/tau2/run_tau2_vapo.sh" 3user_ensemble "${DOMAIN}" formal --check-config >/dev/null
+bash "\$REPO/scripts/tau2/run_tau2_vapo.sh" warmup_3user "${DOMAIN}" formal "\${VAPO_WARMUP_FLAGS[@]}" --check-config >/dev/null
+bash "\$REPO/scripts/tau2/run_tau2_vapo.sh" 3user_ensemble "${DOMAIN}" formal "\${VAPO_MAIN_FLAGS[@]}" --check-config >/dev/null
 
 echo "=== [Phase 1/3] Booting 3 Seen Qwen user simulators for training (via \$SERVE_LOCAL_USERS_SH) ==="
 bash "\$SERVE_LOCAL_USERS_SH" start all
@@ -381,12 +446,17 @@ fi
 
 (
   flock -n 9 || { echo "ERROR: Lock held for ${TARGET_DIR}" >&2; exit 1; }
+  if ! find "\$WARMUP_ROOT/checkpoints" -type d -path "*/critic/*globalstep${WARMUP_FINAL_GLOBALSTEP}" 2>/dev/null | grep -q .; then
+    echo "=== [Warmup GDrive Check] Checking Google Drive archive for user-aware-ppo/${WARMUP_DIR} (step=${WARMUP_STEPS}) ==="
+    bash "\$REPO/scripts/ailab/ppo_gdrive_restore.sh" --restore-warmup "user-aware-ppo/${WARMUP_DIR}" --step "${WARMUP_STEPS}" || true
+  fi
   if find "\$WARMUP_ROOT/checkpoints" -type d -path "*/critic/*globalstep${WARMUP_FINAL_GLOBALSTEP}" 2>/dev/null | grep -q .; then
     echo "=== [Stage A] SKIP τ² VAPO Value-Pretraining (${WARMUP_DIR} globalstep${WARMUP_FINAL_GLOBALSTEP} already complete) ==="
   else
     wait_for_gpfs_headroom "${MIN_FREE_GIB}"
-    echo "=== [Stage A] Running ${WARMUP_STEPS}-step blind Value-Pretraining: ${WARMUP_DIR} (warmup_seed=${WARMUP_SEED}, bias_init=${WARMUP_BIAS_INIT}) ==="
+    echo "=== [Stage A] Running ${WARMUP_STEPS}-step ${TAU2_VAPO_CRITIC_INPUT} Value-Pretraining: ${WARMUP_DIR} (warmup_seed=${WARMUP_SEED}, bias_init=${WARMUP_BIAS_INIT}) ==="
     bash "\$REPO/scripts/tau2/run_tau2_vapo.sh" warmup_3user "${DOMAIN}" formal \
+      "\${VAPO_WARMUP_FLAGS[@]}" \
       \${TRAIN_JUDGE_OVRS[@]+"\${TRAIN_JUDGE_OVRS[@]}"}
   fi
 
@@ -396,6 +466,7 @@ fi
     wait_for_gpfs_headroom "${MIN_FREE_GIB}"
     echo "=== [Stage B] Running ${TOTAL_MAIN_STEPS}-step τ² VAPO + Ensemble Users: ${TARGET_DIR} (main_seed=${MAIN_SEED}, ckpt_every=${CHECKPOINT_EVERY}) ==="
     bash "\$REPO/scripts/tau2/run_tau2_vapo.sh" 3user_ensemble "${DOMAIN}" formal \
+      "\${VAPO_MAIN_FLAGS[@]}" \
       \${TRAIN_JUDGE_OVRS[@]+"\${TRAIN_JUDGE_OVRS[@]}"}
   fi
 ) 9>"\$STUDY_ROOT/.lock-${TARGET_DIR}"
@@ -454,8 +525,8 @@ echo "=== Selected best+latest checkpoints: \$SELECTED_CKPTS ==="
 
 UNSEEN_NB_ARGS=(--skip-nb)
 if [[ "${RUN_NB}" -eq 1 ]]; then
-  UNSEEN_NB_ARGS=(--nb-parallel 14 --nb-conc 16)
-  echo "=== [Phase 3a/3] Evaluating retained best+latest on Seen-3 AgentNoiseBench (ms200, ${NUM_GPUS} GPUs: \$EVAL_GPUS) ==="
+  UNSEEN_NB_ARGS=(--nb-parallel 14 --nb-conc 16 --nb-domains "${NB_DOMAINS}")
+  echo "=== [Phase 3a/3] Evaluating retained best+latest on Seen-3 AgentNoiseBench (${NB_DOMAINS}, ms200, ${NUM_GPUS} GPUs: \$EVAL_GPUS) ==="
   \$REPO/.venv/bin/python -u \$REPO/scripts/benchmark/eval/eval_unseen_crossfamily.py \
     --out-root "$SEEN_OUT" \
     --arm-run-root "\$RUN_ROOT" \
@@ -466,6 +537,7 @@ if [[ "${RUN_NB}" -eq 1 ]]; then
     --skip-tau2 \
     --nb-parallel 14 \
     --nb-conc 16 \
+    --nb-domains "${NB_DOMAINS}" \
     2>&1 | tee -a "\$RUN_ROOT/launch/post_train_seen_nb.log"
 fi
 

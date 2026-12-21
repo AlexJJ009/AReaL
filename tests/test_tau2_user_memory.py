@@ -442,6 +442,7 @@ def test_checkpoint_sweeper_best_latest_and_fallback(tmp_path):
     for idx, (name, score) in enumerate(zip(names, scores, strict=True), start=1):
         ckpt = default_dir / name
         ckpt.mkdir(parents=True)
+        (ckpt / "config.json").write_text("{}", encoding="utf-8")
         (eval_dir / f"{idx * 10}.json").write_text(
             json.dumps(
                 {
@@ -471,7 +472,9 @@ def test_checkpoint_sweeper_best_latest_and_fallback(tmp_path):
     ]
 
     # Verify fallback to newest 2 when mode=latest.
-    (default_dir / "epoch9epochstep4globalstep49").mkdir()
+    step50 = default_dir / "epoch9epochstep4globalstep49"
+    step50.mkdir()
+    (step50 / "config.json").write_text("{}", encoding="utf-8")
     bash_cmd_latest = (
         f"eval \"$(awk '/^resolve_best_checkpoint_name\\(\\)/,/^SWEEPER_PID=/' {script} "
         f"| sed '$d')\"\n"
@@ -1429,3 +1432,84 @@ def test_per_user_adv_norm_distributed_multi_dp_shard_exactness_and_all_padding_
         rtol=0.0,
         atol=0.0,
     )
+
+
+def test_batch_turn_sqrt_cancels_n_total_and_avoids_async_singleton_spike():
+    """Verify batch_turn_sqrt eliminates outer 1/K singleton spikes while preserving sqrt turn scaling."""
+    mem_batch = OnlineUserMemory(
+        ["u0", "u1", "u2"], loss_agg_mode="batch_turn_sqrt", turn_min_tokens=64
+    )
+    mem_user1k = OnlineUserMemory(
+        ["u0", "u1", "u2"], loss_agg_mode="turn_sqrt", turn_min_tokens=64
+    )
+
+    # Async tail skew: 63 trajectories of u0, 64 of u1, and 1 singleton trajectory of u2.
+    user_ids = [0] * 63 + [1] * 64 + [2]
+    turn_lengths = (
+        [[64, 256]] * 63  # u0: short turn (64) + long turn (256)
+        + [[100, 100]] * 64  # u1: two medium turns
+        + [[64]]  # u2: singleton short trajectory
+    )
+    token_counts = [sum(tls) for tls in turn_lengths]
+    rewards = [1.0] * len(user_ids)
+    residuals = [0.0] * len(user_ids)
+    is_valid = [True] * len(user_ids)
+    n_total = sum(token_counts)
+
+    c_b, tc_b, w_b, _ = mem_batch.compute_turn_weights(
+        user_ids=user_ids,
+        rewards=rewards,
+        residuals=residuals,
+        token_counts=token_counts,
+        is_valid=is_valid,
+        turn_lengths=turn_lengths,
+    )
+    c_1k, _, _, _ = mem_user1k.compute_turn_weights(
+        user_ids=user_ids,
+        rewards=rewards,
+        residuals=residuals,
+        token_counts=token_counts,
+        is_valid=is_valid,
+        turn_lengths=turn_lengths,
+    )
+
+    # 1. Exact token_mean denominator cancellation across all items & turns:
+    weighted_sum = sum(
+        lm * cw
+        for tls, tcws in zip(turn_lengths, tc_b, strict=True)
+        for lm, cw in zip(tls, tcws, strict=True)
+    )
+    assert math.isclose(weighted_sum / n_total, 1.0, rel_tol=1e-6, abs_tol=1e-6)
+    assert math.isclose(sum(w_b.values()), 1.0, rel_tol=1e-6, abs_tol=1e-6)
+
+    # 2. Exact turn-sqrt ratio inside trajectory 0: sqrt(256) / sqrt(64) = 2.0
+    assert math.isclose(tc_b[0][0] / tc_b[0][1], 2.0, rel_tol=1e-6, abs_tol=1e-6)
+
+    # 3. No async singleton explosion: 1/K amplifies u2 > 30x, batch_turn_sqrt stays < 2x
+    assert c_1k[-1] > 30.0
+    assert max(c_b) < 2.0
+
+    # 4. process_batch attaches token-aligned user_aware_weight with exact sum == active_tokens:
+    g0 = _make_group(
+        0,
+        reward=1.0,
+        values=[0.5] * 8,
+        loss_mask=[0, 1, 1, 0, 1, 1, 1, 1],
+    )
+    g1 = _make_group(
+        2,
+        reward=0.0,
+        values=[0.5] * 5,
+        loss_mask=[0, 1, 1, 0, 0],
+    )
+    mem_small = OnlineUserMemory(
+        ["u0", "u1", "u2"], loss_agg_mode="batch_turn_sqrt", turn_min_tokens=2
+    )
+    mem_small.process_batch([g0, g1])
+    active_total = 0.0
+    weighted_total = 0.0
+    for g in (g0, g1):
+        rolled = torch.roll(g["loss_mask"].float(), shifts=-1, dims=-1)
+        active_total += float(rolled.sum().item())
+        weighted_total += float((g["user_aware_weight"] * rolled).sum().item())
+    assert math.isclose(weighted_total, active_total, rel_tol=1e-5, abs_tol=1e-5)

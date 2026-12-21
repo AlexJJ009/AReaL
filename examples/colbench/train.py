@@ -287,6 +287,8 @@ def validate_colbench_recipe(config: ColBenchPPOConfig) -> None:
         if config.vapo_memory_init != "inherit":
             suffix += f"-{config.vapo_memory_init}"
         suffix += config.vapo_control_suffix
+        if config.algorithm == "vapo" and config.user_loss_agg_mode != "none":
+            suffix += config.vapo_loss_agg_tag
         single_27b = (
             not econfig.user_pool and econfig.user_llm == ColBenchEnvConfig.user_llm
         )
@@ -600,7 +602,15 @@ def validate_colbench_recipe(config: ColBenchPPOConfig) -> None:
                 or config.vapo_memory_control
                 or not (config.critic_user_memory or config.critic_user_scenario)
             )
-            and config.user_loss_agg_mode == "none"
+            and (
+                config.user_loss_agg_mode == "none"
+                or (
+                    config.vapo_memory_control
+                    and config.num_critic_only_steps == 0
+                    and config.user_loss_agg_mode
+                    in ("batch_turn_sqrt", "turn_sqrt", "turn_mean", "user_bal")
+                )
+            )
             and not actor.user_adv_norm
             and bool(config.user_memory_init_path)
             == (

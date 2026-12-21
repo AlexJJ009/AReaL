@@ -312,3 +312,77 @@ def test_adjust_serial_plan_for_8b_policy_respects_vram_bounds():
                 assert adj["policy_mem"] >= 0.28, (
                     f"1-GPU 8B {judge_mode} {u} policy_mem={adj['policy_mem']} < 0.28"
                 )
+
+
+def test_write_summary_nb_domains_retail_completeness(tmp_path, monkeypatch):
+    import json
+
+    tau2_out = tmp_path / "tau2"
+    nb_out = tmp_path / "noisebench-ms200"
+    summary_json = tmp_path / "unseen_eval_summary.json"
+    ckpts = [{"name": "retail-vapo-step120"}]
+    users = ("ministral-3-3b",)
+
+    monkeypatch.setattr(uc, "is_tau2_done", lambda *a, **kw: True)
+    done_conds: set[tuple[str, str]] = set()
+    monkeypatch.setattr(
+        uc,
+        "is_nb_done",
+        lambda _dir, _ckpt, _u, dom, cond, _tr: (dom, cond) in done_conds,
+    )
+
+    t2_cell = tau2_out / "retail-vapo-step120__ministral-3-3b"
+    t2_cell.mkdir(parents=True)
+    (t2_cell / "summary.json").write_text(
+        json.dumps(
+            {
+                "status": "complete",
+                "by_domain": {
+                    "airline": {"pass1_mean": 0.30},
+                    "retail": {"pass1_mean": 0.45},
+                },
+                "official": {"overall": {"avg_reward": 0.38}},
+            }
+        )
+    )
+    nb_cell = nb_out / "retail-vapo-step120" / "ministral-3-3b"
+    nb_cell.mkdir(parents=True)
+    for idx, (cond_name, _, _, _) in enumerate(uc.ev.NB_CONDITIONS):
+        (nb_cell / f"retail_{cond_name}.json").write_text(
+            json.dumps({"simulations": [{"reward_info": {"reward": 0.5}}]})
+        )
+        if idx < len(uc.ev.NB_CONDITIONS) - 1:
+            done_conds.add(("retail", cond_name))
+
+    # 11/12 Retail conditions done -> incomplete
+    uc.write_summary(
+        tmp_path,
+        tau2_out,
+        nb_out,
+        ckpts,
+        nb_trials=1,
+        max_steps=200,
+        user_order=users,
+        summary_json_path=summary_json,
+        nb_domains=("retail",),
+    )
+    payload_partial = json.loads(summary_json.read_text())
+    assert payload_partial["complete"] is False
+    assert payload_partial["nb_domains"] == ["retail"]
+
+    # All 12/12 Retail conditions done (0 Airline files) -> complete=True under nb_domains=("retail",)
+    done_conds.add(("retail", uc.ev.NB_CONDITIONS[-1][0]))
+    out_md = uc.write_summary(
+        tmp_path,
+        tau2_out,
+        nb_out,
+        ckpts,
+        nb_trials=1,
+        max_steps=200,
+        user_order=users,
+        summary_json_path=summary_json,
+        nb_domains=("retail",),
+    )
+    payload_done = json.loads(summary_json.read_text())
+    assert payload_done["complete"] is True
+    assert "12/12" in out_md.read_text()

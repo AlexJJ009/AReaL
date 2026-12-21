@@ -36,6 +36,7 @@ VALID_USER_LOSS_AGG_MODES = frozenset(
         "user_seq",
         "turn_mean",
         "turn_sqrt",
+        "batch_turn_sqrt",
         "user_weight",
         "user_high_sr",
         "user_dro",
@@ -43,7 +44,7 @@ VALID_USER_LOSS_AGG_MODES = frozenset(
         "both",
     }
 )
-_TURN_LEVEL_LOSS_AGG_MODES = frozenset({"turn_mean", "turn_sqrt"})
+_TURN_LEVEL_LOSS_AGG_MODES = frozenset({"turn_mean", "turn_sqrt", "batch_turn_sqrt"})
 _SUCCESS_THRESHOLD = 1.0 - 1e-6
 
 
@@ -645,6 +646,48 @@ class OnlineUserMemory:
 
         # 3. Combine into global-denominator actor multiplier c_i (or per-turn c_{i,m}).
         t_floor = max(self.turn_min_tokens, 1)
+        if self.loss_agg_mode == "batch_turn_sqrt":
+            tls_by_idx: dict[int, list[int]] = {}
+            u_factors_by_idx: dict[int, list[float]] = {}
+            d_u_by_user: dict[int, float] = {}
+            for u in present_users:
+                d_u = 0.0
+                for i in by_user[u]:
+                    tc_i = int(token_counts[i])
+                    if (
+                        turn_lengths is not None
+                        and i < len(turn_lengths)
+                        and turn_lengths[i]
+                    ):
+                        tls = [int(x) for x in turn_lengths[i] if int(x) > 0]
+                        if sum(tls) != tc_i:
+                            raise ValueError(
+                                f"sum(turn_lengths[{i}])={sum(tls)} != token_counts[{i}]={tc_i}"
+                            )
+                    else:
+                        tls = [tc_i]
+                    ufs = [1.0 / math.sqrt(float(max(lm, t_floor))) for lm in tls]
+                    tls_by_idx[i] = tls
+                    u_factors_by_idx[i] = ufs
+                    d_u += sum(
+                        eta_by_idx[i] * lm * uf for lm, uf in zip(tls, ufs, strict=True)
+                    )
+                d_u_by_user[u] = d_u
+            d_batch = sum(d_u_by_user.values())
+            if d_batch <= 0.0:
+                return c_weights, turn_c_weights, {}, etas_by_user
+            w_by_user = {u: d_u_by_user[u] / d_batch for u in present_users}
+            scale_b = n_total / d_batch
+            for u in present_users:
+                for i in by_user[u]:
+                    tls = tls_by_idx[i]
+                    tcws = [scale_b * eta_by_idx[i] * uf for uf in u_factors_by_idx[i]]
+                    turn_c_weights[i] = tcws
+                    c_weights[i] = sum(
+                        lm * cw for lm, cw in zip(tls, tcws, strict=True)
+                    ) / float(token_counts[i])
+            return c_weights, turn_c_weights, w_by_user, etas_by_user
+
         for u in present_users:
             idxs = by_user[u]
             w_u = w_by_user[u]

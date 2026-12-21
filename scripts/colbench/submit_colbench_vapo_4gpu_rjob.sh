@@ -20,7 +20,7 @@
 #          - `3user_ensemble` -> Seen-3 macro `eval/reward_mean`
 #          - `1user_27b`      -> Seen-1 `eval/qwen38-27b/pass_frac`
 #   4. Stage-2 Post-Train Unseen Eval (3-User-GPU parallel):
-#          - `3user_ensemble` -> `unseen5`
+#          - `3user_ensemble` -> `unseen4`
 #          - `1user_27b`      -> `unseen7`
 #
 # Default mode runs `--dry-run`; pass `--submit` only after user approval.
@@ -44,6 +44,8 @@ Options:
   --actor-gae-lambda 1.0        Three-user or single-27B fmt main-training ablation. Reuse a completed warmup.
   --actor-gae-alpha 1.5         Use SAO actor GAE with a completed blind three-user fmt warmup.
   --no-adv-center               Keep batch std. May pair with --actor-gae-lambda 1.0, --defer-memory or critic updates.
+  --loss-agg <mode>             Stage-B loss aggregation: none (default) | batch_turn_sqrt | turn_sqrt | turn_mean | user_bal
+  --turn-min-tokens <int>       Actor-turn token floor for turn-level loss agg [default: 64]
   --critic-updates-before-actor <K>  Run K full critic updates on the memory_scenario --no-adv-center main trial.
   --no-adv-norm                 Disable actor advantage normalization. Reuse the completed blind three-user fmt warmup.
   --warmup-critic-input <name>  Use scenario, memory_scenario or memory_scenario_shuffle with --no-adv-center.
@@ -62,6 +64,7 @@ Options:
   --priority <int>              Volcano RJob priority [default: 3]
   --node-tag <tag>              Host tag (`auto`, `0111`, `1745`, or `node/gpu-lg-cmc-h-h200-...`) [default: auto]
   --job-name <name>             Optional explicit RJob name prefix
+  --unseen-pool <pool>          Stage-2 unseen pool override (default: unseen4 for 3user, unseen7 for 1user)
   --post-unseen-eval <0|1>      Run Stage-2 unseen eval after Stage-1 prune [default: 1]
   --post-eval-archive-mode <m>  Post-eval GDrive archive mode (`move`|`copy_only`|`none`) [default: move]
   --dry-run                     Validate config + render RJob command without submitting (default)
@@ -82,6 +85,9 @@ CRITIC_UPDATES=""
 MEMORY_INIT=""
 CROSS_WARMUP_INPUT=""
 ALIGN_TAG=""
+VAPO_LOSS_AGG="${VAPO_LOSS_AGG:-none}"
+VAPO_TURN_MIN_TOKENS="${VAPO_TURN_MIN_TOKENS:-64}"
+UNSEEN_POOL_OVERRIDE="${UNSEEN_POOL_OVERRIDE:-}"
 VAPO_WARMUP_ARGS=()
 VAPO_MAIN_ARGS=()
 WARMUP_STEPS="${WARMUP_STEPS:-30}"
@@ -180,6 +186,22 @@ while [[ $# -gt 0 ]]; do
       NO_CENTER_TAG="-nocenter"
       shift
       ;;
+    --loss-agg)
+      if [[ -z "${2:-}" ]]; then
+        echo "ERROR: --loss-agg requires none|batch_turn_sqrt|turn_sqrt|turn_mean|user_bal" >&2
+        exit 2
+      fi
+      VAPO_LOSS_AGG="$2"
+      shift 2
+      ;;
+    --turn-min-tokens)
+      if ! [[ "${2:-}" =~ ^[0-9]+$ ]]; then
+        echo "ERROR: --turn-min-tokens requires a non-negative integer" >&2
+        exit 2
+      fi
+      VAPO_TURN_MIN_TOKENS="$2"
+      shift 2
+      ;;
     --actor-gae-lambda)
       if [[ "${2:-}" != 1.0 ]]; then
         echo "ERROR: --actor-gae-lambda accepts 1.0" >&2
@@ -229,6 +251,10 @@ while [[ $# -gt 0 ]]; do
       JOB_NAME="$2"
       shift 2
       ;;
+    --unseen-pool)
+      UNSEEN_POOL_OVERRIDE="$2"
+      shift 2
+      ;;
     --post-unseen-eval)
       POST_TRAIN_UNSEEN_EVAL="$2"
       shift 2
@@ -265,7 +291,7 @@ case "${TARGET_ARM}" in
     WARMUP_PRESET="warmup_3user"
     MAIN_PRESET="3user_ensemble"
     BEST_METRIC="eval/reward_mean"
-    UNSEEN_POOL="unseen5"
+    UNSEEN_POOL="unseen4"
     DEFAULT_JOB_BASE="lgx-colbench-vapo-3user-4gpu"
     ;;
   1user_27b|1user-27b|vapo_1user|vapo-1user|vapo_1user_27b)
@@ -282,6 +308,10 @@ case "${TARGET_ARM}" in
     exit 2
     ;;
 esac
+
+if [[ -n "${UNSEEN_POOL_OVERRIDE}" ]]; then
+  UNSEEN_POOL="${UNSEEN_POOL_OVERRIDE}"
+fi
 
 if ! [[ "${WARMUP_STEPS}" =~ ^(0|[1-9][0-9]*)$ ]]; then
   echo "ERROR: --warmup-steps must be a nonnegative integer (got ${WARMUP_STEPS})" >&2
@@ -422,11 +452,31 @@ elif [[ "${WARMUP_STEPS}" == 0 && ( "${VAPO_CRITIC_INPUT}" != memory_scenario ||
   echo "ERROR: zero warmup needs memory_scenario with 160 steps and --no-adv-center alone" >&2
   exit 2
 fi
+LOSS_AGG_TAG=""
+case "${VAPO_LOSS_AGG}" in
+  none) ;;
+  batch_turn_sqrt) LOSS_AGG_TAG="-btsqrt${VAPO_TURN_MIN_TOKENS}" ;;
+  turn_sqrt) LOSS_AGG_TAG="-tsqrt${VAPO_TURN_MIN_TOKENS}" ;;
+  turn_mean) LOSS_AGG_TAG="-tmean${VAPO_TURN_MIN_TOKENS}" ;;
+  user_bal) LOSS_AGG_TAG="-ubal" ;;
+  *)
+    echo "ERROR: --loss-agg must be none|batch_turn_sqrt|turn_sqrt|turn_mean|user_bal (got ${VAPO_LOSS_AGG})" >&2
+    exit 2
+    ;;
+esac
+if [[ -n "${LOSS_AGG_TAG}" ]]; then
+  if [[ "${CANON_ARM}" != 3user_ensemble || "${VAPO_CRITIC_INPUT}" != memory || -z "${NO_CENTER_TAG}" ]]; then
+    echo "ERROR: --loss-agg ${VAPO_LOSS_AGG} requires 3user_ensemble with --critic-input memory --no-adv-center" >&2
+    exit 2
+  fi
+  VAPO_MAIN_ARGS+=(--loss-agg "${VAPO_LOSS_AGG}" --turn-min-tokens "${VAPO_TURN_MIN_TOKENS}")
+fi
+
 SEED_TAG=""
 if [[ "${MAIN_SEED}" != 42 ]]; then
   SEED_TAG="-seed${MAIN_SEED}"
 fi
-JOB_SUFFIX="${NO_CENTER_TAG}${NO_NORM_TAG}${SAO_TAG}${DEFER_TAG}${CRITIC_UPDATES:+-k${CRITIC_UPDATES}}${MEMORY_INIT:+-${MEMORY_INIT}}${CROSS_TAG}${ALIGN_TAG}"
+JOB_SUFFIX="${NO_CENTER_TAG}${NO_NORM_TAG}${SAO_TAG}${DEFER_TAG}${CRITIC_UPDATES:+-k${CRITIC_UPDATES}}${MEMORY_INIT:+-${MEMORY_INIT}}${CROSS_TAG}${ALIGN_TAG}${LOSS_AGG_TAG}"
 MAIN_TAG="${SEED_TAG}${LAMBDA_TAG}${JOB_SUFFIX}"
 # Deferred memory has its own Scenario warmup, which can be created in this job.
 REUSE_ONLY=""
@@ -866,6 +916,12 @@ VAPO_MAIN_ARGS=(${VAPO_MAIN_ARGS[*]})
 
 (
   flock -n 9 || { echo "ERROR: Lock held for $TARGET_DIR" >&2; exit 1; }
+  if [[ "$WARMUP_STEPS" != 0 && -n "$WARMUP_DIR" ]]; then
+    if ! find "\$STUDY_ROOT/$WARMUP_DIR/checkpoints" -type d -path "*/critic/*globalstep${WARMUP_FINAL_GLOBALSTEP}" 2>/dev/null | grep -q .; then
+      echo "=== [Warmup GDrive Check] Checking Google Drive archive for colbench-user-aware-ppo/$WARMUP_DIR (step=${WARMUP_STEPS}) ==="
+      bash "\$REPO/scripts/ailab/ppo_gdrive_restore.sh" --restore-warmup "colbench-user-aware-ppo/$WARMUP_DIR" --step "$WARMUP_STEPS" || true
+    fi
+  fi
   echo "=== [Precheck] Verifying Stage-A and Stage-B VAPO configs inside GPU pod ==="
   if [[ -z "${REUSE_ONLY}" ]]; then
     env "\${VAPO_ENV[@]}" bash "\$REPO/scripts/colbench/run_colbench_vapo.sh" "$WARMUP_PRESET" formal --check-config "\${VAPO_WARMUP_ARGS[@]}" >/dev/null

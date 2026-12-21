@@ -17,6 +17,8 @@ from examples.colbench.async_eval import (
     evaluate_seen_users_on_dedicated_server,
 )
 from examples.colbench.config import (
+    PINNED_ACTOR_MODEL,
+    PINNED_ACTOR_MODEL_8B,
     ColBenchPPOConfig,
     resolve_empirical_critic_bias_init,
 )
@@ -2016,7 +2018,7 @@ def test_colbench_vapo_standalone_recipe_seed_isolation_and_launchers(
             assert (
                 warm["trial_name"] in plan.stdout and main["trial_name"] in plan.stdout
             )
-            assert "pool=unseen5" in plan.stdout
+            assert "pool=unseen4" in plan.stdout
         else:
             assert plan.returncode == 2 and "memory_scenario" in plan.stderr
 
@@ -2025,7 +2027,7 @@ def test_colbench_vapo_standalone_recipe_seed_isolation_and_launchers(
         (
             "3user_ensemble",
             "colbench-vapo-3user-w30-fmt",
-            "unseen5",
+            "unseen4",
             "eval/reward_mean",
         ),
         (
@@ -2269,7 +2271,7 @@ def test_colbench_vapo_actor_ablation_reuses_warmup(
         assert result["user_adv_norm"] is False
         assert "VAPO_WARMUP_ARGS=()" in dry.stdout
         assert "-nocenter-k2 gpu=4" in dry.stdout
-        assert "pool=unseen5 (enabled=1" in dry.stdout
+        assert "pool=unseen4 (enabled=1" in dry.stdout
         assert "best_metric=eval/reward_mean" in dry.stdout
         flag = "--critic-updates-before-actor"
         for invalid in ("0", "-1", "1.5", "true", ""):
@@ -2582,7 +2584,7 @@ def test_colbench_vapo_ms_controls(
     dry = submit()
     assert dry.returncode == 0, dry.stderr
     assert "node_tag=<any>" in dry.stdout and "priority=2" in dry.stdout
-    assert "unseen5 (enabled=1" in dry.stdout and "--positive-tags" not in dry.stdout
+    assert "unseen4 (enabled=1" in dry.stdout and "--positive-tags" not in dry.stdout
     assert "stage_b_vapo    : " + trial in dry.stdout
     pod = dry.stdout.split("set -euo pipefail\n", maxsplit=1)[1]
     assert f'WARMUP_STEPS="{warmup_steps}"' in pod
@@ -2723,7 +2725,7 @@ def test_colbench_vapo_memory_warmup_and_main(
     assert f"stage_a_warmup  : {warmup.name} " in dry.stdout
     assert f"stage_b_vapo    : {trial} " in dry.stdout
     assert "reuse-only" not in dry.stdout
-    assert ("pool=unseen7" if n_users == 1 else "pool=unseen5") in dry.stdout
+    assert ("pool=unseen7" if n_users == 1 else "pool=unseen4") in dry.stdout
     pod = dry.stdout.split("set -euo pipefail\n", maxsplit=1)[1]
     assert f'VAPO_CRITIC_INPUT="{critic_input}"' in pod
     assert "VAPO_WARMUP_ARGS=()" in pod
@@ -3838,7 +3840,7 @@ def test_gigpo_launchers_emit_one_group_mixed_arm(tmp_path):
     assert f'.lock-{trial}"' in pod
     assert f'run_colbench_grpo.sh" "{preset}" "{trial}" formal' in pod
     assert f'eval_and_prune_arm "$STUDY_ROOT/{trial}" "3user"' in pod
-    assert 'arm_unseen_pool="unseen5"' in pod
+    assert 'arm_unseen_pool="unseen4"' in pod
     assert pod.count("eval_fmt_args[@]+") == 2
     bad = subprocess.run(
         command + ["--require-answer-format", "0"],
@@ -4000,3 +4002,73 @@ def test_qwen3_8b_actor_model_isolation_and_tms_offload(tmp_path: Path):
         assert got["critic_offload"] is None
         assert got["actor_max_tokens_per_mb"] == 24576
         assert got["sglang_mem_fraction_static"] == pytest.approx(0.80)
+
+
+@pytest.mark.parametrize(
+    ("actor_model", "model_tag", "exp_actor_path"),
+    [
+        ("qwen3-4b", "", PINNED_ACTOR_MODEL),
+        ("qwen3-8b", "-qwen3-8b", PINNED_ACTOR_MODEL_8B),
+    ],
+)
+def test_colbench_vapo_memory_nocenter_btsqrt64_4b_and_8b(
+    tmp_path: Path,
+    vapo_dry_run_path: str,
+    actor_model: str,
+    model_tag: str,
+    exp_actor_path: str,
+) -> None:
+    """Verify full 3-component ColBench VAPO config readback & RJob plan on 4B and 8B."""
+    import subprocess
+
+    run, resolve, submit = _vapo_memory_commands(
+        tmp_path, vapo_dry_run_path, "3user_ensemble", "memory"
+    )
+    warm_name = f"warmup-vapo-3user-memory-colbench-s30-fmt{model_tag}"
+    main_name = f"colbench-vapo-3user-memory-w30-fmt{model_tag}-nocenter-btsqrt64"
+
+    warm = resolve(run("warmup_3user", "--actor-model", actor_model))
+    assert warm.trial_name == warm_name
+    assert warm.actor.path == exp_actor_path
+    assert warm.critic_user_memory is True and warm.critic_user_scenario is False
+    assert warm.user_loss_agg_mode == "none"
+
+    main = resolve(
+        run(
+            "3user_ensemble",
+            "--actor-model",
+            actor_model,
+            "--no-adv-center",
+            "--loss-agg",
+            "batch_turn_sqrt",
+            "--turn-min-tokens",
+            "64",
+        )
+    )
+    assert main.trial_name == main_name
+    assert main.actor.path == exp_actor_path
+    assert main.critic_user_memory is True and main.critic_user_scenario is False
+    assert main.actor.center_advantages is False
+    assert main.user_loss_agg_mode == "batch_turn_sqrt"
+    assert main.user_turn_min_tokens == 64
+
+    dry = submit(
+        "--actor-model",
+        actor_model,
+        "--no-adv-center",
+        "--loss-agg",
+        "batch_turn_sqrt",
+        "--turn-min-tokens",
+        "64",
+        "--node-tag",
+        "0111",
+        "--priority",
+        "2",
+    )
+    assert dry.returncode == 0, dry.stderr
+    assert f"stage_a_warmup  : {warm_name} " in dry.stdout
+    assert f"stage_b_vapo    : {main_name} " in dry.stdout
+    assert "pool=unseen4" in dry.stdout
+    pod = dry.stdout.split("set -euo pipefail\n", maxsplit=1)[1]
+    assert "--restore-warmup" in pod
+    subprocess.run(["bash", "-n"], input=pod, text=True, check=True)

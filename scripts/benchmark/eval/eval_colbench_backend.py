@@ -55,6 +55,12 @@ D = ev.D
 DEFAULT_DATASET = D / "datasets/colbench/backend_tasks/test.jsonl"
 DEFAULT_OUT_ROOT = D / "eval-runs/20261211-colbench-backend"
 AGENT_PROMPT = AGENT_LEGACY_PROMPT
+UNSEEN4_USER_ORDER = (
+    "ministral-3-3b",
+    "gemma-4-e4b",
+    "glm-4.7-flash",
+    "gemma-4-12b",
+)
 UNSEEN5_USER_ORDER = (
     "ministral-3-3b",
     "gemma-4-e4b",
@@ -73,6 +79,7 @@ __all__ = [
     "AGENT_SYSTEM_PROMPT",
     "HUMAN_RESPONSE_CHAR_LIMIT",
     "HUMAN_SIMULATOR_PROMPT",
+    "UNSEEN4_USER_ORDER",
     "UNSEEN5_USER_ORDER",
     "UNSEEN7_USER_ORDER",
     "VALID_PROMPT_FORMATS",
@@ -93,6 +100,14 @@ def get_user_pool_specs(pool_name: str) -> tuple[tuple[str, ...], dict[str, dict
     """Return ordered user names and SGLang 0.5.23 specs for ColBench user pools."""
     if pool_name == "unseen":
         return uc.UNSEEN_USER_ORDER, uc.get_unseen_user_specs()
+    if pool_name == "unseen4":
+        all_sp = uc.get_all_candidate_user_specs()
+        merged4: dict[str, dict] = {}
+        for idx, uname in enumerate(UNSEEN4_USER_ORDER):
+            sp = dict(all_sp[uname])
+            sp["port"] = 31021 + idx
+            merged4[uname] = sp
+        return UNSEEN4_USER_ORDER, merged4
     if pool_name == "unseen5":
         all_sp = uc.get_all_candidate_user_specs()
         merged: dict[str, dict] = {}
@@ -869,9 +884,9 @@ def main() -> None:
     )
     ap.add_argument(
         "--user-pool",
-        choices=("unseen", "unseen5", "qwen", "extra3", "all_clean", "all"),
-        default="unseen5",
-        help="User simulator pool (`unseen5` = 5 non-Qwen unseen users excluding gpt-oss-20b).",
+        choices=("unseen", "unseen4", "unseen5", "qwen", "extra3", "all_clean", "all"),
+        default="unseen4",
+        help="User simulator pool (`unseen4` = 4 paper unseen users; `unseen5` adds glm-4.6v-flash).",
     )
     ap.add_argument(
         "--gpus",

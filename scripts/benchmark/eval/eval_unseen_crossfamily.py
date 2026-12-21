@@ -1851,6 +1851,7 @@ def write_summary(
     summary_json_path: Path | None = None,
     skip_tau2: bool = False,
     skip_nb: bool = False,
+    nb_domains: tuple[str, ...] = ev.NB_DOMAINS,
 ) -> Path:
     """Write incremental Markdown (+ optional JSON) summary across τ² and AgentNoiseBench users."""
 
@@ -1991,7 +1992,8 @@ def write_summary(
             name = c["name"]
             res = {}
             done = tot_sims = ie_sims = 0
-            for dom in ev.NB_DOMAINS:
+            expected_nb = len(nb_domains) * len(ev.NB_CONDITIONS)
+            for dom in nb_domains:
                 for cond_name, _, _, _ in ev.NB_CONDITIONS:
                     p = u_nb_dir / name / u / f"{dom}_{cond_name}.json"
                     if is_nb_done(u_nb_dir, name, u, dom, cond_name, nb_trials):
@@ -2005,10 +2007,12 @@ def write_summary(
                             for s in valid
                         ]
                         res[(dom, cond_name)] = sum(rews) / len(rews) if rews else 0.0
-            if done < len(ev.NB_DOMAINS) * len(ev.NB_CONDITIONS):
+            if done < expected_nb:
                 all_nb_complete = False
 
             def fmt(dom: str, keys: list[str]) -> str:
+                if dom not in nb_domains:
+                    return "-"
                 vs = [res[(dom, k)] for k in keys if (dom, k) in res]
                 return (
                     f"{sum(vs) / len(vs):.3f}"
@@ -2019,7 +2023,7 @@ def write_summary(
             ie_str = f"{100.0 * ie_sims / tot_sims:.1f}%" if tot_sims > 0 else "-"
             lines.append(
                 f"| `{name}` | {fmt('airline', ['clean'])} | {fmt('airline', tool_names)} | {fmt('airline', user_names)} | "
-                f"{fmt('retail', ['clean'])} | {fmt('retail', tool_names)} | {fmt('retail', user_names)} | {ie_str} | {done}/24 |"
+                f"{fmt('retail', ['clean'])} | {fmt('retail', tool_names)} | {fmt('retail', user_names)} | {ie_str} | {done}/{expected_nb} |"
             )
 
     md_text = "\n".join(lines) + "\n"
@@ -2037,6 +2041,7 @@ def write_summary(
             "complete": overall_complete,
             "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             "users": list(user_order),
+            "nb_domains": list(nb_domains),
             "skip_tau2": bool(skip_tau2),
             "skip_nb": bool(skip_nb),
             "checkpoints": ckpt_records,
@@ -2211,6 +2216,11 @@ def main() -> None:
     ap.add_argument("--nb-conc", type=int, default=12)
     ap.add_argument("--nb-parallel", type=int, default=6)
     ap.add_argument("--nb-task-limit", type=int, default=None)
+    ap.add_argument(
+        "--nb-domains",
+        default=",".join(ev.NB_DOMAINS),
+        help="Comma-separated AgentNoiseBench domains to run (e.g. `retail` or `airline,retail`).",
+    )
     ap.add_argument("--max-steps", type=int, default=200)
     ap.add_argument(
         "--user-max-tokens",
@@ -2247,6 +2257,11 @@ def main() -> None:
 
     gpus = [int(x) for x in args.gpus.split(",") if x.strip()]
     all_specs = get_all_candidate_user_specs()
+    nb_domains = tuple(x.strip() for x in args.nb_domains.split(",") if x.strip())
+    if not nb_domains or any(d not in ev.NB_DOMAINS for d in nb_domains):
+        raise ValueError(
+            f"Invalid --nb-domains={args.nb_domains!r}; expected subset of {ev.NB_DOMAINS}"
+        )
     user_order = tuple(x.strip() for x in args.users.split(",") if x.strip())
     unknown_u = [u for u in user_order if u not in all_specs]
     if unknown_u:
@@ -2357,6 +2372,7 @@ def main() -> None:
                 summary_json_path=args.summary_json,
                 skip_tau2=args.skip_tau2,
                 skip_nb=args.skip_nb,
+                nb_domains=nb_domains,
             )
 
     for c in ckpts:
@@ -2368,7 +2384,7 @@ def main() -> None:
         m_nb = [
             (u, d, cond[0])
             for u in user_order
-            for d in ev.NB_DOMAINS
+            for d in nb_domains
             for cond in ev.NB_CONDITIONS
             if not is_nb_done(
                 nb_out_for_user(u), c["name"], u, d, cond[0], args.nb_trials
@@ -2376,7 +2392,7 @@ def main() -> None:
         ]
         ev.log(
             f"  Ckpt {c['name']:36s}: pending_tau2={len(m_t2)}/{len(user_order)} "
-            f"pending_nb={len(m_nb)}/{len(user_order) * 24}"
+            f"pending_nb={len(m_nb)}/{len(user_order) * len(nb_domains) * len(ev.NB_CONDITIONS)}"
         )
 
     if args.dry_run:
@@ -2431,7 +2447,7 @@ def main() -> None:
                     )
                     need_nb = [
                         (u, dom, cond)
-                        for dom in ev.NB_DOMAINS
+                        for dom in nb_domains
                         for cond in ev.NB_CONDITIONS
                         if not args.skip_nb
                         and not is_nb_done(
@@ -2681,7 +2697,7 @@ def main() -> None:
                 need_nb = [
                     (u, dom, cond)
                     for u in user_order
-                    for dom in ev.NB_DOMAINS
+                    for dom in nb_domains
                     for cond in ev.NB_CONDITIONS
                     if not args.skip_nb
                     and not is_nb_done(

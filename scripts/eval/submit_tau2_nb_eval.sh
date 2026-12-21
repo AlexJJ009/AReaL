@@ -49,6 +49,8 @@ OUT_ROOT="${OUT_ROOT:-}"
 USER_MAX_TOKENS="${USER_MAX_TOKENS:-}"
 SKIP_TAU2="${SKIP_TAU2:-0}"
 SKIP_NB="${SKIP_NB:-0}"
+NB_DOMAINS="${NB_DOMAINS:-}"
+AUTO_RESTORE_GDRIVE="${AUTO_RESTORE_GDRIVE:-0}"
 NB_PARALLEL="${NB_PARALLEL:-auto}"
 NB_CONC="${NB_CONC:-auto}"
 MAX_STEPS="${MAX_STEPS:-200}"
@@ -85,6 +87,8 @@ Options:
   --user-max-tokens N              Optional per-turn user max_tokens cap
   --skip-tau2                      Skip τ²-bench (run AgentNoiseBench only)
   --skip-nb                        Skip AgentNoiseBench (run τ²-bench only)
+  --nb-domains CSV                 AgentNoiseBench domains CSV (`retail` or `airline,retail`)
+  --auto-restore-gdrive            Auto-restore archived checkpoints from Google Drive before eval
   --max-steps N                    AgentNoiseBench max_steps (default: 200)
   --tau2-repeats N                 τ²-bench repeats per task (default: 4)
   --nb-parallel N                  AgentNoiseBench parallel subprocesses
@@ -118,6 +122,8 @@ while [[ $# -gt 0 ]]; do
     --user-max-tokens) USER_MAX_TOKENS="$2"; shift 2 ;;
     --skip-tau2) SKIP_TAU2=1; shift ;;
     --skip-nb) SKIP_NB=1; shift ;;
+    --nb-domains) NB_DOMAINS="$2"; shift 2 ;;
+    --auto-restore-gdrive) AUTO_RESTORE_GDRIVE=1; shift ;;
     --max-steps) MAX_STEPS="$2"; shift 2 ;;
     --tau2-repeats) TAU2_REPEATS="$2"; shift 2 ;;
     --nb-parallel) NB_PARALLEL="$2"; shift 2 ;;
@@ -208,6 +214,7 @@ JOB_NAME="${JOB_NAME:0:46}"
 EXTRA_FLAGS=()
 if [[ "${SKIP_TAU2}" -eq 1 ]]; then EXTRA_FLAGS+=(--skip-tau2); fi
 if [[ "${SKIP_NB}" -eq 1 ]]; then EXTRA_FLAGS+=(--skip-nb); fi
+if [[ -n "${NB_DOMAINS}" ]]; then EXTRA_FLAGS+=(--nb-domains "${NB_DOMAINS}"); fi
 if [[ -n "${ARM_RUN_ROOT}" ]]; then EXTRA_FLAGS+=(--arm-run-root "${ARM_RUN_ROOT}"); fi
 EXTRA_FLAGS_STR="${EXTRA_FLAGS[*]:-}"
 
@@ -216,6 +223,22 @@ set -euo pipefail
 $(rjob_emit_pod_prologue)
 mkdir -p "$SEEN_OUT" "$BATCH1_OUT" "$EXTRA3_OUT" "$GLM_OUT"
 if [[ -n "$OUT_ROOT" ]]; then mkdir -p "$OUT_ROOT"; fi
+
+if [[ "${AUTO_RESTORE_GDRIVE}" -eq 1 && -n "${CKPTS}" ]]; then
+  IFS=',' read -r -a _restore_ckpts <<< "${CKPTS}"
+  for _ck in "\${_restore_ckpts[@]}"; do
+    if [[ "\$_ck" =~ ^(.+)-step([1-9][0-9]*)$ ]]; then
+      _arm="\${BASH_REMATCH[1]}"
+      _step="\${BASH_REMATCH[2]}"
+      if [[ -d "\$D/ppo-runs/user-aware-ppo/\${_arm}" ]]; then
+        if ! find "\$D/ppo-runs/user-aware-ppo/\${_arm}/checkpoints" -type d -path "*/default/*globalstep\$(( _step - 1 ))" 2>/dev/null | grep -q .; then
+          echo "=== [GDrive Restore] Restoring user-aware-ppo/\${_arm} step=\${_step} ==="
+          bash "\$REPO/scripts/ailab/ppo_gdrive_restore.sh" --arm "user-aware-ppo/\${_arm}" --step "\${_step}" || true
+        fi
+      fi
+    fi
+  done
+fi
 
 $(rjob_emit_claim_file eval)
 cleanup_claim() { rm -f "\$CLAIM_FILE" || true; }

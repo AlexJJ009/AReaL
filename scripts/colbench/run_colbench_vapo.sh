@@ -38,6 +38,8 @@ Presets:
                           reuses the Scenario warmup with optional --no-adv-center.
   --actor-gae-alpha 1.5   Use SAO actor GAE with a completed blind three-user fmt warmup.
   --no-adv-center         Keep batch std. May pair with --actor-gae-lambda 1.0, --defer-memory or critic updates.
+  --loss-agg <mode>       Stage-B loss aggregation: none (default) | batch_turn_sqrt | turn_sqrt | turn_mean | user_bal
+  --turn-min-tokens <N>   Actor-turn token floor for batch_turn_sqrt/turn_sqrt/turn_mean [default: 64]
   --critic-updates-before-actor <K>  Run K full critic updates on the memory_scenario --no-adv-center main trial.
   --no-adv-norm           Disable actor advantage normalization. Reuse the completed blind three-user fmt warmup.
   --warmup-critic-input <name>  Use scenario, memory_scenario or memory_scenario_shuffle with --no-adv-center.
@@ -117,6 +119,8 @@ MEMORY_INIT=""
 CROSS_WARMUP_INPUT=""
 SHUFFLE_WARMUP=""
 ALIGN_TAG=""
+VAPO_LOSS_AGG="${VAPO_LOSS_AGG:-none}"
+VAPO_TURN_MIN_TOKENS="${VAPO_TURN_MIN_TOKENS:-64}"
 PASSTHROUGH=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -187,6 +191,22 @@ while [[ $# -gt 0 ]]; do
     --no-adv-center)
       NO_CENTER_TAG="-nocenter"
       shift
+      ;;
+    --loss-agg)
+      if [[ -z "${2:-}" ]]; then
+        echo "ERROR: --loss-agg requires none|batch_turn_sqrt|turn_sqrt|turn_mean|user_bal" >&2
+        exit 2
+      fi
+      VAPO_LOSS_AGG="$2"
+      shift 2
+      ;;
+    --turn-min-tokens)
+      if ! [[ "${2:-}" =~ ^[0-9]+$ ]]; then
+        echo "ERROR: --turn-min-tokens requires a non-negative integer" >&2
+        exit 2
+      fi
+      VAPO_TURN_MIN_TOKENS="$2"
+      shift 2
       ;;
     --actor-gae-lambda)
       if [[ "${2:-}" != 1.0 ]]; then
@@ -370,11 +390,28 @@ if [[ "${WARMUP_STEPS}" == 0 && ( "${VAPO_CRITIC_INPUT}" != memory_scenario ||
   echo "ERROR: zero warmup requires memory_scenario, 160 steps and --no-adv-center alone" >&2
   exit 2
 fi
+LOSS_AGG_TAG=""
+case "${VAPO_LOSS_AGG}" in
+  none) ;;
+  batch_turn_sqrt) LOSS_AGG_TAG="-btsqrt${VAPO_TURN_MIN_TOKENS}" ;;
+  turn_sqrt) LOSS_AGG_TAG="-tsqrt${VAPO_TURN_MIN_TOKENS}" ;;
+  turn_mean) LOSS_AGG_TAG="-tmean${VAPO_TURN_MIN_TOKENS}" ;;
+  user_bal) LOSS_AGG_TAG="-ubal" ;;
+  *)
+    echo "ERROR: --loss-agg must be none|batch_turn_sqrt|turn_sqrt|turn_mean|user_bal (got ${VAPO_LOSS_AGG})" >&2
+    exit 2
+    ;;
+esac
+if [[ -n "${LOSS_AGG_TAG}" && ( "${PRESET}" == warmup_* || "${VAPO_CRITIC_INPUT}" != memory || -z "${NO_CENTER_TAG}" ) ]]; then
+  echo "ERROR: --loss-agg ${VAPO_LOSS_AGG} requires Stage-B 3user_ensemble with --critic-input memory --no-adv-center" >&2
+  exit 2
+fi
+
 SEED_TAG=""
 if [[ "${MAIN_SEED}" != 42 ]]; then
   SEED_TAG="-seed${MAIN_SEED}"
 fi
-MAIN_TAG="${SEED_TAG}${LAMBDA_TAG}${NO_CENTER_TAG}${NO_NORM_TAG}${SAO_TAG}${DEFER_TAG}${CRITIC_UPDATES:+-k${CRITIC_UPDATES}}${MEMORY_INIT:+-${MEMORY_INIT}}${CROSS_TAG}${ALIGN_TAG}"
+MAIN_TAG="${SEED_TAG}${LAMBDA_TAG}${NO_CENTER_TAG}${NO_NORM_TAG}${SAO_TAG}${DEFER_TAG}${CRITIC_UPDATES:+-k${CRITIC_UPDATES}}${MEMORY_INIT:+-${MEMORY_INIT}}${CROSS_TAG}${ALIGN_TAG}${LOSS_AGG_TAG}"
 # Deferred memory has its own Scenario warmup, which can be created in this job.
 REUSE_ONLY=""
 if [[ "${VAPO_CRITIC_INPUT}" == scenario || -n "${LAMBDA_TAG}${NO_CENTER_TAG}" ||
@@ -580,6 +617,12 @@ fi
 if [[ -n "${NO_CENTER_TAG}" ]]; then
   PRESET_OVRS+=("+actor.center_advantages=false")
 fi
+if [[ "${VAPO_LOSS_AGG}" != "none" && "${IS_WARMUP_STAGE}" == 0 ]]; then
+  PRESET_OVRS+=(
+    "user_loss_agg_mode=${VAPO_LOSS_AGG}"
+    "user_turn_min_tokens=${VAPO_TURN_MIN_TOKENS}"
+  )
+fi
 if [[ -n "${CRITIC_UPDATES}" ]]; then
   PRESET_OVRS+=("critic_updates_before_actor=${CRITIC_UPDATES}")
 fi
@@ -680,6 +723,7 @@ CONFIG_PATH="${REPO_ROOT}/examples/colbench/config_colbench_vapo.yaml"
 MODEL_OVRS=()
 if [[ "${COLBENCH_ACTOR_MODEL}" == "qwen3-8b" ]]; then
   MODEL_OVRS=(
+    "actor.path=${COLBENCH_ACTOR_PATH}"
     "enable_offload=true"
     "critic.offload=true"
     "~actor.scheduling_spec.0.env_vars.PYTORCH_CUDA_ALLOC_CONF"

@@ -8,6 +8,7 @@
 #   ppo_gdrive_restore.sh --list
 #   ppo_gdrive_restore.sh <rel_path_under_ppo_runs>
 #   ppo_gdrive_restore.sh --arm <study/arm> --step <step_num> [--with-critic]
+#   ppo_gdrive_restore.sh --restore-warmup <study/warmup_arm> --step <warmup_steps>
 set -euo pipefail
 
 GD_BIN="${GD_BIN:-}"
@@ -19,6 +20,12 @@ if [[ -z "${GD_BIN}" ]]; then
   else
     GD_BIN="gd"
   fi
+fi
+
+# GPU worker pods have no direct internet egress; route rclone/gd through AREAL_EGRESS_PROXY if unset.
+if [[ -z "${HTTPS_PROXY:-}${https_proxy:-}" && -n "${AREAL_EGRESS_PROXY:-}" ]]; then
+  export HTTP_PROXY="${AREAL_EGRESS_PROXY}"
+  export HTTPS_PROXY="${AREAL_EGRESS_PROXY}"
 fi
 
 GPFS_ROOT="${GPFS_ROOT:-/mnt/shared-storage-gpfs2/gpfs2-agent-sle/phai-labs}"
@@ -64,6 +71,63 @@ if [[ $# -lt 1 || "${1:-}" == "--list" ]]; then
     cat "${STATE_DIR}/moved.tsv"
   else
     "${GD_BIN}" rclone cat "gdrive:${REMOTE_ROOT}/_manifests/moved.tsv"
+  fi
+  exit 0
+fi
+
+if [[ "${1:-}" == "--restore-warmup" ]]; then
+  ARM_REL=""
+  STEP_NUM=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --restore-warmup)
+        ARM_REL="${2#/}"
+        shift 2
+        ;;
+      --step)
+        STEP_NUM="$2"
+        shift 2
+        ;;
+      *)
+        echo "Unknown arg: $1" >&2
+        exit 2
+        ;;
+    esac
+  done
+  if [[ -z "${ARM_REL}" || -z "${STEP_NUM}" ]]; then
+    echo "Usage: $0 --restore-warmup <study/warmup_arm> --step <warmup_steps>" >&2
+    exit 2
+  fi
+  GLOBAL_STEP=$(( STEP_NUM - 1 ))
+  ARM_DIR="${LOCAL_ROOT%/}/${ARM_REL}"
+  if find "${ARM_DIR}/checkpoints" -type d -path "*/critic/*globalstep${GLOBAL_STEP}" 2>/dev/null | grep -q .; then
+    echo "Warmup critic already present on GPFS: ${ARM_DIR} (globalstep${GLOBAL_STEP})"
+    exit 0
+  fi
+  FOUND_ANY=0
+  while IFS= read -r bc; do
+    [[ -n "${bc}" ]] || continue
+    cname="${bc##*/.ARCHIVED_}"
+    cname="${cname%.txt}"
+    parent_dir="$(dirname "${bc}")"
+    rel_dir="${parent_dir#"${LOCAL_ROOT%/}/"}/${cname}"
+    restore_one_rel "${rel_dir}"
+    FOUND_ANY=1
+  done < <(find "${ARM_DIR}/checkpoints" -type f -path "*/critic/.ARCHIVED_*globalstep${GLOBAL_STEP}.txt" 2>/dev/null)
+  if [[ "${FOUND_ANY}" -eq 0 && -f "${STATE_DIR}/moved.tsv" ]]; then
+    while IFS=$'\t' read -r _ts _act rel_path _rest; do
+      if [[ "${rel_path}" == "${ARM_REL}/checkpoints/"*"/critic/"*"globalstep${GLOBAL_STEP}" ]]; then
+        restore_one_rel "${rel_path}"
+        FOUND_ANY=1
+      fi
+    done < "${STATE_DIR}/moved.tsv"
+  fi
+  if [[ "${FOUND_ANY}" -eq 0 ]]; then
+    echo "No archived warmup critic found on Google Drive for ${ARM_REL} step=${STEP_NUM} (globalstep${GLOBAL_STEP})" >&2
+    exit 1
+  fi
+  if [[ ! -s "${ARM_DIR}/user_memory_state.json" ]]; then
+    "${GD_BIN}" get "${REMOTE_ROOT%/}/${ARM_REL}/user_memory_state.json" "${ARM_DIR}" --progress=false --stats=0 2>/dev/null || true
   fi
   exit 0
 fi

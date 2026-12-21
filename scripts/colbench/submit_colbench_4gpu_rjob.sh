@@ -605,7 +605,7 @@ eval_and_prune_arm() {
       arm_best_metric="eval/reward_mean"
     fi
     if [[ -z "\$arm_unseen_pool" || "\$arm_unseen_pool" == "auto" ]]; then
-      arm_unseen_pool="unseen5"
+      arm_unseen_pool="unseen4"
     fi
   fi
   if [[ "$POST_TRAIN_EVAL_PRUNE" -ne 1 ]]; then

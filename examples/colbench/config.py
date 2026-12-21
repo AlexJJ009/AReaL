@@ -38,6 +38,9 @@ _VAPO_MEMORY_CONTROL_PREFIXES = tuple(
     for stage in ("warmup", "colbench")
     for arm in ("3user-memory", "1user-27b-ms", "3user-ms-shuffle")
 )
+_VAPO_LOSS_AGG_MODES = frozenset(
+    {"none", "batch_turn_sqrt", "turn_sqrt", "turn_mean", "user_bal"}
+)
 
 # Empirical Base (Qwen3-4B-Instruct-2507) scores on ColBench-Backend (n=1,000 i.i.d. split):
 #   qwen3-4b   : strict_pass=0.4070, pass_frac=0.5387
@@ -388,6 +391,21 @@ class ColBenchPPOConfig(PPOConfig):
             return "-align"
         return ""
 
+    @property
+    def vapo_loss_agg_tag(self) -> str:
+        """Trial-name tag for VAPO Stage-B loss aggregation."""
+        if self.user_loss_agg_mode == "none":
+            return ""
+        if self.user_loss_agg_mode == "batch_turn_sqrt":
+            return f"-btsqrt{self.user_turn_min_tokens}"
+        if self.user_loss_agg_mode == "turn_sqrt":
+            return f"-tsqrt{self.user_turn_min_tokens}"
+        if self.user_loss_agg_mode == "turn_mean":
+            return f"-tmean{self.user_turn_min_tokens}"
+        if self.user_loss_agg_mode == "user_bal":
+            return "-ubal"
+        return f"-{self.user_loss_agg_mode}"
+
     def _validate_vapo_memory_pair(self, warmup: Path) -> None:
         assert self.critic is not None
         warmup = warmup.resolve()
@@ -419,9 +437,28 @@ class ColBenchPPOConfig(PPOConfig):
                 raise ValueError(
                     "vapo_shuffle_warmup_memory requires three-user MS warmup with user names"
                 )
-        warmup = f"warmup-vapo-{arm}-colbench-s30-fmt"
+        is_8b = (
+            self.actor.path == PINNED_ACTOR_MODEL_8B
+            or "qwen3-8b" in str(self.actor.path).lower()
+        )
+        model_tag = "-qwen3-8b" if is_8b else ""
+        warmup = f"warmup-vapo-{arm}-colbench-s30-fmt{model_tag}"
         is_warmup = self.num_critic_only_steps > 0
-        trial = warmup if is_warmup else f"colbench-vapo-{arm}-w30-fmt-nocenter"
+        if is_warmup and self.user_loss_agg_mode != "none":
+            raise ValueError(
+                f"VAPO warmup {warmup} requires user_loss_agg_mode='none', got {self.user_loss_agg_mode!r}"
+            )
+        if not is_warmup and self.user_loss_agg_mode not in _VAPO_LOSS_AGG_MODES:
+            raise ValueError(
+                f"VAPO main trial supports user_loss_agg_mode in {sorted(_VAPO_LOSS_AGG_MODES)}, "
+                f"got {self.user_loss_agg_mode!r}"
+            )
+        loss_tag = "" if is_warmup else self.vapo_loss_agg_tag
+        trial = (
+            warmup
+            if is_warmup
+            else f"colbench-vapo-{arm}-w30-fmt{model_tag}-nocenter{loss_tag}"
+        )
         if (
             self.trial_name != trial
             or root.name != trial
@@ -717,7 +754,10 @@ class ColBenchPPOConfig(PPOConfig):
                 and not self.vapo_scenario_only
                 and not self.vapo_memory_control
             )
-            or self.user_loss_agg_mode != "none"
+            or (
+                self.user_loss_agg_mode != "none"
+                and not (self.vapo_memory_control and self.num_critic_only_steps == 0)
+            )
             or self.actor.user_adv_norm
             or (self.critic_updates_before_actor > 0 and not self.vapo_joint_critic)
         ):

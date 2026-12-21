@@ -60,7 +60,8 @@ ARCHIVE_MODE="${ARCHIVE_MODE:-move_inplace}"
 ONLINE_EVAL="${ONLINE_EVAL:-0}"
 POST_TRAIN_EVAL="${POST_TRAIN_EVAL:-1}"
 UNSEEN_EVAL="${UNSEEN_EVAL:-1}"
-RUN_NB="${RUN_NB:-0}"
+RUN_NB="${RUN_NB:-1}"
+NB_DOMAINS="${NB_DOMAINS:-retail}"
 USER_SEQ_MIN_TOKENS="${USER_SEQ_MIN_TOKENS:-128}"
 USER_TURN_MIN_TOKENS="${USER_TURN_MIN_TOKENS:-64}"
 USER_EMA_LEN_CLIP_MIN="${USER_EMA_LEN_CLIP_MIN:-0.5}"
@@ -104,7 +105,7 @@ Options:
   --arm-name NAME                  Optional run directory name override
   --warmup 0|1|none|uacritic       Enable or disable shared 30-step critic warmup (default: auto by preset)
   --warmup-steps N                 Shared critic warmup steps when warmup is enabled (default: 30)
-  --loss-agg MODE                  Custom arm user_loss_agg_mode (none|user_bal|user_seq|turn_mean|turn_sqrt|user_ema_len)
+  --loss-agg MODE                  Custom arm user_loss_agg_mode (none|user_bal|user_seq|turn_mean|turn_sqrt|batch_turn_sqrt|user_ema_len)
   --adv-norm MODE                  Custom arm advantage normalization (std_only|batch_whiten|user_whiten)
   --critic-mem 0|1                 Custom arm critic_user_memory toggle (default: 1)
   --critic-scenario 0|1            Custom arm critic_user_scenario toggle (default: 1)
@@ -117,7 +118,8 @@ Options:
   --online-eval 0|1                Enable in-training online eval (default: 0 = pure train)
   --post-train-eval 0|1            Run post-train Seen-3 curve eval + prune best+latest (default: 1)
   --unseen-eval 0|1                Run post-train Unseen-4 eval on retained best+latest (default: 1)
-  --run-nb 0|1                     Also run 24-condition AgentNoiseBench ms200 in Phase 3 (default: 0 = fast τ²-only)
+  --run-nb 0|1                     Also run AgentNoiseBench ms200 in Phase 3 (default: 1)
+  --nb-domains CSV                 AgentNoiseBench domains CSV (`retail` or `airline,retail`, default: retail)
   --judge-mode external|local-fp8|local-8b  Judge backend for post-train eval (default: external)
   --judge-url URL                  External judge gateway URL
   --judge-model NAME               Judge served model override
@@ -157,6 +159,7 @@ while [[ $# -gt 0 ]]; do
     --post-train-eval) POST_TRAIN_EVAL="$2"; shift 2 ;;
     --unseen-eval) UNSEEN_EVAL="$2"; shift 2 ;;
     --run-nb) RUN_NB="$2"; shift 2 ;;
+    --nb-domains) NB_DOMAINS="$2"; shift 2 ;;
     --judge-mode) JUDGE_MODE="$2"; shift 2 ;;
     --judge-url) JUDGE_URL="$2"; shift 2 ;;
     --judge-model) JUDGE_MODEL="$2"; shift 2 ;;
@@ -356,7 +359,7 @@ case "${BASE_ARM_KIND}" in
     ;;
   custom)
     case "${CUSTOM_LOSS_AGG}" in
-      none|user_bal|user_seq|turn_mean|turn_sqrt|user_ema_len) UA_AGG_MODE="${CUSTOM_LOSS_AGG}" ;;
+      none|user_bal|user_seq|turn_mean|turn_sqrt|batch_turn_sqrt|user_ema_len) UA_AGG_MODE="${CUSTOM_LOSS_AGG}" ;;
       *) echo "ERROR: Invalid --loss-agg '${CUSTOM_LOSS_AGG}'" >&2; exit 2 ;;
     esac
     if [[ "${UA_AGG_MODE}" == "user_seq" ]]; then
@@ -784,8 +787,8 @@ echo "=== Selected best+latest checkpoints: \$SELECTED_CKPTS ==="
 
 UNSEEN_NB_ARGS=(--skip-nb)
 if [[ "${RUN_NB}" -eq 1 ]]; then
-  UNSEEN_NB_ARGS=(--nb-parallel 14 --nb-conc 16)
-  echo "=== [Phase 3a/3] Evaluating retained best+latest on Seen-3 AgentNoiseBench (ms200, ${NUM_GPUS} GPUs: \$EVAL_GPUS) ==="
+  UNSEEN_NB_ARGS=(--nb-parallel 14 --nb-conc 16 --nb-domains "${NB_DOMAINS}")
+  echo "=== [Phase 3a/3] Evaluating retained best+latest on Seen-3 AgentNoiseBench (${NB_DOMAINS}, ms200, ${NUM_GPUS} GPUs: \$EVAL_GPUS) ==="
   \$REPO/.venv/bin/python -u \$REPO/scripts/benchmark/eval/eval_unseen_crossfamily.py \
     --out-root "$SEEN_OUT" \
     --arm-run-root "\$RUN_ROOT" \
@@ -796,6 +799,7 @@ if [[ "${RUN_NB}" -eq 1 ]]; then
     --skip-tau2 \
     --nb-parallel 14 \
     --nb-conc 16 \
+    --nb-domains "${NB_DOMAINS}" \
     2>&1 | tee -a "\$RUN_ROOT/launch/post_train_seen_nb.log"
 fi
 

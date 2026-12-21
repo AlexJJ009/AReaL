@@ -63,7 +63,7 @@ Options:
   --critic-mem 0|1             [custom] Enable <user_memory> Critic prefix (default: 1)
   --critic-scenario 0|1        [custom] Enable hidden reference scenario Critic prefix (default: 0)
   --adv-norm MODE              [custom] batch_whiten | std_only | user_whiten (default: std_only)
-  --loss-agg MODE              [custom] none | user_bal | turn_mean | turn_sqrt | user_seq | user_ema_len
+  --loss-agg MODE              [custom] none | user_bal | turn_mean | turn_sqrt | batch_turn_sqrt | user_seq | user_ema_len
   --warmup MODE                [custom] none (0) | uacritic (1) | blind | auto (default: auto)
   --arm-name DIR_NAME          [custom] Explicit output directory name under study root
   --actor-model MODEL          Actor backbone: qwen3-4b (default) | qwen3-8b
@@ -75,7 +75,7 @@ Options:
   --online-eval 0|1            Enable in-training online eval (default: 0)
   --post-train-eval 0|1        Run fast 3+1 Seen-3 eval + prune best+latest (default: 1)
   --unseen-eval 0|1            Run Stage-2 Unseen eval on best+latest (default: 1)
-  --unseen-pool POOL           Unseen pool for Stage-2 (default: auto -> unseen7 for 1user, unseen5 for 3user)
+  --unseen-pool POOL           Unseen pool for Stage-2 (default: auto -> unseen7 for 1user, unseen4 for 3user)
   --best-metric KEY            Metric for Stage-1 best selection (default: auto -> eval/qwen38-27b/pass_frac for 1user, eval/reward_mean for 3user)
   --node-tag TAG               Optional RJob node positive-tag
   --priority N                 RJob priority (default: 2)
@@ -191,7 +191,7 @@ if [[ "${POST_TRAIN_UNSEEN_POOL}" == "auto" ]]; then
   if [[ "${EFF_USERS}" == "1user" ]]; then
     POST_TRAIN_UNSEEN_POOL="unseen7"
   else
-    POST_TRAIN_UNSEEN_POOL="unseen5"
+    POST_TRAIN_UNSEEN_POOL="unseen4"
   fi
 fi
 if [[ "${EVAL_BEST_METRIC}" == "auto" ]]; then

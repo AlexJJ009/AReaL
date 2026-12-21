@@ -151,8 +151,8 @@ PY
 # In best_latest mode (default when keep >= 2): always preserve the best checkpoint
 # by BEST_METRIC (if present in engine_dir) plus the newest remaining slots.
 checkpoint_sweep_once() {
-  local base="$1" keep="$2" run_root="${3:-}" mode="${4:-${CHECKPOINT_KEEP_MODE}}"
-  local metric="${5:-${BEST_METRIC}}" critic_keep="${6:-${CRITIC_CHECKPOINT_KEEP}}"
+  local base="$1" keep="$2" run_root="${3:-}" mode="${4:-${CHECKPOINT_KEEP_MODE:-best_latest}}"
+  local metric="${5:-${BEST_METRIC:-eval/reward_mean}}" critic_keep="${6:-${CRITIC_CHECKPOINT_KEEP:-${keep}}}"
   local engine_dir engine_keep n i best_name=""
   [[ -n "${base}" && -d "${base}" ]] || return 0
   if [[ "${mode}" == "best_latest" && "${keep}" -ge 2 && -n "${run_root}" ]]; then

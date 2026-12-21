@@ -354,6 +354,8 @@ class Tau2PPOTrainer(Tau2AsyncEvalTrainer):
             expected["user_memory_loss_agg_mode"] = config.user_loss_agg_mode
         if getattr(config.actor, "user_adv_norm", False):
             expected["user_adv_norm"] = True
+        if not getattr(config.actor, "center_advantages", True):
+            expected["no_center_advantages"] = True
         return expected
 
     def _init_impl(self, config, *args, **kwargs):
@@ -471,6 +473,8 @@ class Tau2PPOTrainer(Tau2AsyncEvalTrainer):
             )
         if getattr(self.config.actor, "user_adv_norm", False):
             state["user_adv_norm"] = True
+        if not getattr(self.config.actor, "center_advantages", True):
+            state["no_center_advantages"] = True
         return state
 
     def _save_training_state(

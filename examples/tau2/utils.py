@@ -223,6 +223,7 @@ class Tau2ActorConfig(PPOActorConfig):
     # FSDP only: keep each episode in its own microbatch under the token cap.
     per_episode_microbatching: bool = False
     user_adv_norm: bool = False
+    center_advantages: bool = True
     gigpo: bool = False
 
 
@@ -454,16 +455,18 @@ class Tau2PPOConfig(AsyncEvalPPOConfig):
             )
         if not isinstance(self.actor.user_adv_norm, bool):
             raise ValueError("actor.user_adv_norm must be a bool")
-        if (
-            self.critic_user_memory
-            or self.user_loss_agg_mode != "none"
-            or self.actor.user_adv_norm
+        if not isinstance(self.actor.center_advantages, bool):
+            raise ValueError("actor.center_advantages must be a bool")
+        if self.actor.user_adv_norm and (
+            self.algorithm != "ppo" or self.critic is None
         ):
-            if self.algorithm != "ppo" or self.critic is None:
-                raise ValueError(
-                    "critic_user_memory, user_loss_agg_mode, and actor.user_adv_norm "
-                    "require PPO with a critic"
-                )
+            raise ValueError("actor.user_adv_norm requires PPO with a critic")
+        if (self.critic_user_memory or self.user_loss_agg_mode != "none") and (
+            self.algorithm not in ("ppo", "vapo") or self.critic is None
+        ):
+            raise ValueError(
+                "critic_user_memory and user_loss_agg_mode require PPO or VAPO with a critic"
+            )
         if self.user_loss_agg_mode != "none" and self.user_reliability_weight:
             raise ValueError(
                 "user_loss_agg_mode and user_reliability_weight are mutually exclusive"

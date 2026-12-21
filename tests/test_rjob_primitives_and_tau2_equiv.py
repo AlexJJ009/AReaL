@@ -1197,10 +1197,8 @@ def test_tau2_vapo_contract_argv_replay_and_seed_isolation(
 
     # Negative guards: verify checks actually fail when VAPO invariants are broken.
     for bad_ovr, err_pat in (
-        ("critic_user_memory=true", "require PPO"),
         ("critic_user_scenario=true", "requires PPO"),
-        ("user_loss_agg_mode=turn_sqrt", "require PPO"),
-        ("actor.user_adv_norm=true", "require PPO"),
+        ("actor.user_adv_norm=true", "requires PPO"),
     ):
         with pytest.raises(ValueError, match=err_pat):
             load_expr_config(
@@ -1211,6 +1209,52 @@ def test_tau2_vapo_contract_argv_replay_and_seed_isolation(
                 ],
                 Tau2PPOConfig,
             )
+
+    for bad_recipe_ovrs in (
+        # Stage-B formal critic_user_memory without warmup user_memory_init_path must fail:
+        ["critic_user_memory=true", "num_critic_only_steps=0"],
+        # Disallowed trajectory-level loss_agg_mode on VAPO must fail:
+        ["user_loss_agg_mode=user_seq", "num_critic_only_steps=0"],
+        # Any loss_agg_mode during Stage-A warmup must fail:
+        ["user_loss_agg_mode=batch_turn_sqrt", "num_critic_only_steps=30"],
+    ):
+        bad_cfg, _ = load_expr_config(
+            [
+                "--config",
+                str(REPO_ROOT / "examples/tau2/config_tau2_vapo.yaml"),
+                "domains=[retail]",
+                "eval_domains=[airline,retail]",
+                "econfig.domain=mixed",
+                "offline_eval_only=true",
+                *bad_recipe_ovrs,
+            ],
+            Tau2PPOConfig,
+        )
+        with pytest.raises(ValueError, match="VAPO requires"):
+            train.validate_tau2_recipe(bad_cfg)
+
+    # Positive check: approved 3-component VAPO (memory critic + uncentered std + batch_turn_sqrt64):
+    ours_cfg, _ = load_expr_config(
+        [
+            "--config",
+            str(REPO_ROOT / "examples/tau2/config_tau2_vapo.yaml"),
+            "domains=[retail]",
+            "eval_domains=[airline,retail]",
+            "econfig.domain=mixed",
+            "offline_eval_only=true",
+            "critic_user_memory=true",
+            "critic_user_scenario=false",
+            f"user_memory_init_path={tmp_path / 'user_memory_state.json'}",
+            "+actor.center_advantages=false",
+            "user_loss_agg_mode=batch_turn_sqrt",
+            "user_turn_min_tokens=64",
+        ],
+        Tau2PPOConfig,
+    )
+    assert train.validate_tau2_recipe(ours_cfg) == ("retail",)
+    assert ours_cfg.actor.center_advantages is False
+    assert ours_cfg.user_loss_agg_mode == "batch_turn_sqrt"
+    assert ours_cfg.user_turn_min_tokens == 64
 
     broken = copy.deepcopy(cfg)
     broken.actor.eps_clip_higher = 0.2

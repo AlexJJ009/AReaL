@@ -22,11 +22,17 @@ REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 usage() {
   cat <<'EOF'
 Usage:
-  run_tau2_vapo.sh <warmup_3user|3user_ensemble> [retail|mixed] [formal|smoke] [--actor-model qwen3-4b|qwen3-8b] [--check-config] [overrides...]
+  run_tau2_vapo.sh <warmup_3user|3user_ensemble> [retail|mixed] [formal|smoke] [--actor-model qwen3-4b|qwen3-8b] [options] [--check-config] [overrides...]
 
 Presets:
-  warmup_3user     Stage A: 30-step pure blind-Critic Value-Pretraining on 3 Qwen users (WARMUP_SEED=10042)
+  warmup_3user     Stage A: 30-step pure Critic Value-Pretraining on 3 Qwen users (WARMUP_SEED=10042)
   3user_ensemble   Stage B: 120-step VAPO + Ensemble Users (MAIN_SEED=42, initialized from warmup_3user Critic)
+
+Method options:
+  --critic-input <blind|memory>         Stage-A & Stage-B critic input [default: blind]
+  --no-adv-center                       Keep uncentered batch-std advantage A/sigma [Stage B]
+  --loss-agg <mode>                     Stage-B loss agg: none (default) | batch_turn_sqrt | turn_sqrt | turn_mean | user_bal
+  --turn-min-tokens <int>               Actor-turn token floor for turn-level loss agg [default: 64]
 
 Required env for formal/smoke training (not required for --check-config unless pack check runs):
   TAU2_PPO_ARTIFACT_ROOT   run output root (default: /root/phai-data/lgx/ppo-runs)
@@ -90,6 +96,10 @@ fi
 
 IS_CHECK_CONFIG=0
 TAU2_ACTOR_MODEL="${TAU2_ACTOR_MODEL:-qwen3-4b}"
+TAU2_VAPO_CRITIC_INPUT="${TAU2_VAPO_CRITIC_INPUT:-blind}"
+TAU2_VAPO_NO_CENTER="${TAU2_VAPO_NO_CENTER:-0}"
+TAU2_VAPO_LOSS_AGG="${TAU2_VAPO_LOSS_AGG:-none}"
+TAU2_VAPO_TURN_MIN_TOKENS="${TAU2_VAPO_TURN_MIN_TOKENS:-64}"
 PASSTHROUGH=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -99,6 +109,34 @@ while [[ $# -gt 0 ]]; do
         exit 2
       fi
       TAU2_ACTOR_MODEL="$2"
+      shift 2
+      ;;
+    --critic-input)
+      if [[ -z "${2:-}" ]]; then
+        echo "ERROR: --critic-input requires blind|memory" >&2
+        exit 2
+      fi
+      TAU2_VAPO_CRITIC_INPUT="$2"
+      shift 2
+      ;;
+    --no-adv-center)
+      TAU2_VAPO_NO_CENTER=1
+      shift
+      ;;
+    --loss-agg)
+      if [[ -z "${2:-}" ]]; then
+        echo "ERROR: --loss-agg requires none|batch_turn_sqrt|turn_sqrt|turn_mean|user_bal" >&2
+        exit 2
+      fi
+      TAU2_VAPO_LOSS_AGG="$2"
+      shift 2
+      ;;
+    --turn-min-tokens)
+      if ! [[ "${2:-}" =~ ^[0-9]+$ ]]; then
+        echo "ERROR: --turn-min-tokens requires a non-negative integer" >&2
+        exit 2
+      fi
+      TAU2_VAPO_TURN_MIN_TOKENS="$2"
       shift 2
       ;;
     --check-config)
@@ -112,6 +150,41 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+CRITIC_TAG=""
+case "${TAU2_VAPO_CRITIC_INPUT}" in
+  blind) ;;
+  memory) CRITIC_TAG="-memory" ;;
+  *)
+    echo "ERROR: --critic-input must be blind|memory (got ${TAU2_VAPO_CRITIC_INPUT})" >&2
+    exit 2
+    ;;
+esac
+
+NO_CENTER_TAG=""
+case "${TAU2_VAPO_NO_CENTER}" in
+  0|false|False) TAU2_VAPO_NO_CENTER=0 ;;
+  1|true|True) TAU2_VAPO_NO_CENTER=1; NO_CENTER_TAG="-nocenter" ;;
+  *) echo "ERROR: TAU2_VAPO_NO_CENTER must be 0|1 (got ${TAU2_VAPO_NO_CENTER})" >&2; exit 2 ;;
+esac
+
+LOSS_AGG_TAG=""
+case "${TAU2_VAPO_LOSS_AGG}" in
+  none) ;;
+  batch_turn_sqrt) LOSS_AGG_TAG="-btsqrt${TAU2_VAPO_TURN_MIN_TOKENS}" ;;
+  turn_sqrt) LOSS_AGG_TAG="-tsqrt${TAU2_VAPO_TURN_MIN_TOKENS}" ;;
+  turn_mean) LOSS_AGG_TAG="-tmean${TAU2_VAPO_TURN_MIN_TOKENS}" ;;
+  user_bal) LOSS_AGG_TAG="-ubal" ;;
+  *)
+    echo "ERROR: --loss-agg must be none|batch_turn_sqrt|turn_sqrt|turn_mean|user_bal (got ${TAU2_VAPO_LOSS_AGG})" >&2
+    exit 2
+    ;;
+esac
+if [[ "${PRESET}" == "warmup_3user" && "${TAU2_VAPO_LOSS_AGG}" != "none" ]]; then
+  echo "ERROR: --loss-agg must not be set on warmup_3user (Stage A has frozen Actor)" >&2
+  exit 2
+fi
+MAIN_TAG="${NO_CENTER_TAG}${LOSS_AGG_TAG}"
 
 MODEL_TAG=""
 MODEL_OVRS=()
@@ -149,8 +222,8 @@ fi
 case "${DOMAIN}" in
   retail)
     DEFAULT_PACK="/root/phai-data/lgx/datasets/tau2-packs/areal-retail-563"
-    DEFAULT_WARMUP_ARM="warmup-vapo-3user-retail-s${WARMUP_STEPS}${MODEL_TAG}"
-    DEFAULT_MAIN_ARM="retail-vapo-3user-w${WARMUP_STEPS}${MODEL_TAG}"
+    DEFAULT_WARMUP_ARM="warmup-vapo-3user${CRITIC_TAG}-retail-s${WARMUP_STEPS}${MODEL_TAG}"
+    DEFAULT_MAIN_ARM="retail-vapo-3user${CRITIC_TAG}-w${WARMUP_STEPS}${MODEL_TAG}${MAIN_TAG}"
     TRAIN_DOMAINS_OVR="domains=[retail]"
     EVAL_DOMAINS_OVR="eval_domains=[airline,retail]"
     ECONFIG_DOMAIN_OVR="econfig.domain=mixed"
@@ -160,8 +233,8 @@ case "${DOMAIN}" in
     ;;
   mixed)
     DEFAULT_PACK="/root/phai-data/lgx/datasets/tau2-packs/areal-all-1982"
-    DEFAULT_WARMUP_ARM="mixed-warmup-vapo-3user-s${WARMUP_STEPS}${MODEL_TAG}"
-    DEFAULT_MAIN_ARM="mixed-vapo-3user-w${WARMUP_STEPS}${MODEL_TAG}"
+    DEFAULT_WARMUP_ARM="mixed-warmup-vapo-3user${CRITIC_TAG}-s${WARMUP_STEPS}${MODEL_TAG}"
+    DEFAULT_MAIN_ARM="mixed-vapo-3user${CRITIC_TAG}-w${WARMUP_STEPS}${MODEL_TAG}${MAIN_TAG}"
     TRAIN_DOMAINS_OVR="domains=[airline,retail]"
     EVAL_DOMAINS_OVR="eval_domains=[airline,retail]"
     ECONFIG_DOMAIN_OVR="econfig.domain=mixed"
@@ -232,17 +305,42 @@ case "${PRESET}" in
     )
     WARMUP_DIR="${STUDY_ROOT}/${WARMUP_ARM}"
     WARMUP_CRITIC="$(resolve_latest_critic_ckpt "${WARMUP_DIR}")"
+    WARMUP_MEM="${WARMUP_DIR}/user_memory_state.json"
     if [[ "${IS_CHECK_CONFIG}" -eq 0 && "${MODE}" == "formal" ]]; then
       if [[ -z "${WARMUP_CRITIC}" || ! -d "${WARMUP_CRITIC}" ]]; then
         echo "ERROR: Missing Stage-A τ² VAPO Critic checkpoint under ${WARMUP_DIR} (run 'warmup_3user' first)." >&2
+        exit 1
+      fi
+      if [[ "${TAU2_VAPO_CRITIC_INPUT}" == "memory" && ! -s "${WARMUP_MEM}" ]]; then
+        echo "ERROR: Missing user_memory_state.json under ${WARMUP_DIR} for --critic-input memory." >&2
         exit 1
       fi
     fi
     if [[ -n "${WARMUP_CRITIC}" && -d "${WARMUP_CRITIC}" ]]; then
       PRESET_OVRS+=("critic.path=${WARMUP_CRITIC}")
     fi
+    if [[ "${TAU2_VAPO_CRITIC_INPUT}" == "memory" ]]; then
+      PRESET_OVRS+=("user_memory_init_path=${WARMUP_MEM}")
+    fi
+    if [[ "${TAU2_VAPO_NO_CENTER}" -eq 1 ]]; then
+      PRESET_OVRS+=("+actor.center_advantages=false")
+    fi
+    if [[ "${TAU2_VAPO_LOSS_AGG}" != "none" ]]; then
+      PRESET_OVRS+=(
+        "user_loss_agg_mode=${TAU2_VAPO_LOSS_AGG}"
+        "user_turn_min_tokens=${TAU2_VAPO_TURN_MIN_TOKENS}"
+      )
+    fi
     ;;
 esac
+
+if [[ "${TAU2_VAPO_CRITIC_INPUT}" == "memory" ]]; then
+  PRESET_OVRS+=(
+    "critic_user_memory=true"
+    "critic_user_scenario=false"
+    "user_memory_enabled=true"
+  )
+fi
 
 MODE_OVRS=()
 case "${MODE}" in

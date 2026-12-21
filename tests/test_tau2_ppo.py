@@ -746,7 +746,7 @@ def test_tau2_vapo_standalone_contract_seed_isolation_and_6gpu_rjob_dryrun(
     assert "warmup-vapo-3user-retail-s30" in dry.stdout
     assert "retail-vapo-3user-w30" in dry.stdout
     assert "steps=30, warmup_seed=10042, bias_init=0.39" in dry.stdout
-    assert "epochs=24, steps=120, main_seed=42, ckpt_every=20" in dry.stdout
+    assert "epochs=24, steps=120, main_seed=42, ckpt_every=10" in dry.stdout
     assert "--gpu 6" in dry.stdout
     assert "--priority 2" in dry.stdout
     assert (
@@ -857,6 +857,101 @@ def test_tau2_vapo_standalone_contract_seed_isolation_and_6gpu_rjob_dryrun(
     assert "critic.offload=true" in captured_8b["argv"]
     assert "actor.per_episode_microbatching=true" in captured_8b["argv"]
     assert "critic.per_episode_microbatching=true" in captured_8b["argv"]
+
+    # 3-component VAPO method (--critic-input memory --no-adv-center --loss-agg batch_turn_sqrt) on 4B & 8B:
+    for actor_model, model_tag, exp_actor_path in (
+        ("qwen3-4b", "", train.PINNED_TAU2_ACTOR_MODEL),
+        ("qwen3-8b", "-qwen3-8b", train.PINNED_TAU2_ACTOR_MODEL_8B),
+    ):
+        dry_ours = subprocess.run(
+            [
+                "bash",
+                str(repo_root / "scripts/tau2/submit_tau2_vapo_6gpu_rjob.sh"),
+                "--domain",
+                "retail",
+                "--gpus",
+                "4",
+                "--actor-model",
+                actor_model,
+                "--critic-input",
+                "memory",
+                "--no-adv-center",
+                "--loss-agg",
+                "batch_turn_sqrt",
+                "--turn-min-tokens",
+                "64",
+                "--node-tag",
+                "0111",
+                "--priority",
+                "2",
+                "--dry-run",
+            ],
+            cwd=str(repo_root),
+            env={**os.environ},
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert f"warmup-vapo-3user-memory-retail-s30{model_tag}" in dry_ours.stdout
+        assert (
+            f"retail-vapo-3user-memory-w30{model_tag}-nocenter-btsqrt64"
+            in dry_ours.stdout
+        )
+        assert "run_nb=1, nb_domains=retail" in dry_ours.stdout
+        assert "--gpu 4" in dry_ours.stdout
+
+        check_main = subprocess.run(
+            [
+                "bash",
+                str(repo_root / "scripts/tau2/run_tau2_vapo.sh"),
+                "3user_ensemble",
+                "retail",
+                "formal",
+                "--actor-model",
+                actor_model,
+                "--critic-input",
+                "memory",
+                "--no-adv-center",
+                "--loss-agg",
+                "batch_turn_sqrt",
+                "--turn-min-tokens",
+                "64",
+                "--check-config",
+            ],
+            cwd=str(repo_root),
+            env={
+                **os.environ,
+                "AREAL_PYTHON": str(argv_printer),
+                "TAU2_AREAL_PACK": str(fake_pack),
+                "TAU2_PPO_ARTIFACT_ROOT": str(
+                    tmp_path / f"ppo-runs-ours-{actor_model}"
+                ),
+            },
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        cap_ours = json.loads(check_main.stdout.strip())
+        assert cap_ours["actor"] == exp_actor_path
+        assert (
+            f"trial_name=retail-vapo-3user-memory-w30{model_tag}-nocenter-btsqrt64"
+            in cap_ours["argv"]
+        )
+        assert "critic_user_memory=true" in cap_ours["argv"]
+        assert "critic_user_scenario=false" in cap_ours["argv"]
+        assert "+actor.center_advantages=false" in cap_ours["argv"]
+        assert "user_loss_agg_mode=batch_turn_sqrt" in cap_ours["argv"]
+        assert "user_turn_min_tokens=64" in cap_ours["argv"]
+
+    cfg_ours = deepcopy(cfg)
+    cfg_ours.critic_user_memory = True
+    cfg_ours.critic_user_scenario = False
+    cfg_ours.user_memory_enabled = True
+    cfg_ours.user_memory_init_path = str(tmp_path / "user_memory_state.json")
+    cfg_ours.actor.center_advantages = False
+    cfg_ours.user_loss_agg_mode = "batch_turn_sqrt"
+    cfg_ours.user_turn_min_tokens = 64
+    assert train.validate_tau2_recipe(cfg_ours) == ("retail",)
 
 
 def test_tau2_gigpo_concat_observations_strip_tool_call_uuids_and_cluster_cross_user():

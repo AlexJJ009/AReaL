@@ -83,6 +83,16 @@ def test_plan_colbench_layout_3gpu_2gpu_and_1gpu_serial():
         "gemma-4-12b",
     }
 
+    l1_unseen4 = cb.plan_colbench_layout("unseen4", [0])
+    assert l1_unseen4["serial_1gpu"] is True
+    assert set(l1_unseen4["serial_user_budgets"]) == {
+        "ministral-3-3b",
+        "gemma-4-e4b",
+        "glm-4.7-flash",
+        "gemma-4-12b",
+    }
+    assert "glm-4.6v-flash" not in l1_unseen4["serial_user_budgets"]
+
     l1_unseen5 = cb.plan_colbench_layout("unseen5", [0])
     assert l1_unseen5["serial_1gpu"] is True
     assert set(l1_unseen5["serial_user_budgets"]) == {

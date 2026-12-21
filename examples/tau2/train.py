@@ -529,11 +529,25 @@ def validate_vapo_contract(config: Tau2PPOConfig, *, evaluation: bool = False) -
         and not actor.overlong_reward_penalty
         and not config.gconfig.reward_normalization
         and config.critic_updates_before_actor == 0
-        and not config.critic_user_memory
         and not config.critic_user_scenario
-        and config.user_loss_agg_mode == "none"
+        and (not config.critic_user_memory or config.user_memory_enabled)
+        and (
+            config.user_loss_agg_mode == "none"
+            if config.num_critic_only_steps > 0
+            else config.user_loss_agg_mode
+            in ("none", "batch_turn_sqrt", "turn_sqrt", "turn_mean", "user_bal")
+        )
         and not actor.user_adv_norm
-        and config.user_memory_init_path is None
+        and (
+            config.user_memory_init_path is None
+            if (
+                not config.critic_user_memory
+                or config.num_critic_only_steps > 0
+                or evaluation
+                or config.experiment_mode != "formal"
+            )
+            else bool(config.user_memory_init_path)
+        )
         and not critic.freeze_critic_attention
         and not critic.use_lora
         and not critic.init_from_scratch

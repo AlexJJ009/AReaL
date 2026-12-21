@@ -46,7 +46,7 @@ from scripts.colbench.eval_colbench_arm_ckpts_4gpu import (  # noqa: E402
     resolve_run_eval_settings,
 )
 
-DEFAULT_UNSEEN_POOL = "unseen5"
+DEFAULT_UNSEEN_POOL = "unseen4"
 
 
 def plan_unseen_user_gpu_slots(
@@ -308,10 +308,14 @@ def write_unseen_summary(
                 "pass_frac": float(per_user[uu]["pass_frac"]),
             }
         qwen3_names = ("qwen3-4b", "qwen35-4b", "qwen38-27b")
+        cf4_names = tuple(cb.UNSEEN4_USER_ORDER)
+        all7_names = (*qwen3_names, *cf4_names)
         cf5_names = tuple(cb.UNSEEN5_USER_ORDER)
         all8_names = (*qwen3_names, *cf5_names)
         for slice_key, names in (
             ("qwen3_macro", qwen3_names),
+            ("unseen4_crossfamily_macro", cf4_names),
+            ("all7_macro", all7_names),
             ("unseen5_crossfamily_macro", cf5_names),
             ("all8_macro", all8_names),
         ):
@@ -382,6 +386,8 @@ def write_unseen_summary(
             )
         for slice_key, slice_title in (
             ("qwen3_macro", "Qwen-3 Macro (3-4B + 3.5-4B + 27B)"),
+            ("unseen4_crossfamily_macro", "Cross-Family Unseen-4 Macro"),
+            ("all7_macro", "All-7 Paper Users Macro"),
             ("unseen5_crossfamily_macro", "Cross-Family Unseen-5 Macro"),
             ("all8_macro", "All-8 Users Macro"),
         ):
