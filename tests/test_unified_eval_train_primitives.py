@@ -57,6 +57,13 @@ def test_plan_eval_layout_3gpu_and_4gpu_with_port_offset():
     assert {u for items in lay4_ext["user_slots"].values() for u, _, _ in items} == set(
         seen
     )
+    # Verify sequential SGLang free-VRAM conversion gives >=23 GiB to the 3rd 4B server:
+    prior = 0.0
+    seq_fracs = []
+    for _, cfrac, _ in lay4_ext["user_slots"][0]:
+        seq_fracs.append(uc.card_to_sequential_sglang_fraction(cfrac, prior))
+        prior += cfrac
+    assert seq_fracs == [0.45, 0.40, 0.52]
 
     lay4_seen_fp8 = uc.plan_eval_layout("local-fp8", [0, 1, 2, 3], user_order=seen)
     assert sorted(lay4_seen_fp8["user_slots"]) == [0]
@@ -851,7 +858,9 @@ def test_submit_tau2_train_retail_nowarm_6gpu_and_bash_syntax(tmp_path: Path):
     assert "retail-gigpo-3user-groupmixed-qwen3-8b" in gigpo_8b.stdout
     assert 'wait_for_gpfs_headroom "230"' in gigpo_8b.stdout
     assert 'TAU2_CHECKPOINT_EVERY="10"' in gigpo_8b.stdout
-    assert "QWEN38_27B_MEM_FRACTION=0.48" in gigpo_8b.stdout
+    assert "QWEN38_27B_MEM_FRACTION=0.45" in gigpo_8b.stdout
+    assert "QWEN3_4B_MEM_FRACTION=0.32" in gigpo_8b.stdout
+    assert "QWEN35_4B_MEM_FRACTION=0.55" in gigpo_8b.stdout
     assert "actor.per_episode_microbatching=true" in gigpo_8b.stdout
     assert "--gpu 4" in gigpo_8b.stdout
 

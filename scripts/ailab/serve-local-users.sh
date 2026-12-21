@@ -469,13 +469,21 @@ resolve_targets
 case "$ACTION" in
   start)
     if [[ "$TARGET" == "all" ]]; then
-      # Start GPU 0 (27B) and GPU 1 first resident (3-4B) concurrently; wait for
-      # 3-4B to finish CUDA graph capture before launching 3.5-4B on shared GPU 1.
+      # Serialize launches whenever profiles share the same GPU so SGLang's
+      # `pre_model_load_memory` baseline never races another model's weight load.
       start_one qwen38-27b
+      if [[ "${QWEN38_27B_GPU:-0}" == "${QWEN3_4B_GPU:-1}" ]]; then
+        wait_healthy qwen38-27b
+      fi
       start_one qwen3-4b
       wait_healthy qwen3-4b
+      if [[ "${QWEN38_27B_GPU:-0}" != "${QWEN3_4B_GPU:-1}" && "${QWEN38_27B_GPU:-0}" == "${QWEN35_4B_GPU:-1}" ]]; then
+        wait_healthy qwen38-27b
+      fi
       start_one qwen35-4b
-      wait_healthy qwen38-27b
+      if [[ "${QWEN38_27B_GPU:-0}" != "${QWEN3_4B_GPU:-1}" && "${QWEN38_27B_GPU:-0}" != "${QWEN35_4B_GPU:-1}" ]]; then
+        wait_healthy qwen38-27b
+      fi
       wait_healthy qwen35-4b
     else
       start_one "$TARGET"

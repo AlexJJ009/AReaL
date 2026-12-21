@@ -955,6 +955,20 @@ def plan_3gpu_layout(
     }
 
 
+def card_to_sequential_sglang_fraction(
+    card_frac: float, prior_card_frac_sum: float
+) -> float:
+    """Convert a whole-card VRAM share into SGLang 0.5.23's sequential free-VRAM fraction.
+
+    SGLang computes `slack = pre_model_load_free_mem * (1 - mem_fraction_static)`.
+    When prior co-located servers on the same GPU already occupy `prior_card_frac_sum`
+    of the card, `pre_model_load_free_mem ~= (1 - prior_card_frac_sum) * total_mem`,
+    so `mem_fraction_static` must be `card_frac / (1 - prior_card_frac_sum)`.
+    """
+    remaining = max(0.15, 1.0 - max(0.0, prior_card_frac_sum))
+    return round(min(0.85, max(card_frac, card_frac / remaining)), 2)
+
+
 def plan_4gpu_layout(
     judge_mode: str,
     gpus: list[int],
@@ -979,9 +993,9 @@ def plan_4gpu_layout(
         if set(user_order) == set(SEEN_USER_ORDER):
             user_slots = {
                 g0: [
-                    ("qwen38-27b", 0.48, 32),
-                    ("qwen35-4b", 0.24, 64),
-                    ("qwen3-4b", 0.14, 64),
+                    ("qwen38-27b", 0.45, 32),
+                    ("qwen35-4b", 0.22, 64),
+                    ("qwen3-4b", 0.17, 64),
                 ]
             }
         else:
@@ -2613,6 +2627,7 @@ def main() -> None:
         else:
             # Boot user servers (+ local judge if selected) sequentially per GPU, parallel across GPUs
             def _boot_gpu(g: int) -> None:
+                prior_card_frac = 0.0
                 if layout["judge_slot"] and layout["judge_slot"]["gpu"] == g:
                     js = layout["judge_slot"]
                     start_local_judge_server(
@@ -2629,15 +2644,20 @@ def main() -> None:
                         judge_model_override=args.judge_model,
                         judge_path_override=args.judge_path,
                     )
-                for uname, frac, bs in layout["user_slots"].get(g, []):
+                    prior_card_frac += float(js["mem_fraction"])
+                for uname, card_frac, bs in layout["user_slots"].get(g, []):
+                    seq_frac = card_to_sequential_sglang_fraction(
+                        float(card_frac), prior_card_frac
+                    )
                     start_user_sglang_server(
                         uname,
                         user_specs[uname],
                         g,
-                        frac,
+                        seq_frac,
                         bs,
                         logs_dir / f"user_{uname}_gpu{g}.log",
                     )
+                    prior_card_frac += float(card_frac)
 
             boot_gpus = sorted(
                 set(layout["user_slots"])
