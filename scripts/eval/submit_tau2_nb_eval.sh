@@ -198,6 +198,12 @@ if [[ "${PRIVILEGED}" == "auto" ]]; then
   PRIVILEGED=0
 fi
 
+case "${NODE_TAG}" in
+  auto) NODE_TAG="" ;;
+  0111) NODE_TAG="node/gpu-lg-cmc-h-h200-0111.host.h.pjlab.org.cn" ;;
+  1745) NODE_TAG="node/gpu-lg-cmc-h-h200-1745.host.h.pjlab.org.cn" ;;
+esac
+
 if [[ -z "${JUDGE_MODEL}" ]]; then
   case "${JUDGE_MODE}" in
     external) JUDGE_MODEL="Qwen/Qwen3.8-27B-BF16" ;;

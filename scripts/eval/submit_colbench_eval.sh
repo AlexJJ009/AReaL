@@ -160,6 +160,11 @@ MEM_MIB="${MEM_MIB:-$(( NUM_GPUS * 131072 ))}"
 if [[ "${PRIVILEGED}" == "auto" ]]; then
   PRIVILEGED=0
 fi
+case "${NODE_TAG}" in
+  auto) NODE_TAG="" ;;
+  0111) NODE_TAG="node/gpu-lg-cmc-h-h200-0111.host.h.pjlab.org.cn" ;;
+  1745) NODE_TAG="node/gpu-lg-cmc-h-h200-1745.host.h.pjlab.org.cn" ;;
+esac
 if [[ -z "${JOB_NAME}" ]]; then
   JOB_NAME="lgx-colbench-eval-${NUM_GPUS}g-${USER_POOL}"
 fi
