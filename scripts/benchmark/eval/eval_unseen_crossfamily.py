@@ -961,9 +961,11 @@ def plan_4gpu_layout(
     user_order: tuple[str, ...] = UNSEEN_USER_ORDER,
     port_offset: int = 0,
 ) -> dict:
-    """Plan GPU placements for 4 GPUs:
-    - external: 3 User GPUs (g0,g1,g2) + 1 Policy GPU (g3)
-    - local-fp8 / local-8b: 2 User GPUs (g0,g1) + 1 dedicated Judge GPU (g2) + 1 Policy GPU (g3)
+    """Plan GPU placements for 4 GPUs with multi-policy parallel slots:
+    - Seen Qwen pool (<=3 users in SEEN_USER_ORDER): co-locate on 1 User GPU (g0),
+      leaving 3 concurrent Policy GPUs (external judge) or 1 Judge GPU + 2 Policy GPUs.
+    - Cross-family Unseen pool: pack onto 1..2 User GPUs, leaving 2 concurrent Policy
+      GPUs (external judge) or 1 Judge GPU + 1 Policy GPU (local-fp8 / local-8b).
     """
     if len(gpus) != 4:
         raise ValueError(f"Expected 4 GPUs, got {gpus}")
@@ -971,8 +973,43 @@ def plan_4gpu_layout(
         raise ValueError(f"Unsupported judge_mode: {judge_mode!r}")
     po = int(port_offset)
     g0, g1, g2, g3 = gpus
-    if judge_mode == "external":
-        user_slots = _pack_users_onto_gpus(user_order, [g0, g1, g2], max_gpu_mem=0.84)
+    is_seen_only = bool(user_order) and set(user_order) <= set(SEEN_USER_ORDER)
+
+    if is_seen_only:
+        if set(user_order) == set(SEEN_USER_ORDER):
+            user_slots = {
+                g0: [
+                    ("qwen38-27b", 0.48, 32),
+                    ("qwen35-4b", 0.24, 64),
+                    ("qwen3-4b", 0.14, 64),
+                ]
+            }
+        else:
+            user_slots = _pack_users_onto_gpus(user_order, [g0], max_gpu_mem=0.86)
+        if judge_mode == "external":
+            judge_slot = None
+            policy_gpus = [g1, g2, g3]
+        elif judge_mode == "local-8b":
+            judge_slot = {
+                "gpu": g1,
+                "port": 31010 + po,
+                "mem_fraction": 0.75,
+                "max_bs": 64,
+            }
+            policy_gpus = [g2, g3]
+        else:  # local-fp8
+            judge_slot = {
+                "gpu": g1,
+                "port": 31010 + po,
+                "mem_fraction": 0.78,
+                "max_bs": 48,
+            }
+            policy_gpus = [g2, g3]
+    elif judge_mode == "external":
+        n_user_gpus = 1 if len(user_order) <= 1 else 2
+        user_gpus = list(gpus[:n_user_gpus])
+        policy_gpus = list(gpus[n_user_gpus:])
+        user_slots = _pack_users_onto_gpus(user_order, user_gpus, max_gpu_mem=0.86)
         judge_slot = None
     elif judge_mode == "local-8b":
         user_slots = _pack_users_onto_gpus(user_order, [g0, g1], max_gpu_mem=0.86)
@@ -982,6 +1019,7 @@ def plan_4gpu_layout(
             "mem_fraction": 0.75,
             "max_bs": 64,
         }
+        policy_gpus = [g3]
     else:  # local-fp8
         user_slots = _pack_users_onto_gpus(user_order, [g0, g1], max_gpu_mem=0.86)
         judge_slot = {
@@ -990,14 +1028,17 @@ def plan_4gpu_layout(
             "mem_fraction": 0.78,
             "max_bs": 48,
         }
+        policy_gpus = [g3]
+
+    policy_ports = [22020 + po + idx * 10 for idx in range(len(policy_gpus))]
     return {
-        "gpus": gpus,
+        "gpus": list(gpus),
         "serial_1gpu": False,
         "serial_by_user": False,
-        "policy_gpu": g3,
-        "policy_port": 22020 + po,
-        "policy_gpus": [g3],
-        "policy_ports": [22020 + po],
+        "policy_gpu": policy_gpus[0],
+        "policy_port": policy_ports[0],
+        "policy_gpus": policy_gpus,
+        "policy_ports": policy_ports,
         "policy_mem": 0.82,
         "policy_bs": 128,
         "judge_proxy_port": 30099 + po,

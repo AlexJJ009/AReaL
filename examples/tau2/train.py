@@ -181,7 +181,9 @@ def validate_tau2_recipe(
         )
     if config.train_batch_episodes is None:
         raise ValueError("train_batch_episodes must be frozen explicitly")
-    flexible_grpo = config.algorithm == "grpo" and bool(config.train_task_packs)
+    flexible_grpo = config.algorithm in ("grpo", "gigpo") and bool(
+        config.train_task_packs
+    )
     if flexible_grpo:
         samples = config.gconfig.n_samples
         if (
@@ -190,7 +192,7 @@ def validate_tau2_recipe(
             or config.train_batch_episodes % samples
         ):
             raise ValueError(
-                "Multi-pack GRPO requires n_samples >= 2 dividing train_batch_episodes"
+                "Multi-pack GRPO/GiGPO requires n_samples >= 2 dividing train_batch_episodes"
             )
         prompt_groups = config.train_batch_episodes // samples
     else:
@@ -215,7 +217,7 @@ def validate_tau2_recipe(
         raise ValueError(
             "domain_effective_episodes must cover selected domains exactly"
         )
-    expected_samples = 8 if config.algorithm == "grpo" else 1
+    expected_samples = 8 if config.algorithm in ("grpo", "gigpo") else 1
     if not flexible_grpo and config.gconfig.n_samples != expected_samples:
         raise ValueError(
             f"{config.algorithm} requires gconfig.n_samples={expected_samples}"
@@ -302,9 +304,14 @@ def validate_tau2_recipe(
         validate_vapo_contract(config, evaluation=evaluation)
     elif config.critic is not None or actor.use_direct_dis_loss:
         raise ValueError("Non-SAO paths must not silently enable the SAO critic/DIS")
-    if config.algorithm == "grpo":
+    if config.algorithm in ("grpo", "gigpo"):
         normalization = actor.reward_norm
-        if normalization is None or (
+        if config.algorithm == "gigpo":
+            if not actor.gigpo or normalization is not None:
+                raise ValueError(
+                    "GiGPO requires actor.gigpo=True and actor.reward_norm=None"
+                )
+        elif normalization is None or (
             normalization.mean_level,
             normalization.std_level,
             normalization.group_size,
@@ -314,16 +321,17 @@ def validate_tau2_recipe(
             )
         if (
             actor.adv_norm is not None
+            or actor.critic_gae_lambda is not None
             or config.ref is not None
             or config.teacher is not None
             or actor.kl_ctl != 0
         ):
             raise ValueError(
-                "GRPO recipe uses no extra advantage normalization, ref, teacher or KL"
+                "GRPO/GiGPO recipe uses no extra advantage normalization, critic_gae_lambda, ref, teacher or KL"
             )
         if not actor.use_decoupled_loss or not actor.recompute_logprob:
             raise ValueError(
-                "Async GRPO requires decoupled loss and recomputed logprobs"
+                "Async GRPO/GiGPO requires decoupled loss and recomputed logprobs"
             )
         rejection = actor.rejection_sampling
         if rejection is None or (
@@ -333,7 +341,7 @@ def validate_tau2_recipe(
             rejection.upper,
             rejection.lower,
         ) != ("token", "mask", "ratio", 5.0, None):
-            raise ValueError("Async GRPO requires token ratio rejection above 5")
+            raise ValueError("Async GRPO/GiGPO requires token ratio rejection above 5")
     if config.train_task_packs and config.algorithm == "sao":
         from scripts.tau2.train_critic_head import validate_head_config
 
@@ -839,7 +847,7 @@ def main(
         Tau2SyncTrainer,
     )
 
-    use_native_async_eval = config.algorithm in ("grpo", "ppo", "vapo") or (
+    use_native_async_eval = config.algorithm in ("grpo", "gigpo", "ppo", "vapo") or (
         config.algorithm == "sao"
         and config.experiment_mode != "qualification"
         and valid_dataset is not None
@@ -914,6 +922,8 @@ def main(
             critic_user_scenario=True,
             critic_tokenizer_path=config.tokenizer_path,
         )
+    if config.algorithm == "gigpo":
+        workflow_kwargs["gigpo"] = True
     from areal.utils.stats_logger import StatsLogger
 
     log_path = StatsLogger.get_log_path(
@@ -938,6 +948,7 @@ def main(
     eval_workflow_kwargs.pop("user_td_beta", None)
     eval_workflow_kwargs.pop("user_boundary_detector", None)
     eval_workflow_kwargs.pop("user_td_beta_flagged", None)
+    eval_workflow_kwargs.pop("gigpo", None)
     eval_workflow_kwargs["timeout"] = config.eval_episode_timeout_seconds
     # The evaluator binds evaluation=True and a per-run attempt-record directory.
     eval_workflow_kwargs.pop("trajectory_dir")

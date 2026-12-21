@@ -167,6 +167,10 @@ def replay_train_argv(
 
     # `--check-config` keeps scripts/tau2/run.sh out of the CUDA runtime setup and
     # the API-key load; it is stripped again before the golden comparison.
+    model_ovrs_line = next(
+        (ln for ln in pod_cmd.splitlines() if ln.startswith("MODEL_CLI_OVRS=(")),
+        "MODEL_CLI_OVRS=()",
+    )
     preamble = "\n".join(
         [
             "set -euo pipefail",
@@ -177,6 +181,7 @@ def replay_train_argv(
             'mkdir -p "$STUDY_ROOT"',
             "TRAIN_JUDGE_OVRS=()",
             "JUDGE_OVRS=()",
+            model_ovrs_line,
             "EXTRA_CLI_OVRS=(--check-config)",
             # Stands in for the pod's GPU precheck result; some launchers derive
             # TAU2_TRAIN_GPUS from it in a pod-level export.
@@ -216,7 +221,7 @@ def _ppo_override_array(pod_cmd: str) -> str:
     setup. Judge overrides are resolved at pod runtime behind a reachability
     probe; the replay preamble defines those arrays as empty.
     """
-    for name in ("PPO_4GPU_OVRS", "TRAIN_4GPU_OVRS"):
+    for name in ("PPO_TRAIN_OVRS", "PPO_4GPU_OVRS", "TRAIN_4GPU_OVRS"):
         start = pod_cmd.find(f"\n{name}=(")
         if start == -1:
             continue
@@ -271,7 +276,14 @@ def _runner_common(ckpt_every: int) -> list[str]:
     ]
 
 
-_PPO_4GPU = [
+_PPO_DEFAULT_3GPU = [
+    "offline_eval_only=true",
+    "cluster.n_gpus_per_node=3",
+    "rollout.backend=sglang:d1p1t1",
+    "actor.backend=fsdp:d2p1t1",
+]
+
+_PPO_6GPU_POD_4GPU = [
     "offline_eval_only=true",
     "cluster.n_gpus_per_node=4",
     "rollout.backend=sglang:d1p1t1",
@@ -293,13 +305,14 @@ def _ua_arm(
     agg_mode: str,
     seq_min_tokens: int = 0,
     user_adv_norm: str = "false",
-    ckpt_every: int = 20,
+    ckpt_every: int = 10,
     warm: bool = True,
+    ppo_gpu_ovrs: list[str] = _PPO_DEFAULT_3GPU,
 ) -> tuple[str, tuple[str, ...]]:
     overrides = [
         *_runner_common(ckpt_every),
         f"total_train_epochs={epochs}",
-        *_PPO_4GPU,
+        *ppo_gpu_ovrs,
         *_domain_overrides(domain),
         "critic_user_memory=true",
         "critic_user_scenario=true",
@@ -320,13 +333,15 @@ def _ua_arm(
     return _MULTI, tuple(sorted(overrides))
 
 
-def _warmup_arm(domain: str) -> tuple[str, tuple[str, ...]]:
+def _warmup_arm(
+    domain: str, *, ppo_gpu_ovrs: list[str] = _PPO_DEFAULT_3GPU
+) -> tuple[str, tuple[str, ...]]:
     epochs = 6 if domain == "retail" else 2
     bias = "0.39" if domain == "retail" else "0.35"
     overrides = [
         *_runner_common(30),
         f"total_train_epochs={epochs}",
-        *_PPO_4GPU,
+        *ppo_gpu_ovrs,
         *_domain_overrides(domain),
         "critic_user_memory=true",
         "critic_user_scenario=true",
@@ -341,12 +356,17 @@ def _warmup_arm(domain: str) -> tuple[str, tuple[str, ...]]:
 
 
 def _whiten_arm(
-    domain: str, *, config: str, epochs: int, grad_cos: int
+    domain: str,
+    *,
+    config: str,
+    epochs: int,
+    grad_cos: int,
+    ppo_gpu_ovrs: list[str] = _PPO_DEFAULT_3GPU,
 ) -> tuple[str, tuple[str, ...]]:
     overrides = [
-        *_runner_common(20),
+        *_runner_common(10),
         f"total_train_epochs={epochs}",
-        *_PPO_4GPU,
+        *ppo_gpu_ovrs,
         *_domain_overrides(domain),
         "critic_user_memory=false",
         "critic_user_scenario=false",
@@ -456,15 +476,21 @@ def test_submit_tau2_train_config_loading_matches_golden(
 
 
 @pytest.mark.parametrize("domain", ["retail", "mixed"])
-def test_submit_tau2_train_grpo_arm_config_loading(tmp_path: Path, domain: str):
-    """The GRPO arm routes through run_tau2_grpo.sh with its own epoch budget."""
+@pytest.mark.parametrize(
+    "arm_kind", ["grpo_3user_groupmixed", "gigpo_3user_groupmixed"]
+)
+def test_submit_tau2_train_grpo_and_gigpo_arm_config_loading(
+    tmp_path: Path, domain: str, arm_kind: str
+):
+    """GRPO and GiGPO arms route through run_tau2_grpo.sh on 4 GPUs (ckpt_every=10)."""
+    algo = "gigpo" if arm_kind.startswith("gigpo") else "grpo"
     pod_cmd = capture_pod_cmd(
         tmp_path,
         "scripts/train/submit_tau2_train.sh",
         "--domain",
         domain,
         "--arm",
-        "grpo_3user_groupmixed",
+        arm_kind,
         "--node-tag",
         NODE_TAG,
         "--dry-run",
@@ -473,26 +499,68 @@ def test_submit_tau2_train_grpo_arm_config_loading(tmp_path: Path, domain: str):
         tmp_path,
         pod_cmd,
         warmup_arm=_warmup_arm_name(domain),
-        arm_name=f"{domain}-grpo-3user-groupmixed",
+        arm_name=f"{domain}-{algo}-3user-groupmixed",
         warm_ready=True,
     )
     assert len(argvs) == 1
     config, overrides = normalize(argvs[0])
-    # run_tau2_grpo.sh's 3user-groupmixed preset reuses the multi-user recipe and
-    # switches the algorithm through an override rather than a separate file.
     assert config == _MULTI
-    assert "algorithm=grpo" in overrides
+    assert f"algorithm={algo}" in overrides
     assert "critic=null" in overrides
+    if algo == "gigpo":
+        assert "actor.reward_norm=null" in overrides
+        assert "+actor.reward_norm.mean_level=group" not in overrides
+    else:
+        assert "+actor.reward_norm.mean_level=group" in overrides
     expected_epochs = (
         "total_train_epochs=3" if domain == "retail" else "total_train_epochs=1"
     )
     assert expected_epochs in overrides
     assert "offline_eval_only=true" in overrides
-    assert "cluster.n_gpus_per_node=4" in overrides
+    assert "cluster.n_gpus_per_node=3" in overrides
+    assert "rollout.backend=sglang:d1p1t1" in overrides
+    assert "actor.backend=fsdp:d2p1t1" in overrides
     assert "user_memory_enabled=true" in overrides
     assert "user_grad_cosine_freq=10" in overrides
-    assert "saver.freq_steps=20" in overrides
-    assert "recover.freq_steps=20" in overrides
+    assert "saver.freq_steps=10" in overrides
+    assert "recover.freq_steps=10" in overrides
+
+
+def test_submit_tau2_train_6gpu_and_qwen3_8b_overrides(tmp_path: Path):
+    """`--gpus 6` and `--actor-model qwen3-8b` emit the expected backends and TMS flags."""
+    pod_cmd = capture_pod_cmd(
+        tmp_path,
+        "scripts/train/submit_tau2_train.sh",
+        "--domain",
+        "retail",
+        "--gpus",
+        "6",
+        "--actor-model",
+        "qwen3-8b",
+        "--arm",
+        "base_3user_whiten",
+        "--node-tag",
+        "0111",
+        "--dry-run",
+    )
+    assert 'wait_for_gpfs_headroom "230"' in pod_cmd
+    argvs = replay_train_argv(
+        tmp_path,
+        pod_cmd,
+        warmup_arm="warmup-uacritic-3user-retail-s30-qwen3-8b",
+        arm_name="retail-base-3user-whiten-qwen3-8b",
+        warm_ready=True,
+    )
+    assert len(argvs) == 1
+    config, overrides = normalize(argvs[0])
+    assert config == _MULTI
+    assert "cluster.n_gpus_per_node=4" in overrides
+    assert "actor.backend=fsdp:d3p1t1" in overrides
+    assert "enable_offload=true" in overrides
+    assert "critic.offload=true" in overrides
+    assert "actor.per_episode_microbatching=true" in overrides
+    assert "critic.per_episode_microbatching=true" in overrides
+    assert "saver.freq_steps=10" in overrides
 
 
 def test_golden_pin_detects_a_dropped_override(tmp_path: Path):
@@ -526,7 +594,7 @@ def test_submit_tau2_train_checkpoint_every_flows_into_save_cadence(tmp_path: Pa
         "--arm",
         "uacritic_userseq128",
         "--checkpoint-every",
-        "10",
+        "20",
         "--node-tag",
         NODE_TAG,
         "--dry-run",
@@ -540,7 +608,7 @@ def test_submit_tau2_train_checkpoint_every_flows_into_save_cadence(tmp_path: Pa
     )
     _, overrides = normalize(argvs[0])
     for key in ("saver", "recover", "evaluator"):
-        assert f"{key}.freq_steps=10" in overrides
+        assert f"{key}.freq_steps=20" in overrides
 
 
 # --------------------------------------------------------------------------- #
@@ -1269,7 +1337,7 @@ def test_tau2_vapo_contract_argv_replay_and_seed_isolation(
     assert "total_train_epochs=24" in stage_b_argv
     assert "num_critic_only_steps=0" in stage_b_argv
     assert f"critic.path={fake_warm_critic}" in stage_b_argv
-    assert "saver.freq_steps=20" in stage_b_argv
+    assert "saver.freq_steps=10" in stage_b_argv
 
     # Qwen3-8B τ² VAPO contract, full load_expr_config check, and 6-GPU RJob dry-run:
     argv_dump_8b = tmp_path / "vapo_argv_8b.jsonl"
@@ -1351,10 +1419,150 @@ def test_tau2_vapo_contract_argv_replay_and_seed_isolation(
         "--dry-run",
     )
     assert 'export TAU2_ACTOR_MODEL="qwen3-8b"' in pod_8b
-    assert 'wait_for_gpfs_headroom "130"' in pod_8b
+    assert 'wait_for_gpfs_headroom "230"' in pod_8b
+    assert '--best-metric "retail"' in pod_8b
     assert 'WARMUP_ROOT="$STUDY_ROOT/warmup-vapo-3user-retail-s30-qwen3-8b"' in pod_8b
     assert 'RUN_ROOT="$STUDY_ROOT/retail-vapo-3user-w30-qwen3-8b"' in pod_8b
     subprocess.run(["bash", "-n"], input=pod_8b, text=True, check=True)
+
+    # Also verify τ² GiGPO config contract & concat observation UUID-stripping on CPU:
+    gigpo_cfg, _ = load_expr_config(
+        [
+            "--config",
+            str(REPO_ROOT / "examples/tau2/config_multi_user_ppo.yaml"),
+            "algorithm=gigpo",
+            "critic=null",
+            "domains=[retail]",
+            "eval_domains=[airline,retail]",
+            "econfig.domain=mixed",
+            "econfig.user_sampling=group_mixed",
+            "user_loss_agg_mode=none",
+            "critic_user_memory=false",
+            "critic_user_scenario=false",
+            "train_batch_episodes=128",
+            "train_dataset.batch_size=16",
+            "gconfig.n_samples=8",
+            "rollout.max_concurrent_rollouts=32",
+            "rollout.queue_size=64",
+            "offline_eval_only=true",
+            "cluster.n_gpus_per_node=3",
+            "rollout.backend=sglang:d1p1t1",
+            "actor.backend=fsdp:d2p1t1",
+            "actor.kl_ctl=0.0",
+            "actor.eps_clip=0.2",
+            "actor.eps_clip_higher=0.28",
+            "actor.adv_norm=null",
+            "actor.critic_gae_lambda=null",
+            "actor.reward_norm=null",
+            "actor.per_episode_microbatching=true",
+        ],
+        Tau2PPOConfig,
+    )
+    assert gigpo_cfg.actor.gigpo is True
+    assert gigpo_cfg.critic is None
+    assert gigpo_cfg.actor.reward_norm is None
+    assert train.validate_tau2_recipe(gigpo_cfg) == ("retail",)
+
+    # Negative guard: GiGPO must reject non-null reward_norm!
+    bad_gigpo = copy.deepcopy(gigpo_cfg)
+    bad_gigpo.actor.gigpo = False
+    with pytest.raises(ValueError, match="GiGPO requires"):
+        train.validate_tau2_recipe(bad_gigpo)
+
+    # Verify InteractionWithTokenLogpReward canonical observation stripping & cross-user clustering:
+    import torch
+
+    from examples.colbench.gigpo import token_advantages
+
+    from areal.api.io_struct import ModelResponse
+    from areal.experimental.openai.types import (
+        AgentWorkflowResult,
+        InteractionWithTokenLogpReward,
+    )
+    from areal.utils.data import concat_padded_tensors
+
+    def _mk_leaf(
+        u_msg: str, uuid_s: str, tool_out: str, rew: float, tkey: str = "retail:t1"
+    ):
+        t0 = [
+            {"role": "system", "content": "sys"},
+            {"role": "assistant", "content": "Hi!"},
+            {"role": "user", "content": u_msg},
+        ]
+        n0 = InteractionWithTokenLogpReward(
+            messages=t0,
+            chat_template_type="concat",
+            output_message_list=[
+                {"role": "assistant", "content": "", "tool_calls": [{"id": uuid_s}]}
+            ],
+            model_response=ModelResponse(
+                input_tokens=[1, 2],
+                output_tokens=[10, 11],
+                output_logprobs=[-0.1, -0.2],
+                output_versions=[0, 0],
+            ),
+        )
+        t1 = [
+            *t0,
+            *n0.output_message_list,
+            {"role": "tool", "tool_call_id": uuid_s, "content": tool_out},
+        ]
+        n1 = InteractionWithTokenLogpReward(
+            messages=t1,
+            parent=n0,
+            chat_template_type="concat",
+            output_message_list=[{"role": "assistant", "content": "Done"}],
+            model_response=ModelResponse(
+                input_tokens=[1, 2, 10, 11, 20],
+                output_tokens=[30, 31],
+                output_logprobs=[-0.1, -0.1],
+                output_versions=[0, 0],
+            ),
+            reward=rew,
+        )
+        n1.apply_episode_result(
+            AgentWorkflowResult(
+                reward=rew,
+                terminated=True,
+                truncated=False,
+                bootstrap_mask=False,
+                stop_reason="stop",
+                metadata={"gigpo": True, "gigpo_task_key": tkey},
+            ),
+            episode_id=1,
+        )
+        return n1.to_tensor_dict()
+
+    grp = concat_padded_tensors(
+        [
+            _mk_leaf("UserA hello", "call_1", '{"uid":"u42"}', 1.0),
+            _mk_leaf("UserB hi", "call_2", '{"uid":"u42"}', 1.0),
+            _mk_leaf("UserA hello", "call_3", '{"uid":"u42"}', 0.0),
+            _mk_leaf("UserB hi", "call_4", '{"uid":"u42"}', 0.0),
+        ]
+    )
+    adv, gstats = token_advantages(
+        grp["rewards"], grp["gigpo_observations"], grp["turn_ids"], grp["loss_mask"]
+    )
+    assert gstats["gigpo/first_nonzero"] == 4.0
+    assert gstats["gigpo/later_cross_nonzero"] == 4.0
+    assert torch.all(adv[~grp["loss_mask"].bool()] == 0.0)
+    assert torch.all(adv[0][grp["loss_mask"][0].bool()] > 0.0)
+    assert torch.all(adv[2][grp["loss_mask"][2].bool()] < 0.0)
+
+    bad_grp = concat_padded_tensors(
+        [
+            _mk_leaf("UserA hello", "call_1", '{"uid":"u42"}', 1.0, "retail:t1"),
+            _mk_leaf("UserA hello", "call_2", '{"uid":"u42"}', 0.0, "retail:t2"),
+        ]
+    )
+    with pytest.raises(ValueError, match="different τ² tasks"):
+        token_advantages(
+            bad_grp["rewards"],
+            bad_grp["gigpo_observations"],
+            bad_grp["turn_ids"],
+            bad_grp["loss_mask"],
+        )
 
 
 def test_fsdp_forward_backward_batch_releases_logits_before_backward():

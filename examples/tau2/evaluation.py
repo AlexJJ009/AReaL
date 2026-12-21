@@ -3,10 +3,12 @@
 
 import json
 import time
+from collections import Counter
 from copy import deepcopy
 from functools import partial
 from pathlib import Path
 
+from examples.colbench.gigpo import token_advantages
 from examples.tau2.api_reliability import Tau2ApiStatsMixin
 from examples.tau2.official_runner import (
     INFRASTRUCTURE_ERROR,
@@ -17,6 +19,7 @@ from examples.tau2.official_runner import (
 
 from areal import PPOTrainer
 from areal.api.cli_args import SGLangConfig
+from areal.infra.rpc.rtensor import RTensor
 from areal.trainer.async_eval import AsyncEvalPPOTrainer
 from areal.trainer.rollout_batch import (
     FiniteEpochBatcher,
@@ -228,11 +231,33 @@ class Tau2AsyncEvalTrainer(Tau2ApiStatsMixin, AsyncEvalPPOTrainer):
             )
             if superseded and hasattr(self.actor, "clear_batches"):
                 self.actor.clear_batches(superseded)
+        gigpo_stats: Counter[str] = Counter()
+        if self.config.algorithm == "gigpo":
+            min_group = max(2, self.config.resolve_min_usable_group_size())
+            if any(group_episode_count(group) < min_group for group in groups):
+                raise ValueError(
+                    f"GiGPO requires prompt groups with >= {min_group} rollouts"
+                )
+            metadata = [group.pop("gigpo_observations") for group in groups]
+            inputs = RTensor.localize(
+                [
+                    (group["rewards"], obs, group["turn_ids"], group["loss_mask"])
+                    for group, obs in zip(groups, metadata, strict=True)
+                ]
+            )
+            for group, tensors in zip(groups, inputs, strict=True):
+                group["gigpo_advantages"], stats = token_advantages(*tensors)
+                gigpo_stats.update(stats)
+            if any(isinstance(obs, RTensor) for obs in metadata) and hasattr(
+                self.actor, "clear_batches"
+            ):
+                self.actor.clear_batches(metadata)
         physical, padding = pad_groups_for_dispatch(
             groups, self.actor.parallel_strategy.dp_size
         )
         generator = getattr(self.rollout, "data_generator", None)
         self._batch_counts = {
+            **gigpo_stats,
             "tau2_batch/real_prompts": len(groups),
             # Groups may have lost members after retries (ADR 0011).
             "tau2_batch/real_episodes": sum(map(group_episode_count, groups)),

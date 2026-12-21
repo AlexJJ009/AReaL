@@ -857,3 +857,142 @@ def test_tau2_vapo_standalone_contract_seed_isolation_and_6gpu_rjob_dryrun(
     assert "critic.offload=true" in captured_8b["argv"]
     assert "actor.per_episode_microbatching=true" in captured_8b["argv"]
     assert "critic.per_episode_microbatching=true" in captured_8b["argv"]
+
+
+def test_tau2_gigpo_concat_observations_strip_tool_call_uuids_and_cluster_cross_user():
+    """τ² GiGPO must cluster identical DB tool JSONs across different user simulators & UUIDs."""
+    import torch
+
+    from examples.colbench.gigpo import STEP_GAMMA, token_advantages
+
+    from areal.api.io_struct import ModelResponse
+    from areal.experimental.openai.types import (
+        AgentWorkflowResult,
+        InteractionWithTokenLogpReward,
+    )
+    from areal.utils.data import concat_padded_tensors
+
+    def _build_two_turn_leaf(
+        *,
+        opening_user_msg: str,
+        tool_call_uuid: str,
+        tool_json: str,
+        reward: float,
+        task_key: str = "retail:task_42",
+    ) -> dict[str, torch.Tensor]:
+        sys_msg = {"role": "system", "content": "Retail policy instructions"}
+        greet_msg = {"role": "assistant", "content": "Hi! How can I help you today?"}
+        u0_msg = {"role": "user", "content": opening_user_msg}
+        t0_msgs = [sys_msg, greet_msg, u0_msg]
+        node0 = InteractionWithTokenLogpReward(
+            messages=t0_msgs,
+            chat_template_type="concat",
+            output_message_list=[
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{"id": tool_call_uuid}],
+                }
+            ],
+            model_response=ModelResponse(
+                input_tokens=[1, 2, 3],
+                output_tokens=[10, 11],
+                output_logprobs=[-0.1, -0.2],
+                output_versions=[0, 0],
+            ),
+        )
+        tool_msg = {
+            "role": "tool",
+            "tool_call_id": tool_call_uuid,
+            "content": tool_json,
+        }
+        t1_msgs = [*t0_msgs, *node0.output_message_list, tool_msg]
+        node1 = InteractionWithTokenLogpReward(
+            messages=t1_msgs,
+            parent=node0,
+            chat_template_type="concat",
+            output_message_list=[{"role": "assistant", "content": "Done!"}],
+            model_response=ModelResponse(
+                input_tokens=[1, 2, 3, 10, 11, 20, 21],
+                output_tokens=[30, 31, 32],
+                output_logprobs=[-0.1, -0.1, -0.1],
+                output_versions=[0, 0, 0],
+            ),
+            reward=reward,
+        )
+        node1.apply_episode_result(
+            AgentWorkflowResult(
+                reward=reward,
+                terminated=True,
+                truncated=False,
+                bootstrap_mask=False,
+                stop_reason="stop",
+                metadata={"gigpo": True, "gigpo_task_key": task_key},
+            ),
+            episode_id=1,
+        )
+        return node1.to_tensor_dict()
+
+    # 4 rollouts in a group_mixed batch: 2 with user A, 2 with user B.
+    # All 4 call find_user_id and receive the exact same DB output `sara_doe_496`
+    # under 4 different random tool_call_id UUIDs!
+    r0 = _build_two_turn_leaf(
+        opening_user_msg="Hi, I am Sara Doe.",
+        tool_call_uuid="call_uuid_001",
+        tool_json='{"user_id":"sara_doe_496"}',
+        reward=1.0,
+    )
+    r1 = _build_two_turn_leaf(
+        opening_user_msg="Hello, Sara Doe here, need a return.",
+        tool_call_uuid="call_uuid_002",
+        tool_json='{"user_id":"sara_doe_496"}',
+        reward=1.0,
+    )
+    r2 = _build_two_turn_leaf(
+        opening_user_msg="Hi, I am Sara Doe.",
+        tool_call_uuid="call_uuid_003",
+        tool_json='{"user_id":"sara_doe_496"}',
+        reward=0.0,
+    )
+    r3 = _build_two_turn_leaf(
+        opening_user_msg="Hello, Sara Doe here, need a return.",
+        tool_call_uuid="call_uuid_004",
+        tool_json='{"user_id":"sara_doe_496"}',
+        reward=0.0,
+    )
+    group = concat_padded_tensors([r0, r1, r2, r3])
+    adv, stats = token_advantages(
+        group["rewards"],
+        group["gigpo_observations"],
+        group["turn_ids"],
+        group["loss_mask"],
+    )
+    assert adv.shape == group["loss_mask"].shape
+    # Turn 0 clusters into {r0, r2} (User A) and {r1, r3} (User B), both nonzero!
+    assert stats["gigpo/first_actions"] == 4.0
+    assert stats["gigpo/first_nonzero"] == 4.0
+    # Turn 1 clusters ALL 4 rollouts across User A + User B despite 4 distinct UUIDs!
+    assert stats["gigpo/later_cross_actions"] == 4.0
+    assert stats["gigpo/later_cross_nonzero"] == 4.0
+    # Prompt tokens (loss_mask == 0) strictly get 0 advantage; winners > 0, losers < 0.
+    assert torch.all(adv[~group["loss_mask"].bool()] == 0.0)
+    assert torch.all(adv[0][group["loss_mask"][0].bool()] > 0.0)
+    assert torch.all(adv[2][group["loss_mask"][2].bool()] < 0.0)
+    assert STEP_GAMMA == 0.95
+
+    # Negative check: mixing two different tasks in one GiGPO prompt group must fail!
+    bad = _build_two_turn_leaf(
+        opening_user_msg="Hi, I am Sara Doe.",
+        tool_call_uuid="call_uuid_999",
+        tool_json='{"user_id":"sara_doe_496"}',
+        reward=1.0,
+        task_key="retail:different_task",
+    )
+    bad_group = concat_padded_tensors([r0, bad])
+    with pytest.raises(ValueError, match="different τ² tasks"):
+        token_advantages(
+            bad_group["rewards"],
+            bad_group["gigpo_observations"],
+            bad_group["turn_ids"],
+            bad_group["loss_mask"],
+        )

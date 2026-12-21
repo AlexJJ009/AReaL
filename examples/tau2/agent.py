@@ -655,6 +655,7 @@ class Tau2AgentWorkflow:
         critic_user_scenario: bool = False,
         critic_tokenizer_path: str | None = None,
         user_reliability_weight: bool = False,
+        gigpo: bool = False,
     ):
         if econfig is None:
             econfig = Tau2EnvConfig()
@@ -675,6 +676,7 @@ class Tau2AgentWorkflow:
         self.user_reliability_weight = user_reliability_weight
         self.critic_user_scenario = critic_user_scenario
         self.critic_tokenizer_path = critic_tokenizer_path
+        self.gigpo = bool(gigpo) and not self.evaluation
         if critic_user_scenario:
             if user_boundary_detector is not None:
                 raise ValueError(
@@ -713,6 +715,7 @@ class Tau2AgentWorkflow:
                 "retry_delay": self.retry_delay,
                 "evaluation": self.evaluation,
                 "trajectory_dir": self.trajectory_dir,
+                "gigpo": self.gigpo,
             },
         )
 
@@ -1004,6 +1007,11 @@ class Tau2AgentWorkflow:
             reliability_metadata["user_reliability_id"] = scenario_id(
                 {**data, "domain": domain, "task_id": task_id}
             )
+        gigpo_metadata = (
+            {"gigpo": True, "gigpo_task_key": f"{domain}:{task_id}"}
+            if self.gigpo
+            else {}
+        )
         from examples.tau2.user_memory import episode_behavior_flags
 
         return AgentWorkflowResult(
@@ -1025,5 +1033,6 @@ class Tau2AgentWorkflow:
                 **boundary_metadata,
                 **scenario_metadata,
                 **reliability_metadata,
+                **gigpo_metadata,
             },
         )

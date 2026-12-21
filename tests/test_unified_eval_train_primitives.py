@@ -48,12 +48,29 @@ def test_plan_eval_layout_3gpu_and_4gpu_with_port_offset():
 
     lay4_ext = uc.plan_eval_layout("external", [0, 1, 2, 3], user_order=seen)
     assert lay4_ext["serial_by_user"] is False
-    assert lay4_ext["policy_gpu"] == 3
+    assert lay4_ext["policy_gpu"] == 1
+    assert lay4_ext["policy_gpus"] == [1, 2, 3]
+    assert lay4_ext["policy_ports"] == [22020, 22030, 22040]
     assert lay4_ext["judge_slot"] is None
-    assert sorted(lay4_ext["user_slots"]) == [0, 1, 2]
+    assert sorted(lay4_ext["user_slots"]) == [0]
+    assert sum(frac for _, frac, _ in lay4_ext["user_slots"][0]) <= 0.87
     assert {u for items in lay4_ext["user_slots"].values() for u, _, _ in items} == set(
         seen
     )
+
+    lay4_seen_fp8 = uc.plan_eval_layout("local-fp8", [0, 1, 2, 3], user_order=seen)
+    assert sorted(lay4_seen_fp8["user_slots"]) == [0]
+    assert lay4_seen_fp8["judge_slot"]["gpu"] == 1
+    assert lay4_seen_fp8["policy_gpus"] == [2, 3]
+
+    lay4_unseen_ext = uc.plan_eval_layout("external", [0, 1, 2, 3], user_order=unseen4)
+    assert sorted(lay4_unseen_ext["user_slots"]) == [0, 1]
+    assert lay4_unseen_ext["policy_gpus"] == [2, 3]
+    assert {
+        u for items in lay4_unseen_ext["user_slots"].values() for u, _, _ in items
+    } == set(unseen4)
+    for g, items in lay4_unseen_ext["user_slots"].items():
+        assert sum(frac for _, frac, _ in items) <= 0.87, f"GPU {g} over budget"
 
     lay4_8b = uc.plan_eval_layout(
         "local-8b", [4, 5, 6, 7], user_order=unseen4, port_offset=4000
@@ -210,6 +227,59 @@ def test_prune_tau2_ckpts_best_latest_enforces_completeness_and_prunes(tmp_path)
     assert not rec_dir.exists()
     assert (run_root / "eval_curve_summary.json").is_file()
     assert (run_root / "eval_curve_summary.md").is_file()
+
+
+def test_prune_tau2_retail_only_best_metric_ignores_untrained_airline_noise(tmp_path):
+    arm = "retail-grpo-3user-groupmixed-qwen3-8b"
+    run_root = tmp_path / "ppo-runs" / "user-aware-ppo" / arm
+    tau2_out = tmp_path / "eval-runs" / "tau2"
+    seen_users = ("qwen3-4b", "qwen35-4b", "qwen38-27b")
+
+    # Step 60 has higher overall score solely from lucky untrained Airline (0.190),
+    # whereas Step 80 has higher trained Retail score (0.467 vs 0.448).
+    curve = [
+        (59, 60, 0.190, 0.448, 0.362),
+        (79, 80, 0.150, 0.467, 0.361),
+        (119, 120, 0.140, 0.440, 0.340),
+    ]
+    for gs, step_num, air, ret, overall in curve:
+        cname = f"epoch0epochstep{gs}globalstep{gs}"
+        d = run_root / "checkpoints" / "root" / "exp" / arm / "default" / cname
+        d.mkdir(parents=True)
+        (d / "config.json").write_text("{}")
+        for u in seen_users:
+            cell = tau2_out / f"{arm}-step{step_num}__{u}"
+            cell.mkdir(parents=True)
+            (cell / "summary.json").write_text(
+                json.dumps(
+                    {
+                        "status": "complete",
+                        "by_domain": {
+                            "airline": {"pass1_mean": air},
+                            "retail": {"pass1_mean": ret},
+                        },
+                        "official": {"overall": {"avg_reward": overall}},
+                    }
+                )
+            )
+    (run_root / "config.yaml").write_text("domains:\n  - retail\n", encoding="utf-8")
+
+    s_all = tau2_prune.build_tau2_curve_summary(
+        run_root, tau2_out, seen_users=seen_users, best_metric="all"
+    )
+    assert s_all["best_metric"] == "all"
+    assert s_all["best_checkpoint"]["step_num"] == 60
+
+    s_auto = tau2_prune.build_tau2_curve_summary(
+        run_root, tau2_out, seen_users=seen_users, best_metric="auto"
+    )
+    assert s_auto["best_metric"] == "retail"
+    assert s_auto["best_checkpoint"]["step_num"] == 80
+    assert s_auto["selected_ckpt_names"] == [f"{arm}-step80", f"{arm}-step120"]
+    tau2_prune.write_curve_summary_files(run_root, s_auto)
+    assert "Best checkpoint (Seen-3 Macro Retail):" in (
+        run_root / "eval_curve_summary.md"
+    ).read_text(encoding="utf-8")
 
 
 def test_prune_tau2_print_selected_ckpts_keeps_stdout_clean_during_finalize(
@@ -746,9 +816,44 @@ def test_submit_tau2_train_retail_nowarm_6gpu_and_bash_syntax(tmp_path: Path):
         assert f'user_loss_agg_mode="{exp_mode}"' in res.stdout
         assert 'if [[ "0" -eq 1 ]]; then' in res.stdout  # USE_WARMUP=0 skips warmup
         assert 'TAU2_CRITIC_CHECKPOINT_KEEP="1"' in res.stdout
-        assert 'gpus "$EVAL_6_GPUS"' in res.stdout
+        assert 'gpus "$EVAL_GPUS"' in res.stdout
+        assert '--best-metric "retail"' in res.stdout
+        assert 'wait_for_gpfs_headroom "130"' in res.stdout
         assert '--user-max-tokens-map "glm-4.7-flash:512"' in res.stdout
         assert "--user-out-roots" in res.stdout
+        assert '--archive-mode "move"' in res.stdout
+
+    # Also verify 8B 4-GPU GiGPO / PPO disk gate (230 GiB) and 8B overrides:
+    gigpo_8b = subprocess.run(
+        [
+            "bash",
+            str(REPO_ROOT / "scripts/train/submit_tau2_train.sh"),
+            "--domain",
+            "retail",
+            "--gpus",
+            "4",
+            "--actor-model",
+            "qwen3-8b",
+            "--arm",
+            "gigpo_3user_groupmixed",
+            "--node-tag",
+            "0111",
+            "--dry-run",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert gigpo_8b.returncode == 0, (
+        f"8B GiGPO failed:\n{gigpo_8b.stderr}\n{gigpo_8b.stdout}"
+    )
+    assert "retail-gigpo-3user-groupmixed-qwen3-8b" in gigpo_8b.stdout
+    assert 'wait_for_gpfs_headroom "230"' in gigpo_8b.stdout
+    assert 'TAU2_CHECKPOINT_EVERY="10"' in gigpo_8b.stdout
+    assert "QWEN38_27B_MEM_FRACTION=0.48" in gigpo_8b.stdout
+    assert "actor.per_episode_microbatching=true" in gigpo_8b.stdout
+    assert "--gpu 4" in gigpo_8b.stdout
 
     # Also verify warmed retail preset syntax and 6-epoch / 0.39 warmup calibration:
     warm = subprocess.run(

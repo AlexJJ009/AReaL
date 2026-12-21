@@ -14,10 +14,17 @@ import torch
 STEP_GAMMA = 0.95
 
 
-def encode_observations(observations: list[str]) -> torch.Tensor:
+def encode_observations(observations: list[str] | dict[str, object]) -> torch.Tensor:
     """Lossless [bytes, 1] transport. RTensor trims the last axis to token length."""
     payload = json.dumps(observations, ensure_ascii=False).encode("utf-8")
     return torch.frombuffer(bytearray(payload), dtype=torch.uint8).unsqueeze(-1)
+
+
+def encode_tau2_observations(task_key: str, observations: list[str]) -> torch.Tensor:
+    """Encode τ² prompt-group identity plus per-turn canonical observations."""
+    if not task_key or not observations:
+        raise ValueError("τ² GiGPO requires a non-empty task_key and observations")
+    return encode_observations({"task_key": task_key, "observations": observations})
 
 
 def _normalize(scores: torch.Tensor) -> torch.Tensor:
@@ -28,7 +35,10 @@ def _normalize(scores: torch.Tensor) -> torch.Tensor:
 
 
 def compute_gigpo_advantages(
-    rewards: torch.Tensor, observations: list[list[str]]
+    rewards: torch.Tensor,
+    observations: list[list[str]],
+    *,
+    require_same_initial_obs: bool = True,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Compute [trajectory, turn] advantages on the controller before DP padding.
 
@@ -44,7 +54,7 @@ def compute_gigpo_advantages(
         raise ValueError(
             "GiGPO requires one reward and at least one observation per trajectory"
         )
-    if len({row[0] for row in observations}) != 1:
+    if require_same_initial_obs and len({row[0] for row in observations}) != 1:
         raise ValueError("GiGPO prompt group contains different initial observations")
 
     lengths = torch.tensor([len(row) for row in observations])
@@ -92,8 +102,28 @@ def token_advantages(
     loss_mask: torch.Tensor,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Broadcast to generated tokens in unshifted rollout coordinates."""
-    observations = [json.loads(row.numpy().tobytes().rstrip(b"\0")) for row in encoded]
-    advantages, stats = compute_gigpo_advantages(rewards, observations)
+    decoded = [json.loads(row.numpy().tobytes().rstrip(b"\0")) for row in encoded]
+    if decoded and isinstance(decoded[0], dict):
+        if not all(
+            isinstance(item, dict)
+            and isinstance(item.get("task_key"), str)
+            and item["task_key"]
+            and isinstance(item.get("observations"), list)
+            for item in decoded
+        ):
+            raise ValueError("Malformed τ² GiGPO observation payload")
+        if len({item["task_key"] for item in decoded}) != 1:
+            raise ValueError("GiGPO prompt group contains different τ² tasks")
+        observations = [item["observations"] for item in decoded]
+        require_same_initial_obs = False
+    else:
+        observations = decoded
+        require_same_initial_obs = True
+    advantages, stats = compute_gigpo_advantages(
+        rewards,
+        observations,
+        require_same_initial_obs=require_same_initial_obs,
+    )
     active = loss_mask.bool()
     for ids, mask, row in zip(turn_ids, active, observations, strict=True):
         if ids[mask].unique_consecutive().tolist() != list(range(len(row))):

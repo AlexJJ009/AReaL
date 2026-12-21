@@ -18,7 +18,7 @@ from importlib.metadata import distribution
 from typing import Any, Literal
 
 Tau2Domain = Literal["airline", "retail", "telecom"]
-Tau2Algorithm = Literal["grpo", "sao", "critic", "ppo", "vapo"]
+Tau2Algorithm = Literal["grpo", "gigpo", "sao", "critic", "ppo", "vapo"]
 
 OFFICIAL_TAU2_REVISION = "b7ea9074c1cba482b30687fecdb5c8425fd6f619"
 OFFICIAL_TAU2_REPOSITORY = "https://github.com/sierra-research/tau2-bench.git"
@@ -216,7 +216,7 @@ def remaining_generation_budget(
 
 
 def rollouts_per_prompt(algorithm: Tau2Algorithm) -> int:
-    if algorithm == "grpo":
+    if algorithm in ("grpo", "gigpo"):
         return GRPO_ROLLOUTS_PER_PROMPT
     if algorithm in ("sao", "critic", "ppo", "vapo"):
         return SAO_ROLLOUTS_PER_PROMPT

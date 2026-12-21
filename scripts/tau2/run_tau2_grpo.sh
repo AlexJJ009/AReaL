@@ -7,9 +7,10 @@
 #   run_tau2_grpo.sh PRESET ARM [retail|mixed] [smoke|formal] [--check-config] [overrides...]
 #
 # Presets:
-#   single-27b        Single frozen Qwen3.8-27B-FP8 user simulator (GPU 0)
-#   3user-groupmixed  SCOPE-style within-group 3-user cycling (sample_idx % K)
-#   3user-promptfixed Prompt-fixed stratified 3-user pool (one user per prompt group)
+#   single-27b             Single frozen Qwen3.8-27B-FP8 user simulator (GPU 0)
+#   3user-groupmixed       SCOPE-style within-group 3-user cycling (sample_idx % K)
+#   gigpo-3user-groupmixed Exact-observation GiGPO on the same 3user-groupmixed pool
+#   3user-promptfixed      Prompt-fixed stratified 3-user pool (one user per prompt group)
 #
 # Domain budgets (matched to PPO 120 steps / ~15k episodes at 16 prompts x 8 rollouts = 128):
 #   retail            domains=[retail], eval_domains=[airline,retail], epochs=3  (120 steps)
@@ -23,7 +24,7 @@ usage() {
 Usage:
   run_tau2_grpo.sh PRESET ARM [retail|mixed] [smoke|formal] [--check-config] [overrides...]
 
-Presets: single-27b | 3user-groupmixed | 3user-promptfixed
+Presets: single-27b | 3user-groupmixed | gigpo-3user-groupmixed | 3user-promptfixed
 Domains: retail (default, 3 epochs = 120 steps) | mixed (1 epoch = 120 steps)
 Modes  : formal (default) | smoke
 
@@ -61,12 +62,19 @@ esac
 
 PASSTHROUGH=("$@")
 
+ALGO="grpo"
+EXP_NAME="tau2-grpo-baseline"
+REWARD_NORM_OVRS=(
+  +actor.reward_norm.mean_level=group
+  +actor.reward_norm.std_level=group
+  +actor.reward_norm.group_size=8
+)
 case "${PRESET}" in
   single-27b)
     CONFIG="config_user_aware_ppo.yaml"
     PRESET_OVR=()
     ;;
-  3user-groupmixed)
+  3user-groupmixed|grpo_3user_groupmixed)
     CONFIG="config_multi_user_ppo.yaml"
     PRESET_OVR=(
       econfig.user_sampling=group_mixed
@@ -75,7 +83,19 @@ case "${PRESET}" in
       critic_user_scenario=false
     )
     ;;
-  3user-promptfixed)
+  gigpo-3user-groupmixed|gigpo_3user_groupmixed)
+    ALGO="gigpo"
+    EXP_NAME="tau2-gigpo-baseline"
+    REWARD_NORM_OVRS=(actor.reward_norm=null)
+    CONFIG="config_multi_user_ppo.yaml"
+    PRESET_OVR=(
+      econfig.user_sampling=group_mixed
+      user_loss_agg_mode=none
+      critic_user_memory=false
+      critic_user_scenario=false
+    )
+    ;;
+  3user-promptfixed|grpo_3user_promptfixed)
     CONFIG="config_multi_user_ppo.yaml"
     PRESET_OVR=(
       econfig.user_sampling=stratified
@@ -85,7 +105,7 @@ case "${PRESET}" in
     )
     ;;
   *)
-    printf 'Unknown GRPO preset: %s (expected single-27b | 3user-groupmixed | 3user-promptfixed)\n' "${PRESET}" >&2
+    printf 'Unknown GRPO/GiGPO preset: %s (expected single-27b | 3user-groupmixed | gigpo-3user-groupmixed | 3user-promptfixed)\n' "${PRESET}" >&2
     exit 2
     ;;
 esac
@@ -117,9 +137,9 @@ export TAU2_CHECKPOINT_KEEP_MODE="${TAU2_CHECKPOINT_KEEP_MODE:-best_latest}"
 export TAU2_BEST_METRIC="${TAU2_BEST_METRIC:-${DEFAULT_BEST_METRIC}}"
 
 exec bash "${REPO_ROOT}/scripts/tau2/run_user_aware_ppo.sh" "${ARM}" "${RUN_MODE}" \
-  algorithm=grpo \
+  "algorithm=${ALGO}" \
   critic=null \
-  experiment_name=tau2-grpo-baseline \
+  "experiment_name=${EXP_NAME}" \
   "${DOMAIN_OVR[@]}" \
   "${PRESET_OVR[@]}" \
   train_batch_episodes=128 \
@@ -135,9 +155,7 @@ exec bash "${REPO_ROOT}/scripts/tau2/run_user_aware_ppo.sh" "${ARM}" "${RUN_MODE
   "actor.eps_clip_higher=${TAU2_GRPO_EPS_CLIP_HIGHER:-0.28}" \
   actor.adv_norm=null \
   actor.critic_gae_lambda=null \
-  +actor.reward_norm.mean_level=group \
-  +actor.reward_norm.std_level=group \
-  +actor.reward_norm.group_size=8 \
+  "${REWARD_NORM_OVRS[@]}" \
   +eval_enable_radix_cache=true \
   "sglang.mem_fraction_static=${TAU2_GRPO_SGLANG_MEM_FRAC:-0.80}" \
   "sglang.max_running_requests=${TAU2_GRPO_SGLANG_MAX_REQ:-128}" \

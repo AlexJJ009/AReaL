@@ -223,6 +223,7 @@ class Tau2ActorConfig(PPOActorConfig):
     # FSDP only: keep each episode in its own microbatch under the token cap.
     per_episode_microbatching: bool = False
     user_adv_norm: bool = False
+    gigpo: bool = False
 
 
 @dataclass
@@ -371,8 +372,11 @@ class Tau2PPOConfig(AsyncEvalPPOConfig):
     def __post_init__(self) -> None:
         super().__post_init__()
         self.validate_user_td_split()
-        if self.algorithm not in ("grpo", "sao", "critic", "ppo", "vapo"):
+        if self.algorithm not in ("grpo", "gigpo", "sao", "critic", "ppo", "vapo"):
             raise ValueError(f"Unsupported τ² algorithm: {self.algorithm}")
+        self.actor.gigpo = self.algorithm == "gigpo"
+        if self.algorithm in ("grpo", "gigpo") and self.critic is not None:
+            raise ValueError(f"{self.algorithm} requires critic=None")
         if self.algorithm == "vapo" and self.critic is None:
             raise ValueError("VAPO requires a learned scalar critic")
         if (

@@ -36,14 +36,17 @@ Usage:
 
 Options:
   --domain <retail|mixed>        Training task pack domain [default: retail]
+  --gpus <4|6>                   Total GPUs for training + post-train Seen-3/Unseen-4 eval [default: 6]
   --arm <3user_ensemble>         VAPO arm [default: 3user_ensemble]
   --actor-model <name>           Actor backbone: qwen3-4b (default) | qwen3-8b
   --warmup-steps <int>           Stage-A blind Value-Pretraining steps [default: 30]
   --warmup-seed <int>            Stage-A randomized shuffle seed [default: 10042] (must != --seed)
   --seed <int>                   Stage-B main RL task seed [default: 42]
-  --checkpoint-every <int>       Checkpoint save cadence in steps [default: 20]
-  --post-train-eval <0|1>        Run Phase 2 6-GPU Seen-3 curve eval + prune [default: 1]
-  --unseen-eval <0|1>            Run Phase 3 6-GPU Unseen-4 eval on best+latest [default: 1]
+  --checkpoint-every <int>       Checkpoint save cadence in steps [default: 10]
+  --best-metric <m>              Seen-3 macro metric for BEST selection (auto|retail|airline|all) [default: auto]
+  --min-free-gib <auto|int>      GPFS free-space precheck gate in GiB [default: auto -> 130 (4B) / 230 (8B)]
+  --post-train-eval <0|1>        Run Phase 2 Seen-3 curve eval + prune [default: 1]
+  --unseen-eval <0|1>            Run Phase 3 Unseen-4 eval on best+latest [default: 1]
   --run-nb <0|1>                 Also run AgentNoiseBench ms200 in Phase 3 [default: 0]
   --judge-mode <mode>            external | local-fp8 | local-8b [default: external]
   --judge-url <url>              External Judge base URL [default: http://100.96.66.174:23010/v1]
@@ -58,12 +61,14 @@ EOF
 
 DO_SUBMIT=0
 DOMAIN="${DOMAIN:-retail}"
+NUM_GPUS="${NUM_GPUS:-6}"
 TARGET_ARM="3user_ensemble"
 TAU2_ACTOR_MODEL="${TAU2_ACTOR_MODEL:-qwen3-4b}"
 WARMUP_STEPS="${WARMUP_STEPS:-30}"
 WARMUP_SEED="${WARMUP_SEED:-10042}"
 MAIN_SEED="${MAIN_SEED:-42}"
-CHECKPOINT_EVERY="${CHECKPOINT_EVERY:-20}"
+CHECKPOINT_EVERY="${CHECKPOINT_EVERY:-10}"
+BEST_METRIC_ARG="${BEST_METRIC_ARG:-auto}"
 POST_TRAIN_EVAL="${POST_TRAIN_EVAL:-1}"
 UNSEEN_EVAL="${UNSEEN_EVAL:-1}"
 POST_EVAL_ARCHIVE_MODE="${POST_EVAL_ARCHIVE_MODE:-move}"
@@ -76,8 +81,8 @@ JUDGE_API_KEY_FILE="${JUDGE_API_KEY_FILE:-/root/phai-data/root-config/phai-dev/h
 PRIORITY="${PRIORITY:-2}"
 NODE_TAG="${NODE_TAG:-}"
 JOB_NAME="${JOB_NAME:-}"
-MIN_FREE_GIB_EXPLICIT="${MIN_FREE_GIB:-}"
-GPFS_WAIT_MAX_SEC="${GPFS_WAIT_MAX_SEC:-1800}"
+MIN_FREE_GIB_EXPLICIT="${MIN_FREE_GIB:-auto}"
+GPFS_WAIT_MAX_SEC="${GPFS_WAIT_MAX_SEC:-21600}"
 
 SEEN_OUT="${SEEN_OUT:-/root/phai-data/lgx/eval-runs/20261129-unified-tau2-noisebench}"
 BATCH1_OUT="${BATCH1_OUT:-/root/phai-data/lgx/eval-runs/20261208-unseen-crossfamily}"
@@ -90,12 +95,15 @@ while [[ $# -gt 0 ]]; do
     --submit) DO_SUBMIT=1; shift ;;
     --dry-run) DO_SUBMIT=0; shift ;;
     --domain) DOMAIN="$2"; shift 2 ;;
+    --gpus) NUM_GPUS="$2"; shift 2 ;;
     --arm) TARGET_ARM="$2"; shift 2 ;;
     --actor-model) TAU2_ACTOR_MODEL="$2"; shift 2 ;;
     --warmup-steps) WARMUP_STEPS="$2"; shift 2 ;;
     --warmup-seed) WARMUP_SEED="$2"; shift 2 ;;
     --seed) MAIN_SEED="$2"; shift 2 ;;
     --checkpoint-every) CHECKPOINT_EVERY="$2"; shift 2 ;;
+    --best-metric) BEST_METRIC_ARG="$2"; shift 2 ;;
+    --min-free-gib) MIN_FREE_GIB_EXPLICIT="$2"; shift 2 ;;
     --post-train-eval) POST_TRAIN_EVAL="$2"; shift 2 ;;
     --unseen-eval) UNSEEN_EVAL="$2"; shift 2 ;;
     --run-nb) RUN_NB="$2"; shift 2 ;;
@@ -130,8 +138,23 @@ if [[ "${WARMUP_SEED}" == "${MAIN_SEED}" ]]; then
   exit 2
 fi
 
+case "${NUM_GPUS}" in
+  4)
+    VAPO_AREAL_GPUS=3
+    VAPO_ACTOR_BACKEND="fsdp:d2p1t1"
+    ;;
+  6)
+    VAPO_AREAL_GPUS=4
+    VAPO_ACTOR_BACKEND="fsdp:d3p1t1"
+    ;;
+  *)
+    echo "ERROR: --gpus must be 4|6 (got ${NUM_GPUS})" >&2
+    exit 2
+    ;;
+esac
+
 MODEL_TAG=""
-DEFAULT_MIN_FREE_GIB=80
+DEFAULT_MIN_FREE_GIB=130
 case "${TAU2_ACTOR_MODEL}" in
   qwen3-4b|4b)
     TAU2_ACTOR_MODEL="qwen3-4b"
@@ -139,14 +162,21 @@ case "${TAU2_ACTOR_MODEL}" in
   qwen3-8b|8b)
     TAU2_ACTOR_MODEL="qwen3-8b"
     MODEL_TAG="-qwen3-8b"
-    DEFAULT_MIN_FREE_GIB=130
+    DEFAULT_MIN_FREE_GIB=230
     ;;
   *)
     echo "ERROR: --actor-model must be qwen3-4b|qwen3-8b (got ${TAU2_ACTOR_MODEL})" >&2
     exit 2
     ;;
 esac
-MIN_FREE_GIB="${MIN_FREE_GIB_EXPLICIT:-${DEFAULT_MIN_FREE_GIB}}"
+if [[ -z "${MIN_FREE_GIB_EXPLICIT}" || "${MIN_FREE_GIB_EXPLICIT}" == "auto" ]]; then
+  MIN_FREE_GIB="${DEFAULT_MIN_FREE_GIB}"
+elif [[ "${MIN_FREE_GIB_EXPLICIT}" =~ ^[0-9]+$ ]]; then
+  MIN_FREE_GIB="${MIN_FREE_GIB_EXPLICIT}"
+else
+  echo "ERROR: --min-free-gib must be auto or integer (got ${MIN_FREE_GIB_EXPLICIT})" >&2
+  exit 2
+fi
 
 case "${DOMAIN}" in
   retail)
@@ -156,7 +186,8 @@ case "${DOMAIN}" in
     MAIN_EPOCHS="24"
     STEPS_PER_EPOCH=5
     WARMUP_BIAS_INIT="0.39"
-    DEFAULT_JOB_BASE="lgx-retail-vapo-3u-w${WARMUP_STEPS}${MODEL_TAG}-6g"
+    DEFAULT_JOB_BASE="lgx-retail-vapo-3u-w${WARMUP_STEPS}${MODEL_TAG}-${NUM_GPUS}g"
+    DEFAULT_BEST_METRIC="retail"
     ;;
   mixed)
     AREAL_PACK="/root/phai-data/lgx/datasets/tau2-packs/areal-all-1982"
@@ -165,13 +196,23 @@ case "${DOMAIN}" in
     MAIN_EPOCHS="8"
     STEPS_PER_EPOCH=15
     WARMUP_BIAS_INIT="0.35"
-    DEFAULT_JOB_BASE="lgx-mixed-vapo-3u-w${WARMUP_STEPS}${MODEL_TAG}-6g"
+    DEFAULT_JOB_BASE="lgx-mixed-vapo-3u-w${WARMUP_STEPS}${MODEL_TAG}-${NUM_GPUS}g"
+    DEFAULT_BEST_METRIC="all"
     ;;
   *)
     echo "ERROR: --domain must be retail|mixed (got ${DOMAIN})" >&2
     exit 2
     ;;
 esac
+
+if [[ "${BEST_METRIC_ARG}" == "auto" ]]; then
+  BEST_METRIC_RESOLVED="${DEFAULT_BEST_METRIC}"
+elif [[ "${BEST_METRIC_ARG}" == "retail" || "${BEST_METRIC_ARG}" == "airline" || "${BEST_METRIC_ARG}" == "all" ]]; then
+  BEST_METRIC_RESOLVED="${BEST_METRIC_ARG}"
+else
+  echo "ERROR: --best-metric must be auto|retail|airline|all (got ${BEST_METRIC_ARG})" >&2
+  exit 2
+fi
 
 case "${RUN_NB}" in
   0|1) ;;
@@ -198,12 +239,20 @@ case "${NODE_TAG}" in
   1745) NODE_TAG="node/gpu-lg-cmc-h-h200-1745.host.h.pjlab.org.cn" ;;
 esac
 
-NUM_GPUS=6
-NUM_CPUS="${NUM_CPUS:-64}"
-if [[ "${TAU2_ACTOR_MODEL}" == "qwen3-8b" ]]; then
-  MEM_MIB="${MEM_MIB:-1146880}"
+if [[ "${NUM_GPUS}" -eq 4 ]]; then
+  NUM_CPUS="${NUM_CPUS:-44}"
+  if [[ "${TAU2_ACTOR_MODEL}" == "qwen3-8b" ]]; then
+    MEM_MIB="${MEM_MIB:-655360}"
+  else
+    MEM_MIB="${MEM_MIB:-524288}"
+  fi
 else
-  MEM_MIB="${MEM_MIB:-786432}"
+  NUM_CPUS="${NUM_CPUS:-64}"
+  if [[ "${TAU2_ACTOR_MODEL}" == "qwen3-8b" ]]; then
+    MEM_MIB="${MEM_MIB:-1146880}"
+  else
+    MEM_MIB="${MEM_MIB:-786432}"
+  fi
 fi
 PRIVILEGED=0
 
@@ -235,6 +284,37 @@ echo "  phase_2_seen3   : enabled=${POST_TRAIN_EVAL} (judge_mode=${JUDGE_MODE}, 
 echo "  phase_3_unseen4 : enabled=${UNSEEN_EVAL} (run_nb=${RUN_NB}, archive_mode=${POST_EVAL_ARCHIVE_MODE})"
 echo "  rjob_spec       : job=${JOB_NAME} gpu=${NUM_GPUS} priority=${PRIORITY} privileged=${PRIVILEGED} node_tag=${NODE_TAG:-<any>}"
 
+if [[ "${NUM_GPUS}" -eq 4 ]]; then
+  POD_GPU_ROLE_BLOCK=$(cat <<'GPUEOF'
+export QWEN38_27B_GPU="${FREE_ARR[0]}"
+export QWEN35_4B_GPU="${FREE_ARR[0]}"
+export QWEN3_4B_GPU="${FREE_ARR[0]}"
+export QWEN38_27B_MEM_FRACTION=0.48
+export QWEN38_27B_CONTEXT_LENGTH=65536
+export QWEN38_27B_MAX_RUNNING=24
+export QWEN35_4B_MEM_FRACTION=0.26
+export QWEN35_4B_CONTEXT_LENGTH=65536
+export QWEN35_4B_MAX_RUNNING=48
+export QWEN3_4B_MEM_FRACTION=0.14
+export QWEN3_4B_CONTEXT_LENGTH=65536
+export QWEN3_4B_MAX_RUNNING=48
+export TAU2_TRAIN_GPUS="${FREE_ARR[1]},${FREE_ARR[2]},${FREE_ARR[3]}"
+EVAL_GPUS="${FREE_ARR[0]},${FREE_ARR[1]},${FREE_ARR[2]},${FREE_ARR[3]}"
+echo "=== Selected 4 GPUs for τ² VAPO: users_1gpu=$QWEN38_27B_GPU train=$TAU2_TRAIN_GPUS eval_all4=$EVAL_GPUS ==="
+GPUEOF
+)
+else
+  POD_GPU_ROLE_BLOCK=$(cat <<'GPUEOF'
+export QWEN38_27B_GPU="${FREE_ARR[0]}"
+export QWEN3_4B_GPU="${FREE_ARR[1]}"
+export QWEN35_4B_GPU="${FREE_ARR[1]}"
+export TAU2_TRAIN_GPUS="${FREE_ARR[2]},${FREE_ARR[3]},${FREE_ARR[4]},${FREE_ARR[5]}"
+EVAL_GPUS="${FREE_ARR[0]},${FREE_ARR[1]},${FREE_ARR[2]},${FREE_ARR[3]},${FREE_ARR[4]},${FREE_ARR[5]}"
+echo "=== Selected 6 GPUs for τ² VAPO: user_27b=$QWEN38_27B_GPU user_4b=$QWEN3_4B_GPU train=$TAU2_TRAIN_GPUS eval_all6=$EVAL_GPUS ==="
+GPUEOF
+)
+fi
+
 POD_CMD=$(cat <<EOF
 set -euo pipefail
 $(rjob_emit_pod_prologue --gateway --serve-local-users)
@@ -257,12 +337,9 @@ $(rjob_emit_gpfs_headroom_fn "${GPFS_WAIT_MAX_SEC}")
 wait_for_gpfs_headroom "${MIN_FREE_GIB}"
 
 $(rjob_emit_gpu_select "${NUM_GPUS}" eval "${PRIVILEGED}")
-export QWEN38_27B_GPU="\${FREE_ARR[0]}"
-export QWEN3_4B_GPU="\${FREE_ARR[1]}"
-export QWEN35_4B_GPU="\${FREE_ARR[1]}"
-export TAU2_TRAIN_GPUS="\${FREE_ARR[2]},\${FREE_ARR[3]},\${FREE_ARR[4]},\${FREE_ARR[5]}"
-EVAL_6_GPUS="\${FREE_ARR[0]},\${FREE_ARR[1]},\${FREE_ARR[2]},\${FREE_ARR[3]},\${FREE_ARR[4]},\${FREE_ARR[5]}"
-echo "=== Selected 6 GPUs for τ² VAPO: user_27b=\$QWEN38_27B_GPU user_4b=\$QWEN3_4B_GPU train=\$TAU2_TRAIN_GPUS eval_all6=\$EVAL_6_GPUS ==="
+${POD_GPU_ROLE_BLOCK}
+export TAU2_AREAL_GPUS="${VAPO_AREAL_GPUS}"
+export TAU2_VAPO_ACTOR_BACKEND="${VAPO_ACTOR_BACKEND}"
 
 export TAU2_PPO_ARTIFACT_ROOT="\$D/ppo-runs"
 export TAU2_AREAL_PACK="${AREAL_PACK}"
@@ -348,17 +425,17 @@ else
 fi
 
 mkdir -p "\$RUN_ROOT/launch"
-echo "=== [Phase 2/3] Evaluating ALL saved checkpoints of ${TARGET_DIR} on Seen-3 τ²-bench (ALL 6 GPUs: \$EVAL_6_GPUS) ==="
+echo "=== [Phase 2/3] Evaluating ALL saved checkpoints of ${TARGET_DIR} on Seen-3 τ²-bench (ALL ${NUM_GPUS} GPUs: \$EVAL_GPUS) ==="
 \$REPO/.venv/bin/python -u \$REPO/scripts/benchmark/eval/eval_unseen_crossfamily.py \
   --out-root "$SEEN_OUT" \
   --arm-run-root "\$RUN_ROOT" \
   --users "qwen3-4b,qwen35-4b,qwen38-27b" \
-  --gpus "\$EVAL_6_GPUS" \
+  --gpus "\$EVAL_GPUS" \
   "\${EVAL_JUDGE_ARGS[@]}" \
   --skip-nb \
   2>&1 | tee -a "\$RUN_ROOT/launch/post_train_seen_tau2.log"
 
-echo "=== [Phase 2/3] Selecting Seen-3 best + latest, pruning intermediate ckpts, finalizing Drive staging ==="
+echo "=== [Phase 2/3] Selecting Seen-3 best (${BEST_METRIC_RESOLVED}) + latest, pruning intermediate ckpts, finalizing Drive staging ==="
 STAGE1_FINALIZE_ARGS=()
 if [[ "${POST_EVAL_ARCHIVE_MODE}" != "none" ]]; then
   STAGE1_FINALIZE_ARGS=(--finalize-staging)
@@ -367,6 +444,7 @@ SELECTED_CKPTS="\$(
   \$REPO/.venv/bin/python -u \$REPO/scripts/eval/prune_tau2_ckpts_best_latest.py \
     --run-root "\$RUN_ROOT" \
     --tau2-out "$SEEN_OUT/tau2" \
+    --best-metric "${BEST_METRIC_RESOLVED}" \
     --prune-non-best-latest \
     --prune-recover \
     \${STAGE1_FINALIZE_ARGS[@]+"\${STAGE1_FINALIZE_ARGS[@]}"} \
@@ -377,13 +455,13 @@ echo "=== Selected best+latest checkpoints: \$SELECTED_CKPTS ==="
 UNSEEN_NB_ARGS=(--skip-nb)
 if [[ "${RUN_NB}" -eq 1 ]]; then
   UNSEEN_NB_ARGS=(--nb-parallel 14 --nb-conc 16)
-  echo "=== [Phase 3a/3] Evaluating retained best+latest on Seen-3 AgentNoiseBench (ms200, 6 GPUs: \$EVAL_6_GPUS) ==="
+  echo "=== [Phase 3a/3] Evaluating retained best+latest on Seen-3 AgentNoiseBench (ms200, ${NUM_GPUS} GPUs: \$EVAL_GPUS) ==="
   \$REPO/.venv/bin/python -u \$REPO/scripts/benchmark/eval/eval_unseen_crossfamily.py \
     --out-root "$SEEN_OUT" \
     --arm-run-root "\$RUN_ROOT" \
     --ckpts "\$SELECTED_CKPTS" \
     --users "qwen3-4b,qwen35-4b,qwen38-27b" \
-    --gpus "\$EVAL_6_GPUS" \
+    --gpus "\$EVAL_GPUS" \
     "\${EVAL_JUDGE_ARGS[@]}" \
     --skip-tau2 \
     --nb-parallel 14 \
@@ -392,7 +470,7 @@ if [[ "${RUN_NB}" -eq 1 ]]; then
 fi
 
 if [[ "${UNSEEN_EVAL}" -eq 1 ]]; then
-  echo "=== [Phase 3/3] Evaluating retained best+latest on ALL 4 Unseen users in 1 pass (ALL 6 GPUs: \$EVAL_6_GPUS, run_nb=${RUN_NB}) ==="
+  echo "=== [Phase 3/3] Evaluating retained best+latest on ALL 4 Unseen users in 1 pass (ALL ${NUM_GPUS} GPUs: \$EVAL_GPUS, run_nb=${RUN_NB}) ==="
   \$REPO/.venv/bin/python -u \$REPO/scripts/benchmark/eval/eval_unseen_crossfamily.py \
     --out-root "$BATCH1_OUT" \
     --arm-run-root "\$RUN_ROOT" \
@@ -402,13 +480,13 @@ if [[ "${UNSEEN_EVAL}" -eq 1 ]]; then
     --user-out-roots "ministral-3-3b=$BATCH1_OUT,gemma-4-e4b=$BATCH1_OUT,gemma-4-12b=$EXTRA3_OUT,glm-4.7-flash=$GLM_OUT" \
     --summary-json "\$RUN_ROOT/unseen_eval_summary.json" \
     --archive-mode "${POST_EVAL_ARCHIVE_MODE}" \
-    --gpus "\$EVAL_6_GPUS" \
+    --gpus "\$EVAL_GPUS" \
     "\${EVAL_JUDGE_ARGS[@]}" \
     "\${UNSEEN_NB_ARGS[@]}" \
-    2>&1 | tee -a "\$RUN_ROOT/launch/post_train_unseen4_6gpu.log"
+    2>&1 | tee -a "\$RUN_ROOT/launch/post_train_unseen4_${NUM_GPUS}gpu.log"
 fi
 
-echo "=== ALL τ² VAPO TRAIN + SEEN-3 PRUNE + UNSEEN-4 6-GPU EVAL STAGES COMPLETE: ${TARGET_DIR} ==="
+echo "=== ALL τ² VAPO TRAIN + SEEN-3 PRUNE + UNSEEN-4 ${NUM_GPUS}-GPU EVAL STAGES COMPLETE: ${TARGET_DIR} ==="
 EOF
 )
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations  # noqa
 
+import json
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
@@ -185,6 +186,60 @@ class InteractionWithTokenLogpReward:
         parent_len = len(self.parent.messages + self.parent.output_message_list)
         return self.messages[parent_len:]
 
+    def _collect_gigpo_observations(self) -> list[str]:
+        """Extract one canonical incoming observation string per generated turn.
+
+        Walks the concat parent-to-leaf chain over nodes that emitted policy
+        tokens (`output_len > 0`) and serializes the incoming messages added
+        since the previous active turn as `[role, content]` pairs (stripping
+        per-request `tool_call_id` UUIDs so identical tool/user states match
+        across rollouts).
+        """
+        chain: list[InteractionWithTokenLogpReward] = []
+        cur: InteractionWithTokenLogpReward | None = self
+        while cur is not None:
+            chain.append(cur)
+            cur = cur.parent
+        chain.reverse()
+
+        observations: list[str] = []
+        prev_active: InteractionWithTokenLogpReward | None = None
+        for node in chain:
+            resp = node.model_response
+            if resp is None or resp.output_len <= 0:
+                continue
+            msgs = node.messages or []
+            if prev_active is None:
+                incoming = [m for m in msgs if m.get("role") != "system"]
+            else:
+                prefix_len = len(
+                    (prev_active.messages or [])
+                    + (prev_active.output_message_list or [])
+                )
+                if len(msgs) < prefix_len:
+                    raise ValueError(
+                        "GiGPO concat child messages shorter than parent prefix"
+                    )
+                incoming = msgs[prefix_len:]
+            canon: list[list[str]] = []
+            for m in incoming:
+                role = str(m.get("role") or "")
+                raw_content = m.get("content")
+                if raw_content is None:
+                    content_str = ""
+                elif isinstance(raw_content, str):
+                    content_str = raw_content
+                else:
+                    content_str = json.dumps(
+                        raw_content, ensure_ascii=False, sort_keys=True
+                    )
+                canon.append([role, content_str])
+            observations.append(
+                json.dumps(canon, ensure_ascii=False, separators=(",", ":"))
+            )
+            prev_active = node
+        return observations
+
     def to_tensor_dict(self) -> dict[str, torch.Tensor]:
         if self._cache is not None:
             return self._cache
@@ -353,6 +408,24 @@ class InteractionWithTokenLogpReward:
             result["critic_prefix_lengths"] = torch.tensor(
                 [len(prefix)], dtype=torch.long
             )
+        if self.episode_metadata.get("gigpo"):
+            from examples.colbench.gigpo import encode_tau2_observations
+
+            task_key = self.episode_metadata.get("gigpo_task_key")
+            if not isinstance(task_key, str) or not task_key:
+                raise ValueError("GiGPO episode metadata requires gigpo_task_key")
+            obs_list = self._collect_gigpo_observations()
+            active_mask = result["loss_mask"][0].bool()
+            observed_turns = (
+                result["turn_ids"][0][active_mask].unique_consecutive().tolist()
+            )
+            if not obs_list or observed_turns != list(range(len(obs_list))):
+                raise ValueError(
+                    "GiGPO turn observations do not match generated turn_ids"
+                )
+            result["gigpo_observations"] = encode_tau2_observations(
+                task_key, obs_list
+            ).unsqueeze(0)
         if "user_boundary_types" in self.episode_metadata:
             kinds = self.episode_metadata["user_boundary_types"]
             origin = result["action_origin_mask"][0].bool()

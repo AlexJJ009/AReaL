@@ -100,12 +100,45 @@ def _read_tau2_cell_metrics(summary_path: Path) -> dict[str, float] | None:
     }
 
 
+VALID_BEST_METRICS = ("retail", "airline", "all")
+
+
+def resolve_best_metric(run_root: Path, requested: str) -> str:
+    """Resolve `auto` to `retail` for Retail-only runs and `all` otherwise."""
+    req = requested.strip().lower()
+    if req in VALID_BEST_METRICS:
+        return req
+    if req != "auto":
+        raise ValueError(
+            f"Unsupported --best-metric {requested!r}; expected auto|retail|airline|all"
+        )
+    cfg_path = run_root / "config.yaml"
+    if cfg_path.is_file():
+        try:
+            import yaml
+
+            cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+            doms = cfg.get("domains")
+            if isinstance(doms, list) and [str(d).lower() for d in doms] == ["retail"]:
+                return "retail"
+            if isinstance(doms, list) and [str(d).lower() for d in doms] == ["airline"]:
+                return "airline"
+        except Exception:
+            pass
+    if run_root.name.startswith("retail-"):
+        return "retail"
+    return "all"
+
+
 def build_tau2_curve_summary(
     run_root: Path,
     tau2_out: Path,
     seen_users: tuple[str, ...] = DEFAULT_SEEN_USERS,
+    *,
+    best_metric: str = "all",
 ) -> dict[str, Any]:
     """Summarize Seen-3 τ² scores across all checkpoints and pick `best` + `latest`."""
+    resolved_metric = resolve_best_metric(run_root, best_metric)
     ckpts = discover_arm_actor_ckpts(run_root)
     if not ckpts:
         raise FileNotFoundError(
@@ -150,7 +183,7 @@ def build_tau2_curve_summary(
     best_row = (
         max(
             complete_rows,
-            key=lambda r: (r["seen_macro"]["all"], r["step_num"]),
+            key=lambda r: (r["seen_macro"][resolved_metric], r["step_num"]),
         )
         if complete_rows
         else None
@@ -166,6 +199,7 @@ def build_tau2_curve_summary(
         "run_root": str(run_root),
         "tau2_out": str(tau2_out),
         "seen_users": list(seen_users),
+        "best_metric": resolved_metric,
         "all_steps_complete": len(complete_rows) == len(rows),
         "best_checkpoint": best_row,
         "latest_checkpoint": latest_row,
@@ -186,6 +220,7 @@ def write_curve_summary_files(run_root: Path, summary: dict[str, Any]) -> None:
     best_name = (summary.get("best_checkpoint") or {}).get("checkpoint_name")
     latest_name = (summary.get("latest_checkpoint") or {}).get("checkpoint_name")
 
+    best_metric_label = str(summary.get("best_metric") or "all").capitalize()
     hdr = " | ".join(f"`{u}` (A/R/All)" for u in seen_users)
     sep = " | ".join("---:" for _ in seen_users)
     lines = [
@@ -193,7 +228,7 @@ def write_curve_summary_files(run_root: Path, summary: dict[str, Any]) -> None:
         "",
         f"- Seen users: {', '.join(f'`{u}`' for u in seen_users)}",
         f"- All steps complete: **{summary['all_steps_complete']}**",
-        f"- Best checkpoint (Seen-3 Macro All): `{(summary.get('best_checkpoint') or {}).get('eval_ckpt_name', 'N/A')}`",
+        f"- Best checkpoint (Seen-3 Macro {best_metric_label}): `{(summary.get('best_checkpoint') or {}).get('eval_ckpt_name', 'N/A')}`",
         f"- Latest checkpoint: `{(summary.get('latest_checkpoint') or {}).get('eval_ckpt_name', 'N/A')}`",
         f"- Selected for Stage-2 (Seen NB + Unseen τ²/NB): `{','.join(summary['selected_ckpt_names'])}`",
         "",
@@ -296,6 +331,12 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--run-root", type=Path, required=True)
     ap.add_argument("--tau2-out", type=Path, default=DEFAULT_TAU2_OUT)
     ap.add_argument("--seen-users", default=",".join(DEFAULT_SEEN_USERS))
+    ap.add_argument(
+        "--best-metric",
+        default="auto",
+        choices=("auto", "retail", "airline", "all"),
+        help="Seen-3 macro domain metric used to rank BEST checkpoint (default: auto -> retail for Retail-only runs, else all).",
+    )
     ap.add_argument("--prune-non-best-latest", action="store_true")
     ap.add_argument("--prune-recover", action="store_true")
     ap.add_argument("--allow-partial", action="store_true")
@@ -309,7 +350,12 @@ def main(argv: list[str] | None = None) -> None:
 
     run_root = args.run_root.resolve()
     seen_users = tuple(u.strip() for u in args.seen_users.split(",") if u.strip())
-    summary = build_tau2_curve_summary(run_root, args.tau2_out, seen_users=seen_users)
+    summary = build_tau2_curve_summary(
+        run_root,
+        args.tau2_out,
+        seen_users=seen_users,
+        best_metric=args.best_metric,
+    )
     write_curve_summary_files(run_root, summary)
 
     prune_info = None
