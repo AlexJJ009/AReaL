@@ -35,7 +35,7 @@ source "${REPO_ROOT}/scripts/ailab/rjob_primitives.sh"
 DO_SUBMIT=0
 NUM_GPUS="${NUM_GPUS:-2}"
 JUDGE_MODE="${JUDGE_MODE:-external}"
-JUDGE_URL="${JUDGE_URL:-http://100.96.66.174:23010/v1}"
+JUDGE_URL="${JUDGE_URL:-http://100.96.66.72:23010/v1}"
 JUDGE_MODEL="${JUDGE_MODEL:-}"
 JUDGE_PATH="${JUDGE_PATH:-}"
 JUDGE_API_KEY_FILE="${JUDGE_API_KEY_FILE:-/root/phai-data/root-config/phai-dev/home/.config/phai-keys/sglang-gateway.key}"
@@ -49,6 +49,7 @@ OUT_ROOT="${OUT_ROOT:-}"
 USER_MAX_TOKENS="${USER_MAX_TOKENS:-}"
 SKIP_TAU2="${SKIP_TAU2:-0}"
 SKIP_NB="${SKIP_NB:-0}"
+TAU2_DOMAINS="${TAU2_DOMAINS:-}"
 NB_DOMAINS="${NB_DOMAINS:-}"
 AUTO_RESTORE_GDRIVE="${AUTO_RESTORE_GDRIVE:-0}"
 NB_PARALLEL="${NB_PARALLEL:-auto}"
@@ -87,6 +88,7 @@ Options:
   --user-max-tokens N              Optional per-turn user max_tokens cap
   --skip-tau2                      Skip τ²-bench (run AgentNoiseBench only)
   --skip-nb                        Skip AgentNoiseBench (run τ²-bench only)
+  --tau2-domains CSV               τ²-bench domains CSV (`retail` or `airline,retail`)
   --nb-domains CSV                 AgentNoiseBench domains CSV (`retail` or `airline,retail`)
   --auto-restore-gdrive            Auto-restore archived checkpoints from Google Drive before eval
   --max-steps N                    AgentNoiseBench max_steps (default: 200)
@@ -122,6 +124,7 @@ while [[ $# -gt 0 ]]; do
     --user-max-tokens) USER_MAX_TOKENS="$2"; shift 2 ;;
     --skip-tau2) SKIP_TAU2=1; shift ;;
     --skip-nb) SKIP_NB=1; shift ;;
+    --tau2-domains) TAU2_DOMAINS="$2"; shift 2 ;;
     --nb-domains) NB_DOMAINS="$2"; shift 2 ;;
     --auto-restore-gdrive) AUTO_RESTORE_GDRIVE=1; shift ;;
     --max-steps) MAX_STEPS="$2"; shift 2 ;;
@@ -178,14 +181,14 @@ if [[ "${NB_PARALLEL}" == "auto" ]]; then
     1) NB_PARALLEL=4 ;;
     2) NB_PARALLEL=10 ;;
     3) NB_PARALLEL=12 ;;
-    4|6|8) NB_PARALLEL=14 ;;
+    4|6|8) NB_PARALLEL=18 ;;
   esac
 fi
 if [[ "${NB_CONC}" == "auto" ]]; then
   case "${NUM_GPUS}" in
     1) NB_CONC=10 ;;
     2|3) NB_CONC=14 ;;
-    4|6|8) NB_CONC=16 ;;
+    4|6|8) NB_CONC=20 ;;
   esac
 fi
 
@@ -220,6 +223,7 @@ JOB_NAME="${JOB_NAME:0:46}"
 EXTRA_FLAGS=()
 if [[ "${SKIP_TAU2}" -eq 1 ]]; then EXTRA_FLAGS+=(--skip-tau2); fi
 if [[ "${SKIP_NB}" -eq 1 ]]; then EXTRA_FLAGS+=(--skip-nb); fi
+if [[ -n "${TAU2_DOMAINS}" ]]; then EXTRA_FLAGS+=(--tau2-domains "${TAU2_DOMAINS}"); fi
 if [[ -n "${NB_DOMAINS}" ]]; then EXTRA_FLAGS+=(--nb-domains "${NB_DOMAINS}"); fi
 if [[ -n "${ARM_RUN_ROOT}" ]]; then EXTRA_FLAGS+=(--arm-run-root "${ARM_RUN_ROOT}"); fi
 EXTRA_FLAGS_STR="${EXTRA_FLAGS[*]:-}"
@@ -256,8 +260,8 @@ echo "=== Selected ${NUM_GPUS} GPUs: \$EVAL_GPUS (judge_mode=${JUDGE_MODE}, mode
 
 JUDGE_ARGS=()
 if [[ "${JUDGE_MODE}" == "external" ]]; then
-  _jkey="\$(cat "$JUDGE_API_KEY_FILE" 2>/dev/null || echo EMPTY)"
-  if [[ -n "$JUDGE_URL" ]] && curl -fsS --max-time 5 -H "Authorization: Bearer \${_jkey}" "${JUDGE_URL%/}/models" >/dev/null 2>&1; then
+  _jkey="\$(tr -d '[:space:]' < "$JUDGE_API_KEY_FILE" 2>/dev/null || echo EMPTY)"
+  if [[ -n "$JUDGE_URL" ]] && python3 -I -c "import sys,urllib.request; req=urllib.request.Request(sys.argv[1].rstrip('/')+'/models', headers={'Authorization':'Bearer '+sys.argv[2]}); r=urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=5); sys.exit(0 if r.status==200 else 1)" "$JUDGE_URL" "\$_jkey" >/dev/null 2>&1; then
     echo "=== External Judge healthy at $JUDGE_URL ($JUDGE_MODEL) ==="
     JUDGE_ARGS=(
       --judge-mode external

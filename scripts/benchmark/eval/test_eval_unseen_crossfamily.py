@@ -386,3 +386,77 @@ def test_write_summary_nb_domains_retail_completeness(tmp_path, monkeypatch):
     payload_done = json.loads(summary_json.read_text())
     assert payload_done["complete"] is True
     assert "12/12" in out_md.read_text()
+
+
+def test_retail_only_tau2_eval_and_prune_best_latest(tmp_path):
+    import json
+
+    from scripts.eval import prune_tau2_ckpts_best_latest as pr
+
+    run_root = tmp_path / "ppo-runs/user-aware-ppo/retail-vapo-3user-memory-w30"
+    def_dir = (
+        run_root
+        / "checkpoints/root/tau2-multi-user-ppo/retail-vapo-3user-memory-w30/default"
+    )
+    tau2_out = tmp_path / "eval-runs/tau2"
+    nb_out = tmp_path / "eval-runs/noisebench-ms200"
+    seen_users = ("qwen3-4b", "qwen35-4b", "qwen38-27b")
+
+    for step, gstep, score in ((10, 9, 0.42), (20, 19, 0.51), (30, 29, 0.48)):
+        cdir = def_dir / f"epoch{step // 5}epochstep4globalstep{gstep}"
+        cdir.mkdir(parents=True)
+        (cdir / "config.json").write_text("{}")
+        cname = f"retail-vapo-3user-memory-w30-step{step}"
+        for u in seen_users:
+            cell = tau2_out / f"{cname}__{u}"
+            cell.mkdir(parents=True)
+            # Retail-only summary.json: NO 'airline' key in by_domain!
+            (cell / "summary.json").write_text(
+                json.dumps(
+                    {
+                        "status": "complete",
+                        "by_domain": {"retail": {"pass1_mean": score}},
+                        "official": {"overall": {"avg_reward": score}},
+                    }
+                )
+            )
+            assert uc.is_tau2_done(tau2_out, cname, u, tau2_domains=("retail",)) is True
+            assert (
+                uc.is_tau2_done(tau2_out, cname, u, tau2_domains=("airline", "retail"))
+                is False
+            )
+
+    curve = pr.build_tau2_curve_summary(
+        run_root, tau2_out, seen_users=seen_users, best_metric="auto"
+    )
+    assert curve["all_steps_complete"] is True
+    assert curve["best_metric"] == "retail"
+    assert (
+        curve["best_checkpoint"]["eval_ckpt_name"]
+        == "retail-vapo-3user-memory-w30-step20"
+    )
+    assert (
+        curve["latest_checkpoint"]["eval_ckpt_name"]
+        == "retail-vapo-3user-memory-w30-step30"
+    )
+    pr.write_curve_summary_files(run_root, curve)
+    assert "- / 0.510 / 0.510" in (run_root / "eval_curve_summary.md").read_text()
+
+    sum_json = run_root / "unseen_eval_summary.json"
+    uc.write_summary(
+        tmp_path / "eval-runs",
+        tau2_out,
+        nb_out,
+        [{"name": "retail-vapo-3user-memory-w30-step20"}],
+        nb_trials=1,
+        max_steps=200,
+        user_order=seen_users,
+        summary_json_path=sum_json,
+        skip_nb=True,
+        tau2_domains=("retail",),
+    )
+    unseen_payload = json.loads(sum_json.read_text())
+    assert unseen_payload["complete"] is True
+    assert unseen_payload["tau2_domains"] == ["retail"]
+    assert unseen_payload["checkpoints"][0]["macro_airline"] is None
+    assert abs(unseen_payload["checkpoints"][0]["macro_retail"] - 0.51) < 1e-6

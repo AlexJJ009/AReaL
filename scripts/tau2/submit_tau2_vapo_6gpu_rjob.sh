@@ -51,10 +51,11 @@ Options:
   --min-free-gib <auto|int>      GPFS free-space precheck gate in GiB [default: auto -> 130 (4B) / 230 (8B)]
   --post-train-eval <0|1>        Run Phase 2 Seen-3 curve eval + prune [default: 1]
   --unseen-eval <0|1>            Run Phase 3 Unseen-4 eval on best+latest [default: 1]
+  --tau2-domains <domains>       τ²-bench eval domains (`auto`|`retail`|`airline,retail`) [default: auto]
   --run-nb <0|1>                 Also run AgentNoiseBench ms200 in Phase 3 [default: 1]
   --nb-domains <domains>         AgentNoiseBench domains CSV (`retail` or `airline,retail`) [default: retail]
   --judge-mode <mode>            external | local-fp8 | local-8b [default: external]
-  --judge-url <url>              External Judge base URL [default: http://100.96.66.174:23010/v1]
+  --judge-url <url>              External Judge base URL [default: http://100.96.66.72:23010/v1]
   --priority <int>               Volcano RJob priority [default: 2]
   --node-tag <tag>               Host tag (`0111`, `1745`, or `node/gpu-lg-cmc-h-h200-...`) [default: empty]
   --post-eval-archive-mode <m>   Post-eval GDrive archive mode (`move`|`copy_only`|`none`) [default: move]
@@ -80,11 +81,12 @@ CHECKPOINT_EVERY="${CHECKPOINT_EVERY:-10}"
 BEST_METRIC_ARG="${BEST_METRIC_ARG:-auto}"
 POST_TRAIN_EVAL="${POST_TRAIN_EVAL:-1}"
 UNSEEN_EVAL="${UNSEEN_EVAL:-1}"
+TAU2_DOMAINS_ARG="${TAU2_DOMAINS_ARG:-auto}"
 POST_EVAL_ARCHIVE_MODE="${POST_EVAL_ARCHIVE_MODE:-move}"
 RUN_NB="${RUN_NB:-1}"
 NB_DOMAINS="${NB_DOMAINS:-retail}"
 JUDGE_MODE="${JUDGE_MODE:-external}"
-JUDGE_URL="${JUDGE_URL:-http://100.96.66.174:23010/v1}"
+JUDGE_URL="${JUDGE_URL:-http://100.96.66.72:23010/v1}"
 JUDGE_MODEL="${JUDGE_MODEL:-}"
 JUDGE_PATH="${JUDGE_PATH:-}"
 JUDGE_API_KEY_FILE="${JUDGE_API_KEY_FILE:-/root/phai-data/root-config/phai-dev/home/.config/phai-keys/sglang-gateway.key}"
@@ -120,6 +122,7 @@ while [[ $# -gt 0 ]]; do
     --min-free-gib) MIN_FREE_GIB_EXPLICIT="$2"; shift 2 ;;
     --post-train-eval) POST_TRAIN_EVAL="$2"; shift 2 ;;
     --unseen-eval) UNSEEN_EVAL="$2"; shift 2 ;;
+    --tau2-domains) TAU2_DOMAINS_ARG="$2"; shift 2 ;;
     --run-nb) RUN_NB="$2"; shift 2 ;;
     --nb-domains) NB_DOMAINS="$2"; shift 2 ;;
     --judge-mode) JUDGE_MODE="$2"; shift 2 ;;
@@ -277,6 +280,19 @@ else
   exit 2
 fi
 
+if [[ "${TAU2_DOMAINS_ARG}" == "auto" ]]; then
+  if [[ "${DOMAIN}" == "retail" ]]; then
+    TAU2_DOMAINS_RESOLVED="retail"
+  else
+    TAU2_DOMAINS_RESOLVED="airline,retail"
+  fi
+elif [[ "${TAU2_DOMAINS_ARG}" == "retail" || "${TAU2_DOMAINS_ARG}" == "airline" || "${TAU2_DOMAINS_ARG}" == "airline,retail" ]]; then
+  TAU2_DOMAINS_RESOLVED="${TAU2_DOMAINS_ARG}"
+else
+  echo "ERROR: --tau2-domains must be auto|retail|airline|airline,retail (got ${TAU2_DOMAINS_ARG})" >&2
+  exit 2
+fi
+
 case "${RUN_NB}" in
   0|1) ;;
   *) echo "ERROR: --run-nb must be 0|1 (got ${RUN_NB})" >&2; exit 2 ;;
@@ -343,8 +359,8 @@ echo "=== [τ²-Bench VAPO ${NUM_GPUS}-GPU Plan] ==="
 echo "  domain / arm    : ${DOMAIN} / ${CANON_ARM} (actor_model=${TAU2_ACTOR_MODEL}, 3 Seen Qwen users stratified)"
 echo "  stage_a_warmup  : ${WARMUP_DIR} (steps=${WARMUP_STEPS}, warmup_seed=${WARMUP_SEED}, bias_init=${WARMUP_BIAS_INIT}, ${TAU2_VAPO_CRITIC_INPUT} critic)"
 echo "  stage_b_vapo    : ${TARGET_DIR} (epochs=${MAIN_EPOCHS}, steps=${TOTAL_MAIN_STEPS}, main_seed=${MAIN_SEED}, ckpt_every=${CHECKPOINT_EVERY}, loss_agg=${TAU2_VAPO_LOSS_AGG})"
-echo "  phase_2_seen3   : enabled=${POST_TRAIN_EVAL} (judge_mode=${JUDGE_MODE}, url=${JUDGE_URL}) -> prune best+latest"
-echo "  phase_3_unseen4 : enabled=${UNSEEN_EVAL} (run_nb=${RUN_NB}, nb_domains=${NB_DOMAINS}, archive_mode=${POST_EVAL_ARCHIVE_MODE})"
+echo "  phase_2_seen3   : enabled=${POST_TRAIN_EVAL} (tau2_domains=${TAU2_DOMAINS_RESOLVED}, judge_mode=${JUDGE_MODE}, url=${JUDGE_URL}) -> prune best+latest"
+echo "  phase_3_unseen4 : enabled=${UNSEEN_EVAL} (tau2_domains=${TAU2_DOMAINS_RESOLVED}, run_nb=${RUN_NB}, nb_domains=${NB_DOMAINS}, archive_mode=${POST_EVAL_ARCHIVE_MODE})"
 echo "  rjob_spec       : job=${JOB_NAME} gpu=${NUM_GPUS} priority=${PRIORITY} privileged=${PRIVILEGED} node_tag=${NODE_TAG:-<any>}"
 
 if [[ "${NUM_GPUS}" -eq 4 ]]; then
@@ -432,10 +448,15 @@ echo "=== [Phase 1/3] Booting 3 Seen Qwen user simulators for training (via \$SE
 bash "\$SERVE_LOCAL_USERS_SH" start all
 bash "\$SERVE_LOCAL_USERS_SH" smoke all
 
+probe_http_models() {
+  local url="\$1" key="\$2"
+  python3 -I -c "import sys,urllib.request; req=urllib.request.Request(sys.argv[1].rstrip('/')+'/models', headers={'Authorization':'Bearer '+sys.argv[2]}); r=urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=5); sys.exit(0 if r.status==200 else 1)" "\$url" "\$key" >/dev/null 2>&1
+}
+
 TRAIN_JUDGE_OVRS=()
 if [[ "${JUDGE_MODE}" == "external" && -n "$JUDGE_URL" ]]; then
-  _jkey="\$(cat "$JUDGE_API_KEY_FILE" 2>/dev/null || echo EMPTY)"
-  if curl -fsS --max-time 5 -H "Authorization: Bearer \${_jkey}" "${JUDGE_URL%/}/models" >/dev/null 2>&1; then
+  _jkey="\$(tr -d '[:space:]' < "$JUDGE_API_KEY_FILE" 2>/dev/null || echo EMPTY)"
+  if probe_http_models "$JUDGE_URL" "\$_jkey"; then
     echo "=== Training NL_ASSERTION judge offloaded to external $JUDGE_URL ($JUDGE_MODEL) ==="
     TRAIN_JUDGE_OVRS=(
       "econfig.nl_judge_llm=openai/$JUDGE_MODEL"
@@ -482,8 +503,8 @@ sleep 5
 
 EVAL_JUDGE_ARGS=()
 if [[ "${JUDGE_MODE}" == "external" ]]; then
-  _jkey="\$(cat "$JUDGE_API_KEY_FILE" 2>/dev/null || echo EMPTY)"
-  if [[ -n "$JUDGE_URL" ]] && curl -fsS --max-time 5 -H "Authorization: Bearer \${_jkey}" "${JUDGE_URL%/}/models" >/dev/null 2>&1; then
+  _jkey="\$(tr -d '[:space:]' < "$JUDGE_API_KEY_FILE" 2>/dev/null || echo EMPTY)"
+  if [[ -n "$JUDGE_URL" ]] && probe_http_models "$JUDGE_URL" "\$_jkey"; then
     EVAL_JUDGE_ARGS=(--judge-mode external --judge-url "$JUDGE_URL" --judge-model "$JUDGE_MODEL" --judge-api-key-file "$JUDGE_API_KEY_FILE")
   else
     EVAL_JUDGE_ARGS=(--judge-mode local-fp8)
@@ -496,11 +517,12 @@ else
 fi
 
 mkdir -p "\$RUN_ROOT/launch"
-echo "=== [Phase 2/3] Evaluating ALL saved checkpoints of ${TARGET_DIR} on Seen-3 τ²-bench (ALL ${NUM_GPUS} GPUs: \$EVAL_GPUS) ==="
+echo "=== [Phase 2/3] Evaluating ALL saved checkpoints of ${TARGET_DIR} on Seen-3 τ²-bench (${TAU2_DOMAINS_RESOLVED}, ALL ${NUM_GPUS} GPUs: \$EVAL_GPUS) ==="
 \$REPO/.venv/bin/python -u \$REPO/scripts/benchmark/eval/eval_unseen_crossfamily.py \
   --out-root "$SEEN_OUT" \
   --arm-run-root "\$RUN_ROOT" \
   --users "qwen3-4b,qwen35-4b,qwen38-27b" \
+  --tau2-domains "${TAU2_DOMAINS_RESOLVED}" \
   --gpus "\$EVAL_GPUS" \
   "\${EVAL_JUDGE_ARGS[@]}" \
   --skip-nb \
@@ -525,7 +547,7 @@ echo "=== Selected best+latest checkpoints: \$SELECTED_CKPTS ==="
 
 UNSEEN_NB_ARGS=(--skip-nb)
 if [[ "${RUN_NB}" -eq 1 ]]; then
-  UNSEEN_NB_ARGS=(--nb-parallel 14 --nb-conc 16 --nb-domains "${NB_DOMAINS}")
+  UNSEEN_NB_ARGS=(--nb-parallel 18 --nb-conc 20 --nb-domains "${NB_DOMAINS}")
   echo "=== [Phase 3a/3] Evaluating retained best+latest on Seen-3 AgentNoiseBench (${NB_DOMAINS}, ms200, ${NUM_GPUS} GPUs: \$EVAL_GPUS) ==="
   \$REPO/.venv/bin/python -u \$REPO/scripts/benchmark/eval/eval_unseen_crossfamily.py \
     --out-root "$SEEN_OUT" \
@@ -535,19 +557,20 @@ if [[ "${RUN_NB}" -eq 1 ]]; then
     --gpus "\$EVAL_GPUS" \
     "\${EVAL_JUDGE_ARGS[@]}" \
     --skip-tau2 \
-    --nb-parallel 14 \
-    --nb-conc 16 \
+    --nb-parallel 18 \
+    --nb-conc 20 \
     --nb-domains "${NB_DOMAINS}" \
     2>&1 | tee -a "\$RUN_ROOT/launch/post_train_seen_nb.log"
 fi
 
 if [[ "${UNSEEN_EVAL}" -eq 1 ]]; then
-  echo "=== [Phase 3/3] Evaluating retained best+latest on ALL 4 Unseen users in 1 pass (ALL ${NUM_GPUS} GPUs: \$EVAL_GPUS, run_nb=${RUN_NB}) ==="
+  echo "=== [Phase 3/3] Evaluating retained best+latest on ALL 4 Unseen users in 1 pass (${TAU2_DOMAINS_RESOLVED}, ALL ${NUM_GPUS} GPUs: \$EVAL_GPUS, run_nb=${RUN_NB}) ==="
   \$REPO/.venv/bin/python -u \$REPO/scripts/benchmark/eval/eval_unseen_crossfamily.py \
     --out-root "$BATCH1_OUT" \
     --arm-run-root "\$RUN_ROOT" \
     --ckpts "\$SELECTED_CKPTS" \
     --users "ministral-3-3b,gemma-4-e4b,gemma-4-12b,glm-4.7-flash" \
+    --tau2-domains "${TAU2_DOMAINS_RESOLVED}" \
     --user-max-tokens-map "glm-4.7-flash:512" \
     --user-out-roots "ministral-3-3b=$BATCH1_OUT,gemma-4-e4b=$BATCH1_OUT,gemma-4-12b=$EXTRA3_OUT,glm-4.7-flash=$GLM_OUT" \
     --summary-json "\$RUN_ROOT/unseen_eval_summary.json" \

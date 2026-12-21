@@ -1592,12 +1592,22 @@ def _adjust_serial_plan_for_policy(uplan: dict, ckpts: list[dict]) -> dict:
     return out
 
 
-def is_tau2_done(tau2_out: Path, ckpt_name: str, user_name: str) -> bool:
+def is_tau2_done(
+    tau2_out: Path,
+    ckpt_name: str,
+    user_name: str,
+    tau2_domains: tuple[str, ...] = ev.NB_DOMAINS,
+) -> bool:
     sp = tau2_out / f"{ckpt_name}__{user_name}" / "summary.json"
     if not sp.exists():
         return False
     try:
-        return json.loads(sp.read_text()).get("status") == "complete"
+        d = json.loads(sp.read_text())
+        if d.get("status") != "complete":
+            return False
+        bd = d.get("by_domain") or {}
+        off_bd = (d.get("official") or {}).get("by_domain") or {}
+        return all(dom in bd or dom in off_bd for dom in tau2_domains)
     except Exception:
         return False
 
@@ -1636,13 +1646,22 @@ def run_tau2_attached(
     port_base: int,
     tasks_filter: str | None = None,
     judge_disable_thinking: bool = True,
+    tau2_domains: tuple[str, ...] = ev.NB_DOMAINS,
 ) -> bool:
     """Run scripts.tau2.evaluate attaching to the already-running policy server."""
     out_dir = tau2_out / f"{ckpt['name']}__{user_name}"
-    if out_dir.exists() and not is_tau2_done(tau2_out, ckpt["name"], user_name):
+    if out_dir.exists() and not is_tau2_done(
+        tau2_out, ckpt["name"], user_name, tau2_domains=tau2_domains
+    ):
         shutil.rmtree(out_dir, ignore_errors=True)
     out_dir.mkdir(parents=True, exist_ok=True)
-    extra_user_args: list[str] = []
+    dom_csv = ",".join(tau2_domains)
+    econfig_dom = tau2_domains[0] if len(tau2_domains) == 1 else "mixed"
+    extra_user_args: list[str] = [
+        f"domains=[{dom_csv}]",
+        f"eval_domains=[{dom_csv}]",
+        f"econfig.domain={econfig_dom}",
+    ]
     if spec["disable_thinking"]:
         extra_user_args.append(
             "++econfig.user_llm_args.extra_body.chat_template_kwargs.enable_thinking=false"
@@ -1708,9 +1727,11 @@ def run_tau2_attached(
             stdout=lf,
             stderr=subprocess.STDOUT,
         )
-    ok = proc.returncode == 0 and is_tau2_done(tau2_out, ckpt["name"], user_name)
+    ok = proc.returncode == 0 and is_tau2_done(
+        tau2_out, ckpt["name"], user_name, tau2_domains=tau2_domains
+    )
     ev.log(
-        f"[τ²] {'DONE' if ok else 'FAIL'} {ckpt['name']} x {user_name} "
+        f"[τ² ({','.join(tau2_domains)})] {'DONE' if ok else 'FAIL'} {ckpt['name']} x {user_name} "
         f"rc={proc.returncode} ({time.time() - t0:.1f}s)"
     )
     return ok
@@ -1852,6 +1873,7 @@ def write_summary(
     skip_tau2: bool = False,
     skip_nb: bool = False,
     nb_domains: tuple[str, ...] = ev.NB_DOMAINS,
+    tau2_domains: tuple[str, ...] = ev.NB_DOMAINS,
 ) -> Path:
     """Write incremental Markdown (+ optional JSON) summary across τ² and AgentNoiseBench users."""
 
@@ -1902,21 +1924,30 @@ def write_summary(
                     all_v = off.get("overall", {}).get("avg_reward")
                     if all_v is None:
                         all_v = off.get("pass1_mean")
-                    if a is not None and r is not None and all_v is not None:
+                    has_req_doms = all(
+                        (dom == "airline" and a is not None)
+                        or (dom == "retail" and r is not None)
+                        for dom in tau2_domains
+                    )
+                    if has_req_doms and all_v is not None:
                         is_comp = d.get("status") == "complete"
                         if is_comp:
                             completed_u += 1
-                        vals["a"].append(float(a))
-                        vals["r"].append(float(r))
+                        if a is not None:
+                            vals["a"].append(float(a))
+                        if r is not None:
+                            vals["r"].append(float(r))
                         vals["all"].append(float(all_v))
                         per_user_json[u] = {
-                            "airline": round(float(a), 6),
-                            "retail": round(float(r), 6),
+                            "airline": round(float(a), 6) if a is not None else None,
+                            "retail": round(float(r), 6) if r is not None else None,
                             "all": round(float(all_v), 6),
                             "complete": bool(is_comp),
                         }
                         tag = "" if is_comp else "*"
-                        cells.append(f"{a:.3f} / {r:.3f} / {all_v:.3f}{tag}")
+                        a_str = f"{float(a):.3f}" if a is not None else "-"
+                        r_str = f"{float(r):.3f}" if r is not None else "-"
+                        cells.append(f"{a_str} / {r_str} / {float(all_v):.3f}{tag}")
                         continue
                 except Exception:
                     pass
@@ -1925,10 +1956,12 @@ def write_summary(
         if completed_u < nu:
             all_tau2_complete = False
         if len(vals["all"]) == nu and nu > 0:
-            ma = sum(vals["a"]) / nu
-            mr = sum(vals["r"]) / nu
+            ma = (sum(vals["a"]) / nu) if len(vals["a"]) == nu else None
+            mr = (sum(vals["r"]) / nu) if len(vals["r"]) == nu else None
             mall = sum(vals["all"]) / nu
-            macro = f"**{ma:.3f} / {mr:.3f} / {mall:.3f}**"
+            ma_s = f"{ma:.3f}" if ma is not None else "-"
+            mr_s = f"{mr:.3f}" if mr is not None else "-"
+            macro = f"**{ma_s} / {mr_s} / {mall:.3f}**"
         else:
             ma = mr = mall = None
             macro = "-"
@@ -2041,6 +2074,7 @@ def write_summary(
             "complete": overall_complete,
             "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             "users": list(user_order),
+            "tau2_domains": list(tau2_domains),
             "nb_domains": list(nb_domains),
             "skip_tau2": bool(skip_tau2),
             "skip_nb": bool(skip_nb),
@@ -2212,6 +2246,11 @@ def main() -> None:
     )
     ap.add_argument("--tau2-repeats", type=int, default=4)
     ap.add_argument("--tau2-tasks", default=None, help="Optional subset for smoke.")
+    ap.add_argument(
+        "--tau2-domains",
+        default=",".join(ev.NB_DOMAINS),
+        help="Comma-separated τ²-bench domains to evaluate (e.g. `retail` or `airline,retail`).",
+    )
     ap.add_argument("--nb-trials", type=int, default=1)
     ap.add_argument("--nb-conc", type=int, default=12)
     ap.add_argument("--nb-parallel", type=int, default=6)
@@ -2257,6 +2296,11 @@ def main() -> None:
 
     gpus = [int(x) for x in args.gpus.split(",") if x.strip()]
     all_specs = get_all_candidate_user_specs()
+    tau2_domains = tuple(x.strip() for x in args.tau2_domains.split(",") if x.strip())
+    if not tau2_domains or any(d not in ev.NB_DOMAINS for d in tau2_domains):
+        raise ValueError(
+            f"Invalid --tau2-domains={args.tau2_domains!r}; expected subset of {ev.NB_DOMAINS}"
+        )
     nb_domains = tuple(x.strip() for x in args.nb_domains.split(",") if x.strip())
     if not nb_domains or any(d not in ev.NB_DOMAINS for d in nb_domains):
         raise ValueError(
@@ -2373,13 +2417,16 @@ def main() -> None:
                 skip_tau2=args.skip_tau2,
                 skip_nb=args.skip_nb,
                 nb_domains=nb_domains,
+                tau2_domains=tau2_domains,
             )
 
     for c in ckpts:
         m_t2 = [
             u
             for u in user_order
-            if not is_tau2_done(tau2_out_for_user(u), c["name"], u)
+            if not is_tau2_done(
+                tau2_out_for_user(u), c["name"], u, tau2_domains=tau2_domains
+            )
         ]
         m_nb = [
             (u, d, cond[0])
@@ -2443,7 +2490,7 @@ def main() -> None:
                 user_ckpts: list[tuple[dict, bool, list[tuple[str, str, tuple]]]] = []
                 for c in ckpts:
                     need_t2 = not args.skip_tau2 and not is_tau2_done(
-                        u_tau2_out, c["name"], u
+                        u_tau2_out, c["name"], u, tau2_domains=tau2_domains
                     )
                     need_nb = [
                         (u, dom, cond)
@@ -2539,6 +2586,7 @@ def main() -> None:
                                     + (u_idx * max(len(ckpts), 4) + c_idx) * 200,
                                     tasks_filter=args.tau2_tasks,
                                     judge_disable_thinking=judge_disable_thinking,
+                                    tau2_domains=tau2_domains,
                                 )
                                 sync_summary()
                                 if not ok:
@@ -2692,7 +2740,9 @@ def main() -> None:
                     u
                     for u in user_order
                     if not args.skip_tau2
-                    and not is_tau2_done(tau2_out_for_user(u), c["name"], u)
+                    and not is_tau2_done(
+                        tau2_out_for_user(u), c["name"], u, tau2_domains=tau2_domains
+                    )
                 ]
                 need_nb = [
                     (u, dom, cond)
@@ -2806,6 +2856,7 @@ def main() -> None:
                                     + u_i * 200,
                                     tasks_filter=args.tau2_tasks,
                                     judge_disable_thinking=judge_disable_thinking,
+                                    tau2_domains=tau2_domains,
                                 )
                                 sync_summary()
                                 if not ok:
@@ -2924,6 +2975,7 @@ def main() -> None:
                                         + idx * 200,
                                         tasks_filter=args.tau2_tasks,
                                         judge_disable_thinking=judge_disable_thinking,
+                                        tau2_domains=tau2_domains,
                                     )
                                     sync_summary()
                                     if not ok:

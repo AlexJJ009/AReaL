@@ -70,7 +70,9 @@ def discover_arm_actor_ckpts(run_root: Path) -> list[dict[str, Any]]:
     ]
 
 
-def _read_tau2_cell_metrics(summary_path: Path) -> dict[str, float] | None:
+def _read_tau2_cell_metrics(
+    summary_path: Path, *, required_metric: str = "all"
+) -> dict[str, float | None] | None:
     if not summary_path.is_file():
         return None
     try:
@@ -91,11 +93,17 @@ def _read_tau2_cell_metrics(summary_path: Path) -> dict[str, float] | None:
     all_v = off.get("overall", {}).get("avg_reward")
     if all_v is None:
         all_v = off.get("pass1_mean")
-    if a is None or r is None or all_v is None:
+    if all_v is None:
+        return None
+    if required_metric == "retail" and r is None:
+        return None
+    if required_metric == "airline" and a is None:
+        return None
+    if required_metric == "all" and (a is None or r is None):
         return None
     return {
-        "airline": float(a),
-        "retail": float(r),
+        "airline": float(a) if a is not None else None,
+        "retail": float(r) if r is not None else None,
         "all": float(all_v),
     }
 
@@ -148,20 +156,28 @@ def build_tau2_curve_summary(
     rows: list[dict[str, Any]] = []
     complete_rows: list[dict[str, Any]] = []
     for c in ckpts:
-        per_user: dict[str, dict[str, float]] = {}
+        per_user: dict[str, dict[str, float | None]] = {}
         for u in seen_users:
             sp = tau2_out / f"{c['eval_ckpt_name']}__{u}" / "summary.json"
-            m = _read_tau2_cell_metrics(sp)
+            m = _read_tau2_cell_metrics(sp, required_metric=resolved_metric)
             if m is not None:
                 per_user[u] = m
         is_complete = len(per_user) == len(seen_users) and len(seen_users) > 0
-        macro: dict[str, float] | None = None
+        macro: dict[str, float | None] | None = None
         if is_complete:
             nu = len(seen_users)
             macro = {
-                "airline": sum(per_user[u]["airline"] for u in seen_users) / nu,
-                "retail": sum(per_user[u]["retail"] for u in seen_users) / nu,
-                "all": sum(per_user[u]["all"] for u in seen_users) / nu,
+                "airline": (
+                    sum(float(per_user[u]["airline"]) for u in seen_users) / nu
+                    if all(per_user[u]["airline"] is not None for u in seen_users)
+                    else None
+                ),
+                "retail": (
+                    sum(float(per_user[u]["retail"]) for u in seen_users) / nu
+                    if all(per_user[u]["retail"] is not None for u in seen_users)
+                    else None
+                ),
+                "all": sum(float(per_user[u]["all"]) for u in seen_users) / nu,
             }
         row = {
             "checkpoint_name": c["checkpoint_name"],
@@ -235,16 +251,22 @@ def write_curve_summary_files(run_root: Path, summary: dict[str, Any]) -> None:
         f"| Step | Checkpoint | {hdr} | Seen-3 Macro (A/R/All) | Tags |",
         f"| ---: | :--- | {sep} | ---: | :--- |",
     ]
+
+    def _fmt_opt(v: float | None) -> str:
+        return f"{v:.3f}" if v is not None else "-"
+
     for r in summary["steps"]:
         cells = []
         for u in seen_users:
             m = r["per_user"].get(u)
             cells.append(
-                f"{m['airline']:.3f} / {m['retail']:.3f} / {m['all']:.3f}" if m else "-"
+                f"{_fmt_opt(m['airline'])} / {_fmt_opt(m['retail'])} / {_fmt_opt(m['all'])}"
+                if m
+                else "-"
             )
         macro = r.get("seen_macro")
         macro_s = (
-            f"**{macro['airline']:.3f} / {macro['retail']:.3f} / {macro['all']:.3f}**"
+            f"**{_fmt_opt(macro['airline'])} / {_fmt_opt(macro['retail'])} / {_fmt_opt(macro['all'])}**"
             if macro
             else f"pending ({r['completed_users']}/{r['total_users']})"
         )
