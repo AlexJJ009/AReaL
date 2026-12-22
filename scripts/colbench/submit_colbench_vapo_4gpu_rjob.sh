@@ -681,13 +681,10 @@ export COLBENCH_USER_GPU="\${FREE_ARR[0]}"
 TRAIN_3_GPUS="\${FREE_ARR[1]},\${FREE_ARR[2]},\${FREE_ARR[3]}"
 echo "=== Selected 4 GPUs for VAPO: gpu0_users=\$COLBENCH_USER_GPU areal_3gpus=\$TRAIN_3_GPUS ==="
 
-echo "=== [Precheck] GPFS disk space ==="
+echo "=== [Precheck] GPFS disk space (>= ${MIN_FREE_GIB} GiB required) ==="
 df -h /root/phai-data
-_avail_gib="\$(df -BG --output=avail /root/phai-data | tail -n 1 | tr -dc '0-9')"
-if [[ "\$_avail_gib" =~ ^[0-9]+$ ]] && (( _avail_gib < $MIN_FREE_GIB )); then
-  echo "ERROR: GPFS /root/phai-data only has \${_avail_gib} GiB free (< ${MIN_FREE_GIB} GiB required)." >&2
-  exit 1
-fi
+$(rjob_emit_gpfs_headroom_fn "$GPFS_WAIT_MAX_SEC" "GDrive offload")
+wait_for_gpfs_headroom "$MIN_FREE_GIB"
 
 SEEN_USERS_RUNNING=0
 SEEN_USERS_MODE=""
@@ -729,8 +726,6 @@ stop_seen_users() {
 
 STUDY_ROOT="\$D/ppo-runs/colbench-user-aware-ppo"
 mkdir -p "\$STUDY_ROOT"
-
-$(rjob_emit_gpfs_headroom_fn "$GPFS_WAIT_MAX_SEC" "GDrive offload")
 
 eval_and_prune_vapo_arm() {
   local arm_root="\$1"
