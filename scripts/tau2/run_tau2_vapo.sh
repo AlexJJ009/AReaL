@@ -29,7 +29,8 @@ Presets:
   3user_ensemble   Stage B: 120-step VAPO + Ensemble Users (MAIN_SEED=42, initialized from warmup_3user Critic)
 
 Method options:
-  --critic-input <blind|memory>         Stage-A & Stage-B critic input [default: blind]
+  --critic-input <blind|memory|memory_scenario|scenario>
+                                        Stage-A & Stage-B critic input [default: blind]
   --no-adv-center                       Keep uncentered batch-std advantage A/sigma [Stage B]
   --loss-agg <mode>                     Stage-B loss agg: none (default) | batch_turn_sqrt | turn_sqrt | turn_mean | user_bal
   --turn-min-tokens <int>               Actor-turn token floor for turn-level loss agg [default: 64]
@@ -113,7 +114,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     --critic-input)
       if [[ -z "${2:-}" ]]; then
-        echo "ERROR: --critic-input requires blind|memory" >&2
+        echo "ERROR: --critic-input requires blind|memory|memory_scenario|scenario" >&2
         exit 2
       fi
       TAU2_VAPO_CRITIC_INPUT="$2"
@@ -155,8 +156,10 @@ CRITIC_TAG=""
 case "${TAU2_VAPO_CRITIC_INPUT}" in
   blind) ;;
   memory) CRITIC_TAG="-memory" ;;
+  memory_scenario) CRITIC_TAG="-ms" ;;
+  scenario) CRITIC_TAG="-scenario" ;;
   *)
-    echo "ERROR: --critic-input must be blind|memory (got ${TAU2_VAPO_CRITIC_INPUT})" >&2
+    echo "ERROR: --critic-input must be blind|memory|memory_scenario|scenario (got ${TAU2_VAPO_CRITIC_INPUT})" >&2
     exit 2
     ;;
 esac
@@ -311,15 +314,15 @@ case "${PRESET}" in
         echo "ERROR: Missing Stage-A τ² VAPO Critic checkpoint under ${WARMUP_DIR} (run 'warmup_3user' first)." >&2
         exit 1
       fi
-      if [[ "${TAU2_VAPO_CRITIC_INPUT}" == "memory" && ! -s "${WARMUP_MEM}" ]]; then
-        echo "ERROR: Missing user_memory_state.json under ${WARMUP_DIR} for --critic-input memory." >&2
+      if [[ ( "${TAU2_VAPO_CRITIC_INPUT}" == "memory" || "${TAU2_VAPO_CRITIC_INPUT}" == "memory_scenario" ) && ! -s "${WARMUP_MEM}" ]]; then
+        echo "ERROR: Missing user_memory_state.json under ${WARMUP_DIR} for --critic-input ${TAU2_VAPO_CRITIC_INPUT}." >&2
         exit 1
       fi
     fi
     if [[ -n "${WARMUP_CRITIC}" && -d "${WARMUP_CRITIC}" ]]; then
       PRESET_OVRS+=("critic.path=${WARMUP_CRITIC}")
     fi
-    if [[ "${TAU2_VAPO_CRITIC_INPUT}" == "memory" ]]; then
+    if [[ "${TAU2_VAPO_CRITIC_INPUT}" == "memory" || "${TAU2_VAPO_CRITIC_INPUT}" == "memory_scenario" ]]; then
       PRESET_OVRS+=("user_memory_init_path=${WARMUP_MEM}")
     fi
     if [[ "${TAU2_VAPO_NO_CENTER}" -eq 1 ]]; then
@@ -339,6 +342,17 @@ if [[ "${TAU2_VAPO_CRITIC_INPUT}" == "memory" ]]; then
     "critic_user_memory=true"
     "critic_user_scenario=false"
     "user_memory_enabled=true"
+  )
+elif [[ "${TAU2_VAPO_CRITIC_INPUT}" == "memory_scenario" ]]; then
+  PRESET_OVRS+=(
+    "critic_user_memory=true"
+    "critic_user_scenario=true"
+    "user_memory_enabled=true"
+  )
+elif [[ "${TAU2_VAPO_CRITIC_INPUT}" == "scenario" ]]; then
+  PRESET_OVRS+=(
+    "critic_user_memory=false"
+    "critic_user_scenario=true"
   )
 fi
 

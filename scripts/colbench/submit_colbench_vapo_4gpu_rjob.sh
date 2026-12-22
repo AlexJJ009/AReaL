@@ -353,12 +353,12 @@ if [[ -n "${NO_NORM_TAG}" && ( "${CANON_ARM}" != 3user_ensemble ||
 fi
 # These memory controls own their Stage A instead of borrowing Blind weights.
 TRAIN_MEMORY_WARMUP=""
-if [[ "${VAPO_CRITIC_INPUT}" == memory || ( "${CANON_ARM}" == 1user_27b && "${VAPO_CRITIC_INPUT}" == memory_scenario ) ]]; then
+if [[ "${VAPO_CRITIC_INPUT}" == memory || ( ( "${CANON_ARM}" == 1user_27b || "${COLBENCH_ACTOR_MODEL}" == qwen3-8b || "${COLBENCH_ACTOR_MODEL}" == 8b ) && "${VAPO_CRITIC_INPUT}" == memory_scenario ) ]]; then
   if [[ ( "${VAPO_CRITIC_INPUT}" == memory && "${CANON_ARM}" != 3user_ensemble ) ||
         -z "${NO_CENTER_TAG}" || -n "${LAMBDA_TAG}${DEFER_TAG}${CRITIC_UPDATES}" ||
         "${WARMUP_STEPS}" != 30 || "${WARMUP_SEED}" != 10042 || "${TRAIN_STEPS}" != 160 ||
         "${MAIN_SEED}" != 42 || "${REWARD_MODE}" != pass_frac || "${REQUIRE_ANSWER_FORMAT}" != 1 ]]; then
-    echo "ERROR: three-user memory and single-user memory_scenario need --no-adv-center alone, format-gated pass_frac, 30 warmup steps (seed 10042) and 160 main steps (seed 42)" >&2
+    echo "ERROR: three-user memory, 8B memory_scenario and single-user memory_scenario need --no-adv-center alone, format-gated pass_frac, 30 warmup steps (seed 10042) and 160 main steps (seed 42)" >&2
     exit 2
   fi
   TRAIN_MEMORY_WARMUP=1
@@ -465,8 +465,8 @@ case "${VAPO_LOSS_AGG}" in
     ;;
 esac
 if [[ -n "${LOSS_AGG_TAG}" ]]; then
-  if [[ "${CANON_ARM}" != 3user_ensemble || "${VAPO_CRITIC_INPUT}" != memory || -z "${NO_CENTER_TAG}" ]]; then
-    echo "ERROR: --loss-agg ${VAPO_LOSS_AGG} requires 3user_ensemble with --critic-input memory --no-adv-center" >&2
+  if [[ "${CANON_ARM}" != 3user_ensemble || ( "${VAPO_CRITIC_INPUT}" != memory && "${VAPO_CRITIC_INPUT}" != memory_scenario ) || -z "${NO_CENTER_TAG}" ]]; then
+    echo "ERROR: --loss-agg ${VAPO_LOSS_AGG} requires 3user_ensemble with --critic-input memory|memory_scenario --no-adv-center" >&2
     exit 2
   fi
   VAPO_MAIN_ARGS+=(--loss-agg "${VAPO_LOSS_AGG}" --turn-min-tokens "${VAPO_TURN_MIN_TOKENS}")

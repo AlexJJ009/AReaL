@@ -4072,3 +4072,85 @@ def test_colbench_vapo_memory_nocenter_btsqrt64_4b_and_8b(
     pod = dry.stdout.split("set -euo pipefail\n", maxsplit=1)[1]
     assert "--restore-warmup" in pod
     subprocess.run(["bash", "-n"], input=pod, text=True, check=True)
+
+
+def test_colbench_vapo_memory_scenario_nocenter_btsqrt64_4b_and_8b(
+    tmp_path: Path,
+    vapo_dry_run_path: str,
+) -> None:
+    """Verify full Memory + Scenario + No-Center + batch_turn_sqrt64 ColBench VAPO readback."""
+    import json
+    import subprocess
+
+    run, resolve, submit = _vapo_memory_commands(
+        tmp_path, vapo_dry_run_path, "3user_ensemble", "memory_scenario"
+    )
+    # Negative check: --loss-agg without --no-adv-center must be rejected.
+    bad_centered = run(
+        "3user_ensemble", "--loss-agg", "batch_turn_sqrt", "--turn-min-tokens", "64"
+    )
+    assert bad_centered.returncode == 2
+    bad_submit = submit("--loss-agg", "batch_turn_sqrt", "--turn-min-tokens", "64")
+    assert bad_submit.returncode == 2
+
+    # Materialize completed 4B MS warmup so 4B reuse-only Stage B validates end-to-end.
+    study = tmp_path / "colbench-user-aware-ppo"
+    warm_4b = study / "warmup-vapo-3user-ms-colbench-s30-fmt"
+    ckpt_4b = warm_4b / "checkpoints/test/critic/epoch0epochstep29globalstep29"
+    ckpt_4b.mkdir(parents=True)
+    (ckpt_4b / "config.json").write_text("{}")
+    (ckpt_4b / "model.safetensors").write_text("test")
+    (warm_4b / "user_memory_state.json").write_text(
+        json.dumps(
+            {
+                "step": 30,
+                "states": {str(i): {"n": 1280} for i in range(3)},
+            }
+        )
+    )
+
+    for actor_model, model_tag, exp_actor_path in (
+        ("qwen3-4b", "", PINNED_ACTOR_MODEL),
+        ("qwen3-8b", "-qwen3-8b", PINNED_ACTOR_MODEL_8B),
+    ):
+        warm_name = f"warmup-vapo-3user-ms-colbench-s30-fmt{model_tag}"
+        main_name = f"colbench-vapo-3user-ms-w30-fmt{model_tag}-nocenter-btsqrt64"
+        main = resolve(
+            run(
+                "3user_ensemble",
+                "--actor-model",
+                actor_model,
+                "--no-adv-center",
+                "--loss-agg",
+                "batch_turn_sqrt",
+                "--turn-min-tokens",
+                "64",
+            )
+        )
+        assert main.trial_name == main_name
+        assert main.actor.path == exp_actor_path
+        assert main.critic_user_memory is True and main.critic_user_scenario is True
+        assert main.actor.center_advantages is False
+        assert main.user_loss_agg_mode == "batch_turn_sqrt"
+        assert main.user_turn_min_tokens == 64
+
+        dry = submit(
+            "--actor-model",
+            actor_model,
+            "--no-adv-center",
+            "--loss-agg",
+            "batch_turn_sqrt",
+            "--turn-min-tokens",
+            "64",
+            "--node-tag",
+            "0111",
+            "--priority",
+            "3",
+        )
+        assert dry.returncode == 0, dry.stderr
+        assert f"stage_a_warmup  : {warm_name} " in dry.stdout
+        assert f"stage_b_vapo    : {main_name} " in dry.stdout
+        assert "pool=unseen4" in dry.stdout
+        pod = dry.stdout.split("set -euo pipefail\n", maxsplit=1)[1]
+        assert "--restore-warmup" in pod
+        subprocess.run(["bash", "-n"], input=pod, text=True, check=True)

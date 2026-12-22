@@ -756,7 +756,13 @@ class ColBenchPPOConfig(PPOConfig):
             )
             or (
                 self.user_loss_agg_mode != "none"
-                and not (self.vapo_memory_control and self.num_critic_only_steps == 0)
+                and not (
+                    (
+                        self.vapo_memory_control
+                        or (self.vapo_joint_critic and not self.actor.center_advantages)
+                    )
+                    and self.num_critic_only_steps == 0
+                )
             )
             or self.actor.user_adv_norm
             or (self.critic_updates_before_actor > 0 and not self.vapo_joint_critic)

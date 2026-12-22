@@ -39,7 +39,7 @@ Options:
   --gpus <4|6>                   Total GPUs for training + post-train Seen-3/Unseen-4 eval [default: 6]
   --arm <3user_ensemble>         VAPO arm [default: 3user_ensemble]
   --actor-model <name>           Actor backbone: qwen3-4b (default) | qwen3-8b
-  --critic-input <blind|memory>  Stage-A & Stage-B critic input [default: blind]
+  --critic-input <mode>          Stage-A & Stage-B critic input: blind (default) | memory | memory_scenario | scenario
   --no-adv-center                Keep uncentered batch-std advantage A/sigma [Stage B]
   --loss-agg <mode>              Stage-B loss agg: none (default) | batch_turn_sqrt | turn_sqrt | turn_mean | user_bal
   --turn-min-tokens <int>        Actor-turn token floor for turn-level loss agg [default: 64]
@@ -204,8 +204,16 @@ case "${TAU2_VAPO_CRITIC_INPUT}" in
     CRITIC_TAG="-memory"
     JOB_CRITIC_TAG="-mem"
     ;;
+  memory_scenario)
+    CRITIC_TAG="-ms"
+    JOB_CRITIC_TAG="-ms"
+    ;;
+  scenario)
+    CRITIC_TAG="-scenario"
+    JOB_CRITIC_TAG="-scen"
+    ;;
   *)
-    echo "ERROR: --critic-input must be blind|memory (got ${TAU2_VAPO_CRITIC_INPUT})" >&2
+    echo "ERROR: --critic-input must be blind|memory|memory_scenario|scenario (got ${TAU2_VAPO_CRITIC_INPUT})" >&2
     exit 2
     ;;
 esac

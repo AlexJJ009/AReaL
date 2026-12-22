@@ -605,7 +605,10 @@ def validate_colbench_recipe(config: ColBenchPPOConfig) -> None:
             and (
                 config.user_loss_agg_mode == "none"
                 or (
-                    config.vapo_memory_control
+                    (
+                        config.vapo_memory_control
+                        or (config.vapo_joint_critic and not actor.center_advantages)
+                    )
                     and config.num_critic_only_steps == 0
                     and config.user_loss_agg_mode
                     in ("batch_turn_sqrt", "turn_sqrt", "turn_mean", "user_bal")

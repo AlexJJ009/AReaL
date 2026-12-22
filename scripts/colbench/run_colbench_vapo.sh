@@ -306,12 +306,12 @@ if [[ -n "${NO_NORM_TAG}" && ( "${PRESET}" != 3user_ensemble || "${MODE}" != for
 fi
 # These two variants build their own memory and critic before the no-center main trial.
 TRAIN_MEMORY_WARMUP=""
-if [[ "${VAPO_CRITIC_INPUT}" == memory || ( "${VAPO_CRITIC_INPUT}" == memory_scenario && "${PRESET}" == *1user* ) ]]; then
+if [[ "${VAPO_CRITIC_INPUT}" == memory || ( "${VAPO_CRITIC_INPUT}" == memory_scenario && ( "${PRESET}" == *1user* || "${COLBENCH_ACTOR_MODEL}" == qwen3-8b ) ) ]]; then
   if [[ ( "${VAPO_CRITIC_INPUT}" == memory && "${PRESET}" == *1user* ) ||
         "${MODE}" != formal || "${REQUIRE_ANSWER_FORMAT}" != 1 || "${REWARD_MODE}" != pass_frac ||
         "${WARMUP_STEPS}" != 30 || "${WARMUP_SEED}" != 10042 || "${TRAIN_STEPS}" != 160 || "${MAIN_SEED}" != 42 ||
         -n "${LAMBDA_TAG}${CRITIC_UPDATES}" || ( "${PRESET}" != warmup_* && -z "${NO_CENTER_TAG}" ) ]]; then
-    echo "ERROR: three-user memory and single-27B memory_scenario require formal format-gated pass_frac, 30 warmup steps (seed 10042) and 160 main steps (seed 42) with --no-adv-center alone" >&2
+    echo "ERROR: three-user memory, 8B memory_scenario and single-27B memory_scenario require formal format-gated pass_frac, 30 warmup steps (seed 10042) and 160 main steps (seed 42) with --no-adv-center alone" >&2
     exit 2
   fi
   TRAIN_MEMORY_WARMUP=1
@@ -402,8 +402,8 @@ case "${VAPO_LOSS_AGG}" in
     exit 2
     ;;
 esac
-if [[ -n "${LOSS_AGG_TAG}" && ( "${PRESET}" == warmup_* || "${VAPO_CRITIC_INPUT}" != memory || -z "${NO_CENTER_TAG}" ) ]]; then
-  echo "ERROR: --loss-agg ${VAPO_LOSS_AGG} requires Stage-B 3user_ensemble with --critic-input memory --no-adv-center" >&2
+if [[ -n "${LOSS_AGG_TAG}" && ( "${PRESET}" != 3user_ensemble || ( "${VAPO_CRITIC_INPUT}" != memory && "${VAPO_CRITIC_INPUT}" != memory_scenario ) || -z "${NO_CENTER_TAG}" ) ]]; then
+  echo "ERROR: --loss-agg ${VAPO_LOSS_AGG} requires Stage-B 3user_ensemble with --critic-input memory|memory_scenario --no-adv-center" >&2
   exit 2
 fi
 

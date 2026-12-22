@@ -529,7 +529,7 @@ def validate_vapo_contract(config: Tau2PPOConfig, *, evaluation: bool = False) -
         and not actor.overlong_reward_penalty
         and not config.gconfig.reward_normalization
         and config.critic_updates_before_actor == 0
-        and not config.critic_user_scenario
+        and (not config.critic_user_scenario or config.critic is not None)
         and (not config.critic_user_memory or config.user_memory_enabled)
         and (
             config.user_loss_agg_mode == "none"

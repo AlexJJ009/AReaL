@@ -432,8 +432,10 @@ class Tau2PPOConfig(AsyncEvalPPOConfig):
         if not isinstance(self.critic_user_scenario, bool):
             raise ValueError("critic_user_scenario must be a bool")
         if self.critic_user_scenario:
-            if self.algorithm != "ppo" or self.critic is None:
-                raise ValueError("critic_user_scenario requires PPO with a critic")
+            if self.algorithm not in ("ppo", "vapo") or self.critic is None:
+                raise ValueError(
+                    "critic_user_scenario requires PPO or VAPO with a critic"
+                )
             if self.user_boundary_detector is not None:
                 raise ValueError(
                     "critic_user_scenario and user_boundary_detector are mutually exclusive"
