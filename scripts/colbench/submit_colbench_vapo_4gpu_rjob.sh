@@ -945,6 +945,12 @@ VAPO_MAIN_ARGS=(${VAPO_MAIN_ARGS[*]})
   else
     wait_for_gpfs_headroom "$BETWEEN_ARM_MIN_FREE_GIB"
     ensure_seen_users_running "$USERS_MODE"
+    if [[ "$WARMUP_STEPS" != 0 && -n "$WARMUP_DIR" ]]; then
+      if ! find "\$STUDY_ROOT/$WARMUP_DIR/checkpoints" -type d -path "*/critic/*globalstep${WARMUP_FINAL_GLOBALSTEP}" 2>/dev/null | grep -q .; then
+        echo "=== [Warmup GDrive Check (Pre-Stage-B)] Restoring colbench-user-aware-ppo/$WARMUP_DIR (step=${WARMUP_STEPS}) ==="
+        bash "\$REPO/scripts/ailab/ppo_gdrive_restore.sh" --restore-warmup "colbench-user-aware-ppo/$WARMUP_DIR" --step "$WARMUP_STEPS" || true
+      fi
+    fi
     echo "=== Stage B (VAPO Main RL): $TARGET_DIR (${TRAIN_STEPS} steps, main_seed=${MAIN_SEED}, users=${USERS_MODE}) ==="
     env "\${VAPO_ENV[@]}" bash "\$REPO/scripts/colbench/run_colbench_vapo.sh" "$MAIN_PRESET" formal "\${VAPO_MAIN_ARGS[@]}"
   fi

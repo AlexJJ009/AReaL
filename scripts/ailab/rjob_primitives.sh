@@ -105,6 +105,7 @@ EOF
   fi
   cat <<'EOF'
 unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy || true
+export UV_USE_IO_URING=0
 export LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu:${LD_LIBRARY_PATH:-}
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
 export AREAL_PORT_RANGE=10000:29999
