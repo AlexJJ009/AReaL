@@ -10,7 +10,7 @@
 #     - 6-GPU layout (`--gpus 6`):
 #         GPU 0..1 : 3 local Seen Qwen user simulators (27B-FP8 + 3-4B/3.5-4B)
 #         GPU 2..5 : AReaL 4-GPU PPO/GRPO/GiGPO (`sglang:d1p1t1` + `fsdp:d3p1t1`, or `d2+d2`)
-#     - Saves checkpoints every `--checkpoint-every` steps (default: 10) with
+#     - Saves checkpoints every `--checkpoint-every` steps (default: 20) with
 #       `TAU2_STAGE_TO_GDRIVE=0`, `TAU2_CHECKPOINT_KEEP=99` (Actor), and
 #       `TAU2_CRITIC_CHECKPOINT_KEEP=1` (trimming intermediate Critic HF saves during training)
 #       so all Actor curve checkpoints stay locally until Seen-3 selection finishes.
@@ -54,7 +54,7 @@ PRIVILEGED="${PRIVILEGED:-0}"
 WARMUP_MODE="${WARMUP_MODE:-auto}"
 WARMUP_STEPS="${WARMUP_STEPS:-30}"
 WARMUP_BIAS_INIT="${WARMUP_BIAS_INIT:-}"
-CHECKPOINT_EVERY="${CHECKPOINT_EVERY:-10}"
+CHECKPOINT_EVERY="${CHECKPOINT_EVERY:-20}"
 BEST_METRIC_ARG="${BEST_METRIC_ARG:-auto}"
 ARCHIVE_MODE="${ARCHIVE_MODE:-move_inplace}"
 ONLINE_EVAL="${ONLINE_EVAL:-0}"
@@ -111,7 +111,7 @@ Options:
   --critic-mem 0|1                 Custom arm critic_user_memory toggle (default: 1)
   --critic-scenario 0|1            Custom arm critic_user_scenario toggle (default: 1)
   --ovr KEY=VAL                    Extra CLI override passed to run_user_aware_ppo.sh (repeatable)
-  --checkpoint-every N             Checkpoint save cadence in steps (default: 10)
+  --checkpoint-every N             Checkpoint save cadence in steps (default: 20)
   --best-metric auto|retail|airline|all  Seen-3 macro metric for BEST selection (default: auto -> retail for retail, all for mixed)
   --archive-mode move_inplace|copy_only|none  Post-eval Google Drive archive mode (default: move_inplace)
   --min-free-gib auto|N            GPFS free-space precheck gate in GiB (default: auto -> 130 for 4B, 230 for 8B)

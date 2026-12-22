@@ -46,7 +46,7 @@ Options:
   --warmup-steps <int>           Stage-A Value-Pretraining steps [default: 30]
   --warmup-seed <int>            Stage-A randomized shuffle seed [default: 10042] (must != --seed)
   --seed <int>                   Stage-B main RL task seed [default: 42]
-  --checkpoint-every <int>       Checkpoint save cadence in steps [default: 10]
+  --checkpoint-every <int>       Checkpoint save cadence in steps [default: 20]
   --best-metric <m>              Seen-3 macro metric for BEST selection (auto|retail|airline|all) [default: auto]
   --min-free-gib <auto|int>      GPFS free-space precheck gate in GiB [default: auto -> 130 (4B) / 230 (8B)]
   --post-train-eval <0|1>        Run Phase 2 Seen-3 curve eval + prune [default: 1]
@@ -77,7 +77,7 @@ TAU2_VAPO_TURN_MIN_TOKENS="${TAU2_VAPO_TURN_MIN_TOKENS:-64}"
 WARMUP_STEPS="${WARMUP_STEPS:-30}"
 WARMUP_SEED="${WARMUP_SEED:-10042}"
 MAIN_SEED="${MAIN_SEED:-42}"
-CHECKPOINT_EVERY="${CHECKPOINT_EVERY:-10}"
+CHECKPOINT_EVERY="${CHECKPOINT_EVERY:-20}"
 BEST_METRIC_ARG="${BEST_METRIC_ARG:-auto}"
 POST_TRAIN_EVAL="${POST_TRAIN_EVAL:-1}"
 UNSEEN_EVAL="${UNSEEN_EVAL:-1}"

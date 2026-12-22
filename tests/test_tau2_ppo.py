@@ -746,7 +746,7 @@ def test_tau2_vapo_standalone_contract_seed_isolation_and_6gpu_rjob_dryrun(
     assert "warmup-vapo-3user-retail-s30" in dry.stdout
     assert "retail-vapo-3user-w30" in dry.stdout
     assert "steps=30, warmup_seed=10042, bias_init=0.39" in dry.stdout
-    assert "epochs=24, steps=120, main_seed=42, ckpt_every=10" in dry.stdout
+    assert "epochs=24, steps=120, main_seed=42, ckpt_every=20" in dry.stdout
     assert "--gpu 6" in dry.stdout
     assert "--priority 2" in dry.stdout
     assert (

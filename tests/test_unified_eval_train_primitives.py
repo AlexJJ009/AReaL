@@ -857,7 +857,7 @@ def test_submit_tau2_train_retail_nowarm_6gpu_and_bash_syntax(tmp_path: Path):
     )
     assert "retail-gigpo-3user-groupmixed-qwen3-8b" in gigpo_8b.stdout
     assert 'wait_for_gpfs_headroom "230"' in gigpo_8b.stdout
-    assert 'TAU2_CHECKPOINT_EVERY="10"' in gigpo_8b.stdout
+    assert 'TAU2_CHECKPOINT_EVERY="20"' in gigpo_8b.stdout
     assert "QWEN38_27B_MEM_FRACTION=0.45" in gigpo_8b.stdout
     assert "QWEN3_4B_MEM_FRACTION=0.32" in gigpo_8b.stdout
     assert "QWEN35_4B_MEM_FRACTION=0.55" in gigpo_8b.stdout

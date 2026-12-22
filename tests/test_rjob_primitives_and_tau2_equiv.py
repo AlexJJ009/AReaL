@@ -305,7 +305,7 @@ def _ua_arm(
     agg_mode: str,
     seq_min_tokens: int = 0,
     user_adv_norm: str = "false",
-    ckpt_every: int = 10,
+    ckpt_every: int = 20,
     warm: bool = True,
     ppo_gpu_ovrs: list[str] = _PPO_DEFAULT_3GPU,
 ) -> tuple[str, tuple[str, ...]]:
@@ -364,7 +364,7 @@ def _whiten_arm(
     ppo_gpu_ovrs: list[str] = _PPO_DEFAULT_3GPU,
 ) -> tuple[str, tuple[str, ...]]:
     overrides = [
-        *_runner_common(10),
+        *_runner_common(20),
         f"total_train_epochs={epochs}",
         *ppo_gpu_ovrs,
         *_domain_overrides(domain),
@@ -482,7 +482,7 @@ def test_submit_tau2_train_config_loading_matches_golden(
 def test_submit_tau2_train_grpo_and_gigpo_arm_config_loading(
     tmp_path: Path, domain: str, arm_kind: str
 ):
-    """GRPO and GiGPO arms route through run_tau2_grpo.sh on 4 GPUs (ckpt_every=10)."""
+    """GRPO and GiGPO arms route through run_tau2_grpo.sh on 4 GPUs (ckpt_every=20)."""
     algo = "gigpo" if arm_kind.startswith("gigpo") else "grpo"
     pod_cmd = capture_pod_cmd(
         tmp_path,
@@ -522,8 +522,8 @@ def test_submit_tau2_train_grpo_and_gigpo_arm_config_loading(
     assert "actor.backend=fsdp:d2p1t1" in overrides
     assert "user_memory_enabled=true" in overrides
     assert "user_grad_cosine_freq=10" in overrides
-    assert "saver.freq_steps=10" in overrides
-    assert "recover.freq_steps=10" in overrides
+    assert "saver.freq_steps=20" in overrides
+    assert "recover.freq_steps=20" in overrides
 
 
 def test_submit_tau2_train_6gpu_and_qwen3_8b_overrides(tmp_path: Path):
@@ -560,7 +560,7 @@ def test_submit_tau2_train_6gpu_and_qwen3_8b_overrides(tmp_path: Path):
     assert "critic.offload=true" in overrides
     assert "actor.per_episode_microbatching=true" in overrides
     assert "critic.per_episode_microbatching=true" in overrides
-    assert "saver.freq_steps=10" in overrides
+    assert "saver.freq_steps=20" in overrides
 
 
 def test_golden_pin_detects_a_dropped_override(tmp_path: Path):
@@ -594,7 +594,7 @@ def test_submit_tau2_train_checkpoint_every_flows_into_save_cadence(tmp_path: Pa
         "--arm",
         "uacritic_userseq128",
         "--checkpoint-every",
-        "20",
+        "10",
         "--node-tag",
         NODE_TAG,
         "--dry-run",
@@ -608,7 +608,7 @@ def test_submit_tau2_train_checkpoint_every_flows_into_save_cadence(tmp_path: Pa
     )
     _, overrides = normalize(argvs[0])
     for key in ("saver", "recover", "evaluator"):
-        assert f"{key}.freq_steps=20" in overrides
+        assert f"{key}.freq_steps=10" in overrides
 
 
 # --------------------------------------------------------------------------- #
@@ -1392,7 +1392,7 @@ def test_tau2_vapo_contract_argv_replay_and_seed_isolation(
     assert "total_train_epochs=24" in stage_b_argv
     assert "num_critic_only_steps=0" in stage_b_argv
     assert f"critic.path={fake_warm_critic}" in stage_b_argv
-    assert "saver.freq_steps=10" in stage_b_argv
+    assert "saver.freq_steps=20" in stage_b_argv
 
     # Qwen3-8B τ² VAPO contract, full load_expr_config check, and 6-GPU RJob dry-run:
     argv_dump_8b = tmp_path / "vapo_argv_8b.jsonl"
