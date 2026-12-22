@@ -45,9 +45,20 @@ restore_one_rel() {
   local safe_id
   safe_id="$(echo "${rel}" | tr '/' '__')"
 
+  local existed_before=0
+  [[ -d "${dst}" ]] && existed_before=1
+  if ! command -v "${GD_BIN}" >/dev/null 2>&1; then
+    echo "[$(date -Is)] WARN: ${GD_BIN} not found on PATH; cannot restore gdrive:${src} inside this host/pod" >&2
+    return 127
+  fi
   mkdir -p "${dst}"
   echo "[$(date -Is)] Downloading gdrive:${src} -> ${dst}"
-  "${GD_BIN}" get "${src}" "${dst}" --stats 30s --stats-one-line --progress=false
+  if ! "${GD_BIN}" get "${src}" "${dst}" --stats 30s --stats-one-line --progress=false; then
+    if [[ "${existed_before}" -eq 0 ]]; then
+      rmdir "${dst}" 2>/dev/null || true
+    fi
+    return 1
+  fi
 
   echo "[$(date -Is)] Verifying via rclone check (size + Drive MD5)"
   "${GD_BIN}" rclone check "${dst}" "gdrive:${src}" --one-way --checkers 8
