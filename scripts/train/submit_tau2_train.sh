@@ -477,7 +477,7 @@ fi
 if [[ "${NUM_GPUS}" -eq 4 ]]; then
   DEFAULT_NUM_CPUS=44
   if [[ "${ACTOR_MODEL}" == "qwen3-8b" && "${RUN_FLAVOR}" != "grpo" && "${RUN_FLAVOR}" != "gigpo" ]]; then
-    DEFAULT_MEM_MIB=655360
+    DEFAULT_MEM_MIB=860160
   else
     DEFAULT_MEM_MIB=524288
   fi

@@ -329,7 +329,7 @@ esac
 if [[ "${NUM_GPUS}" -eq 4 ]]; then
   NUM_CPUS="${NUM_CPUS:-44}"
   if [[ "${TAU2_ACTOR_MODEL}" == "qwen3-8b" ]]; then
-    MEM_MIB="${MEM_MIB:-655360}"
+    MEM_MIB="${MEM_MIB:-860160}"
   else
     MEM_MIB="${MEM_MIB:-524288}"
   fi

@@ -3948,7 +3948,7 @@ def test_qwen3_8b_actor_model_isolation_and_tms_offload(tmp_path: Path):
     assert warm_vapo["critic_offload"] is True
     assert warm_vapo["actor_worker_env_vars"] == {}
     assert warm_vapo["critic_worker_env_vars"] == {}
-    assert warm_vapo["actor_max_tokens_per_mb"] == 12288
+    assert warm_vapo["actor_max_tokens_per_mb"] == 16384
 
     # Fake Stage-A 8B Critic checkpoint so Stage-B VAPO resolves it cleanly
     warm_critic = (
@@ -3978,7 +3978,7 @@ def test_qwen3_8b_actor_model_isolation_and_tms_offload(tmp_path: Path):
     assert ppo_3u["critic_path"] == PINNED_ACTOR_MODEL_8B
     assert ppo_3u["enable_offload"] is True
     assert ppo_3u["critic_offload"] is True
-    assert ppo_3u["actor_max_tokens_per_mb"] == 12288
+    assert ppo_3u["actor_max_tokens_per_mb"] == 16384
 
     # 3. GRPO & GiGPO 3-user baselines (critic=None -> no offload, mb=24576, sglang=0.80)
     for preset, exp_trial, exp_alg in (

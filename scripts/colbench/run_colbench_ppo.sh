@@ -676,8 +676,8 @@ if [[ "${COLBENCH_ACTOR_MODEL}" == "qwen3-8b" ]]; then
       "enable_offload=true"
       "critic.offload=true"
       "~actor.scheduling_spec.0.env_vars.PYTORCH_CUDA_ALLOC_CONF"
-      "actor.mb_spec.max_tokens_per_mb=12288"
-      "critic.mb_spec.max_tokens_per_mb=16384"
+      "actor.mb_spec.max_tokens_per_mb=16384"
+      "critic.mb_spec.max_tokens_per_mb=20480"
     )
   fi
 fi
