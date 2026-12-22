@@ -48,6 +48,7 @@ BASE_ENVIRONS = {
     "TRITON_CACHE_DIR": TRITON_CACHE_PATH,
     "VLLM_CACHE_ROOT": VLLM_CACHE_ROOT,
     "CUDA_DEVICE_MAX_CONNECTIONS": "1",
+    "UV_USE_IO_URING": "0",
 }
 
 # Thread control environment variables for OpenMP/MKL/etc.

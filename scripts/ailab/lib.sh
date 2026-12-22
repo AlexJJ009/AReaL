@@ -24,6 +24,7 @@ export PATH=$HOME/.local/bin:$D/bin:$PATH
 # /usr/lib/x86_64-linux-gnu, so CUDA only sees the cards with that directory searched first, and
 # nvidia-smi must be called as /usr/bin/nvidia-smi.
 export LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+export UV_USE_IO_URING=0
 # Network (2026-11-28): the GPU worker reaches no public host and not the platform proxy; when the
 # shared phai-relay services are running on the dev machine ($AREAL_DEV_DNS), dependencies come from
 # Nexus (:$AREAL_NEXUS_PORT) and outside traffic from the egress relay (:$AREAL_EGRESS_RELAY_PORT).

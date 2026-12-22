@@ -14,6 +14,7 @@
 # Usage:
 #   COLBENCH_USER_GPU=0 serve_colbench_users_1gpu.sh <start|stop|status|smoke> [all|qwen38-27b|qwen3-4b|qwen35-4b|eval-policy]
 set -euo pipefail
+export UV_USE_IO_URING=0
 
 REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 BASE_SCRIPT="${SERVE_LOCAL_USERS_SH:-${REPO_ROOT}/scripts/ailab/serve-local-users.sh}"

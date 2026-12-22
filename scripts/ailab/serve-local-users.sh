@@ -11,6 +11,7 @@
 # Usage:
 #   serve-local-users.sh start|stop|status|smoke [all|qwen38-27b|qwen3-4b|qwen35-4b]
 set -euo pipefail
+export UV_USE_IO_URING=0
 
 STACK="${SGLANG_STACK:-/root/phai-data/zjy/sglang-qwen38}"
 GATEWAY_PY="${SGLANG_GATEWAY_PY:-/root/phai-dev/bin/sglang-serve/gateway.py}"
