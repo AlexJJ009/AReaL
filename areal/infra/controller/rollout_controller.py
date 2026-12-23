@@ -121,10 +121,12 @@ class RolloutController:
         self._callback_app: Flask | None = None
         self._callback_server = None
         self._callback_server_thread: threading.Thread | None = None
+        self._callback_loop_thread: threading.Thread | None = None
         self._callback_port: int | None = None
         self._callback_host: str | None = None
         self._callback_loop: asyncio.AbstractEventLoop | None = None
         self._callback_loop_ready = threading.Event()
+        self._callback_loop_lock = threading.Lock()
 
         # Task completion futures
         self._pending_futures: dict[int, asyncio.Future] = {}
@@ -621,6 +623,15 @@ class RolloutController:
         self._proxy_gateway_port = None
         self._proxy_gateway_host = None
 
+    def _run_on_callback_loop(self, coro: Any) -> Any:
+        """Run a control-plane coroutine serially on the dedicated callback loop."""
+        with self._callback_loop_lock:
+            if self._callback_loop is None or not self._callback_loop.is_running():
+                coro.close()
+                raise RuntimeError("Callback control event loop is not running")
+            fut = asyncio.run_coroutine_threadsafe(coro, self._callback_loop)
+            return fut.result()
+
     def _start_callback_server(self):
         """Start Flask HTTP server to receive callbacks from RolloutCallback."""
         if self._callback_server is not None:
@@ -634,7 +645,7 @@ class RolloutController:
         def init_weights_group():
             payload = request.get_json() or {}
             meta = deserialize_value(payload.get("meta"))
-            self._callback_loop.run_until_complete(self.init_weights_update_group(meta))
+            self._run_on_callback_loop(self.init_weights_update_group(meta))
             return jsonify({"status": "ok"})
 
         @app.route("/callback/update_weights_xccl", methods=["POST"])
@@ -642,7 +653,7 @@ class RolloutController:
             payload = request.get_json() or {}
             meta = deserialize_value(payload.get("meta"))
             param_specs = deserialize_value(payload.get("param_specs"))
-            self._callback_loop.run_until_complete(
+            self._run_on_callback_loop(
                 self.update_weights_from_distributed(meta, param_specs)
             )
             return jsonify({"status": "ok"})
@@ -651,31 +662,33 @@ class RolloutController:
         def update_weights_disk():
             payload = request.get_json() or {}
             meta = deserialize_value(payload.get("meta"))
-            self._callback_loop.run_until_complete(self.update_weights_from_disk(meta))
+            self._run_on_callback_loop(self.update_weights_from_disk(meta))
             return jsonify({"status": "ok"})
 
         @app.route("/callback/pause_generation", methods=["POST"])
         def pause_generation():
-            self._callback_loop.run_until_complete(self.pause_generation())
+            self._run_on_callback_loop(self.pause_generation())
             return jsonify({"status": "ok"})
 
         @app.route("/callback/continue_generation", methods=["POST"])
         def continue_generation():
-            self._callback_loop.run_until_complete(self.continue_generation())
+            self._run_on_callback_loop(self.continue_generation())
             return jsonify({"status": "ok"})
 
         @app.route("/callback/onload", methods=["POST"])
         def onload():
             payload = request.get_json() or {}
             tags = payload.get("tags")
-            self.onload(tags=tags)
+            with self._callback_loop_lock:
+                self.onload(tags=tags)
             return jsonify({"status": "ok"})
 
         @app.route("/callback/offload", methods=["POST"])
         def offload():
             payload = request.get_json() or {}
             tags = payload.get("tags")
-            self.offload(tags=tags)
+            with self._callback_loop_lock:
+                self.offload(tags=tags)
             return jsonify({"status": "ok"})
 
         @app.route("/callback/rollout_complete", methods=["POST"])
@@ -697,7 +710,7 @@ class RolloutController:
         self._callback_host = gethostip()
         self._callback_app = app
         self._callback_server = make_server(
-            self._callback_host, self._callback_port, app, threaded=False
+            self._callback_host, self._callback_port, app, threaded=True
         )
 
         # Suppress Werkzeug access logs (e.g., "POST /callback/rollout_complete 200 -")
@@ -712,12 +725,19 @@ class RolloutController:
         werkzeug_logger = stdlib_logging.getLogger("werkzeug")
         werkzeug_logger.setLevel(stdlib_logging.WARNING)
 
-        def serve_forever():
-            # Create and set event loop for this thread
+        def run_control_loop():
             self._callback_loop = asyncio.new_event_loop()
             asyncio.set_event_loop(self._callback_loop)
-            # Signal that the loop is ready
             self._callback_loop_ready.set()
+            self._callback_loop.run_forever()
+
+        self._callback_loop_thread = threading.Thread(
+            target=run_control_loop, daemon=True
+        )
+        self._callback_loop_thread.start()
+        self._callback_loop_ready.wait()
+
+        def serve_forever():
             logger.info(
                 f"Callback server started on {format_hostport(self._callback_host, self._callback_port)}"
             )
@@ -727,23 +747,33 @@ class RolloutController:
             target=serve_forever, daemon=True
         )
         self._callback_server_thread.start()
-        # Wait for loop to be created
-        self._callback_loop_ready.wait()
 
     def _stop_callback_server(self):
         """Stop the callback server if running."""
         if self._callback_server is not None:
             logger.info("Stopping callback server...")
             self._callback_server.shutdown()
-            if self._callback_loop is not None:
-                self._callback_loop.close()
+            self._callback_server.server_close()
+            if self._callback_server_thread is not None:
+                self._callback_server_thread.join(timeout=5.0)
+            with self._callback_loop_lock:
+                if self._callback_loop is not None:
+                    if self._callback_loop.is_running():
+                        self._callback_loop.call_soon_threadsafe(
+                            self._callback_loop.stop
+                        )
+                    if self._callback_loop_thread is not None:
+                        self._callback_loop_thread.join(timeout=5.0)
+                    if not self._callback_loop.is_running():
+                        self._callback_loop.close()
+                self._callback_loop = None
+                self._callback_loop_thread = None
+                self._callback_loop_ready.clear()
             self._callback_server = None
             self._callback_app = None
             self._callback_server_thread = None
             self._callback_port = None
             self._callback_host = None
-            self._callback_loop = None
-            self._callback_loop_ready.clear()
 
     @property
     def callback_addr(self) -> str:
@@ -756,8 +786,13 @@ class RolloutController:
         """Resolve a pending future with the task result."""
         with self._futures_lock:
             future = self._pending_futures.pop(task_id, None)
-        if future:
-            future.get_loop().call_soon_threadsafe(future.set_result, None)
+        if future is not None:
+
+            def _set_done(f: asyncio.Future = future) -> None:
+                if not f.done():
+                    f.set_result(None)
+
+            future.get_loop().call_soon_threadsafe(_set_done)
 
     def _collective_rpc(self, method: str, *args, **kwargs) -> list[Any]:
         return run_async_task(self._collective_rpc_async, method, *args, **kwargs)

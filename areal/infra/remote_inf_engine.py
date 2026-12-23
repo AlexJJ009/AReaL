@@ -1109,7 +1109,7 @@ class RemoteInfEngine(InferenceEngine):
             self.addresses,
         )
 
-        fut = get_executor().submit(
+        fut = get_executor("weight_update", max_workers=2).submit(
             _init_weights_update_group_remote,
             self.backend,
             meta,
@@ -1156,7 +1156,7 @@ class RemoteInfEngine(InferenceEngine):
         """
         assert meta.type == "xccl"
 
-        fut = get_executor().submit(
+        fut = get_executor("weight_update", max_workers=2).submit(
             _update_weights_from_distributed,
             self.backend,
             meta,
@@ -1190,7 +1190,7 @@ class RemoteInfEngine(InferenceEngine):
                 "Experiment and trial names must be set for disk-based weight updates."
             )
 
-        fut = get_executor().submit(
+        fut = get_executor("weight_update", max_workers=2).submit(
             _update_weights_from_disk,
             self.backend,
             self.config.experiment_name,
