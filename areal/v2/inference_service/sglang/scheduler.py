@@ -38,11 +38,9 @@ class AwexSchedulerBridge:
         result_ipc = os.environ.get(RESULT_IPC_ENV)
         # Only tp_rank==0 AND dp_rank==0 should push results to avoid
         # duplicate/corrupted messages on the single PULL socket.
-        if (
-            result_ipc
-            and scheduler.tp_rank == 0
-            and (getattr(scheduler, "dp_rank", None) is None or scheduler.dp_rank == 0)
-        ):
+        tp_rank = getattr(scheduler, "tp_rank", 0)
+        dp_rank = getattr(scheduler, "dp_rank", None)
+        if result_ipc and tp_rank == 0 and (dp_rank is None or dp_rank == 0):
             ctx = zmq.Context(1)
             self._result_push = ctx.socket(zmq.PUSH)
             self._result_push.connect(result_ipc)
@@ -87,9 +85,10 @@ class AwexSchedulerBridge:
         local_meta = adapter.get_weight_metadata()
         s = self._scheduler
 
+        tp_size = getattr(s, "tp_size", 1)
         # All-gather across TP ranks so rank 0 returns aggregated metadata
-        if s.tp_size > 1:
-            gathered: list[list] = [[] for _ in range(s.tp_size)]
+        if tp_size > 1:
+            gathered: list[list] = [[] for _ in range(tp_size)]
             dist.all_gather_object(gathered, local_meta, group=s.tp_cpu_group)
             all_meta: list = []
             for rank_meta in gathered:
@@ -114,7 +113,7 @@ class AwexSchedulerBridge:
         self, save_path: str, names: list[str] | None = None
     ) -> None:
         adapter = self._require_adapter()
-        if self._scheduler.tp_rank == 0:
+        if getattr(self._scheduler, "tp_rank", 0) == 0:
             adapter.save_parameters(save_path, names)
 
     def awex_randomize_parameters(self) -> None:
