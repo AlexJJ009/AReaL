@@ -371,22 +371,17 @@ if [[ -d "\${_cu13}" ]]; then
   export LD_LIBRARY_PATH="\${_cu13}/lib:\${LD_LIBRARY_PATH:-}"
 fi
 
-cleanup_users() {
-  if [[ "${CHECK_CONFIG}" -eq 0 ]]; then
-  source "${REPO_ROOT}/scripts/b300/b300_primitives.sh"
-  b300_require_gpus_idle ${GPU_IDS@Q}
-fi
-
-if [[ "${CHECK_CONFIG}" -eq 0 && "${USERS_TARGET}" != "none" ]]; then
-    bash "${REPO_ROOT}/scripts/ailab/serve-local-users.sh" stop "${USERS_TARGET}" || true
-  fi
-}
-trap cleanup_users EXIT INT TERM
-
 if [[ "${CHECK_CONFIG}" -eq 0 ]]; then
   source "${REPO_ROOT}/scripts/b300/b300_primitives.sh"
   b300_require_gpus_idle ${GPU_IDS@Q}
 fi
+
+cleanup_users() {
+  if [[ "${CHECK_CONFIG}" -eq 0 && "${USERS_TARGET}" != "none" ]]; then
+    bash "${REPO_ROOT}/scripts/ailab/serve-local-users.sh" stop "${USERS_TARGET}" || true
+  fi
+}
+trap cleanup_users EXIT INT TERM
 
 if [[ "${CHECK_CONFIG}" -eq 0 && "${USERS_TARGET}" != "none" ]]; then
   echo "=== [B300] Starting local user simulators (${USERS_TARGET}) on GPU ${USER_GPU} (ports ${B300_GW_27B_PORT}/${B300_GW_3_4B_PORT}/${B300_GW_35_4B_PORT}) ==="

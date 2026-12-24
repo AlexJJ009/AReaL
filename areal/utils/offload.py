@@ -27,17 +27,23 @@ except ImportError:
     torch_memory_saver = MockTorchMemorySaver()
 
 
-_TMS_PRELOAD_LIB = "torch_memory_saver_hook_mode_preload.abi3.so"
+_TMS_PRELOAD_STEM = "torch_memory_saver_hook_mode_preload"
+_TMS_PRELOAD_LIB = f"{_TMS_PRELOAD_STEM}.abi3.so"
 _TMS_INIT_FLAGS = ("TMS_INIT_ENABLE", "TMS_INIT_ENABLE_CPU_BACKUP")
 
 
 def _get_tms_preload_path() -> str:
     import torch_memory_saver as tms_pkg
 
-    dynlib_path = os.path.join(
-        os.path.dirname(os.path.dirname(tms_pkg.__file__)),
-        _TMS_PRELOAD_LIB,
-    )
+    try:
+        from torch_memory_saver.utils import get_binary_path_from_package
+
+        dynlib_path = str(get_binary_path_from_package(_TMS_PRELOAD_STEM))
+    except (ImportError, AttributeError):
+        dynlib_path = os.path.join(
+            os.path.dirname(os.path.dirname(tms_pkg.__file__)),
+            _TMS_PRELOAD_LIB,
+        )
 
     if not os.path.exists(dynlib_path):
         raise RuntimeError(f"LD_PRELOAD so file {dynlib_path} does not exist.")
