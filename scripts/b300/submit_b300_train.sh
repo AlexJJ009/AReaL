@@ -167,11 +167,11 @@ fi
 
 # Compute B300 GPU role assignment & SGLang memory fractions (268.6 GiB HBM3e/GPU!)
 USER_GPU="${GPU_ARR[0]}"
+ROLLOUT_BACKEND="sglang:d1p1t1"
 case "${NUM_GPUS}" in
   1)
     TRAIN_GPUS="${GPU_ARR[0]}"
     NUM_TRAIN_GPUS=1
-    ALLOC_MODE="sglang:d1p1t1|fsdp:d1p1t1"
     ACTOR_BACKEND="fsdp:d1p1t1"
     POLICY_SGLANG_MEM="0.28"
     SGLANG_MAX_RUNNING=128
@@ -182,7 +182,6 @@ case "${NUM_GPUS}" in
     # 2x B300 sweet spot: GPU 0 hosts 3 Seen users (46%) + Policy SGLang (36%); GPU 1 hosts dedicated FSDP (d1p1t1)
     TRAIN_GPUS="${GPU_ARR[0]},${GPU_ARR[1]}"
     NUM_TRAIN_GPUS=2
-    ALLOC_MODE="sglang:d1p1t1+fsdp:d1p1t1"
     ACTOR_BACKEND="fsdp:d1p1t1"
     POLICY_SGLANG_MEM="0.36"
     SGLANG_MAX_RUNNING=192
@@ -192,7 +191,6 @@ case "${NUM_GPUS}" in
   3)
     TRAIN_GPUS="${GPU_ARR[1]},${GPU_ARR[2]}"
     NUM_TRAIN_GPUS=2
-    ALLOC_MODE="sglang:d1p1t1+fsdp:d1p1t1"
     ACTOR_BACKEND="fsdp:d1p1t1"
     POLICY_SGLANG_MEM="0.82"
     SGLANG_MAX_RUNNING=256
@@ -202,7 +200,6 @@ case "${NUM_GPUS}" in
   4)
     TRAIN_GPUS="${GPU_ARR[1]},${GPU_ARR[2]},${GPU_ARR[3]}"
     NUM_TRAIN_GPUS=3
-    ALLOC_MODE="sglang:d1p1t1+fsdp:d2p1t1"
     ACTOR_BACKEND="fsdp:d2p1t1"
     POLICY_SGLANG_MEM="0.85"
     SGLANG_MAX_RUNNING=256
@@ -223,14 +220,20 @@ JOB_SCRIPT="${JOB_DIR}/${JOB_LABEL}-$(date -u +%Y%m%dT%H%M%SZ).sh"
 # Compose extra Hydra overrides for B300 allocation + throughput optimization
 B300_ATTN_IMPL="${B300_ATTN_IMPL:-sdpa}"
 B300_OVRS=(
-  "allocation_mode=${ALLOC_MODE}"
   "cluster.n_gpus_per_node=${NUM_TRAIN_GPUS}"
+  "rollout.backend=${ROLLOUT_BACKEND}"
   "actor.backend=${ACTOR_BACKEND}"
   "actor.attn_impl=${B300_ATTN_IMPL}"
   "sglang.mem_fraction_static=${POLICY_SGLANG_MEM}"
   "sglang.max_running_requests=${SGLANG_MAX_RUNNING}"
   "actor.mb_spec.max_tokens_per_mb=${B300_MB_TOKENS}"
 )
+if [[ "${NUM_GPUS}" -eq 1 ]]; then
+  B300_OVRS+=("++rollout.scheduling_strategy.type=colocation" "++rollout.scheduling_strategy.target=actor")
+fi
+if [[ "${BENCHMARK}" == "tau2" && "${ONLINE_EVAL}" -eq 0 ]]; then
+  B300_OVRS+=("evaluation_rollout=null")
+fi
 if [[ "${ALGO}" != "grpo" && "${ALGO}" != "gigpo" && "${ARM}" != grpo_* && "${ARM}" != gigpo_* ]]; then
   B300_OVRS+=("critic.mb_spec.max_tokens_per_mb=${B300_MB_TOKENS}")
 fi
@@ -355,7 +358,7 @@ if [[ "${CHECK_CONFIG}" -eq 0 ]]; then
 fi
 
 cd ${REPO_ROOT@Q}
-echo "=== [B300] Launching ${BENCHMARK}:${ALGO} arm=${ARM} gpus=${GPU_IDS} alloc=${ALLOC_MODE} ==="
+echo "=== [B300] Launching ${BENCHMARK}:${ALGO} arm=${ARM} gpus=${GPU_IDS} rollout=${ROLLOUT_BACKEND} actor=${ACTOR_BACKEND} ==="
 ${QUOTED_LAUNCHER}
 EOF
 chmod +x "${JOB_SCRIPT}"
@@ -366,7 +369,7 @@ cat <<SUMMARY
   algo / arm  : ${ALGO} / ${ARM} (mode=${MODE})
   actor_model : ${ACTOR_MODEL} -> ${ACTOR_PATH}
   gpus        : ${NUM_GPUS}x B300 (gpu_ids=${GPU_IDS}, pueue_group=${PUEUE_GROUP})
-  layout      : user_gpu=${USER_GPU} (mem ${U27B_MEM}/${U4B_MEM}/${U35_MEM}) | train_gpus=${TRAIN_GPUS} | alloc=${ALLOC_MODE} | policy_sglang_mem=${POLICY_SGLANG_MEM}
+  layout      : user_gpu=${USER_GPU} (mem ${U27B_MEM}/${U4B_MEM}/${U35_MEM}) | train_gpus=${TRAIN_GPUS} | rollout=${ROLLOUT_BACKEND} actor=${ACTOR_BACKEND} | policy_sglang_mem=${POLICY_SGLANG_MEM}
   mb_tokens   : ${B300_MB_TOKENS}
   ports       : gw=${B300_GW_27B_PORT}/${B300_GW_3_4B_PORT}/${B300_GW_35_4B_PORT} | areal=${B300_AREAL_PORT_RANGE}
   ckpt_root   : ${PPO_RUNS_DIR}

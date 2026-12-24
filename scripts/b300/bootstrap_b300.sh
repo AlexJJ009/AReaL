@@ -302,7 +302,7 @@ ACT
   local areal_py="${REPO}/.venv/bin/python"
   if ! "${areal_py}" -c "import torch, sglang, areal, areal.trainer, swanlab, tau2, omegaconf, hydra, litellm, wandb, datasets" >/dev/null 2>&1; then
     echo "== Installing AReaL B300 training venv into ${REPO}/.venv =="
-    uv --no-config pip install --python "${areal_py}" setuptools setuptools-scm wheel torch==2.15.0 torchvision torchaudio
+    uv --no-config pip install --python "${areal_py}" setuptools setuptools-scm wheel hatchling torch==2.15.0 torchvision torchaudio
     uv --no-config pip install --python "${areal_py}" --no-sources --no-build-isolation -e "${SGL_STACK}/src/python"
     uv --no-config pip install --python "${areal_py}" \
       torchdata huggingface_hub "datasets>=3.0.0" "mistral-common>=1.11.1" peft \
