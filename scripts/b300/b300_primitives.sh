@@ -51,6 +51,29 @@ b300_verify_card() {
   printf '%s' "${detected}"
 }
 
+# Fail-closed check that target GPUs are idle (< max_used_mib) before launching a job.
+# Prevents accidental VRAM collisions across overlapping pueue groups (e.g. g0 vs g01).
+b300_require_gpus_idle() {
+  local gpu_ids="$1"
+  local max_used_mib="${2:-${B300_MAX_OCCUPIED_MIB:-8192}}"
+  if [[ "${B300_SKIP_GPU_IDLE_CHECK:-0}" == "1" ]]; then
+    return 0
+  fi
+  local smi_bin="${NVIDIA_SMI_BIN:-nvidia-smi}"
+  local rows
+  rows="$("${smi_bin}" -i "${gpu_ids}" --query-gpu=index,memory.used --format=csv,noheader,nounits)" || return 1
+  local busy=0
+  while IFS=',' read -r idx used_mib; do
+    idx="$(echo "${idx}" | xargs)"
+    used_mib="$(echo "${used_mib}" | xargs)"
+    if (( used_mib > max_used_mib )); then
+      echo "ERROR: GPU ${idx} is currently occupied (${used_mib} MiB used > ${max_used_mib} MiB threshold). Aborting to prevent VRAM collision (set B300_SKIP_GPU_IDLE_CHECK=1 to override)." >&2
+      busy=1
+    fi
+  done <<< "${rows}"
+  return "${busy}"
+}
+
 # Map GPU ID CSV (e.g. "1", "0,1", "2,3", "0,1,2,3") to canonical pueue group name.
 b300_default_pueue_group() {
   local gpu_ids="$1"

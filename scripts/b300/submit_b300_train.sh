@@ -40,6 +40,7 @@ NUM_GPUS=2
 GPU_IDS=""
 PUEUE_GROUP=""
 JOB_LABEL=""
+AFTER_IDS=()
 WORKSPACE_ROOT="${B300_WORKSPACE_ROOT}"
 PPO_RUNS_DIR=""
 CHECKPOINT_EVERY=20
@@ -71,6 +72,7 @@ Options:
   --gpu-ids CSV                Physical GPU indices (e.g. 1, 0,1, 2,3, 4,5,6,7)
   --pueue-group GRP            pueue queue group (default: auto from --gpu-ids, e.g. g01)
   --label NAME                 pueue task label
+  --after TASK_ID              Wait for pueue TASK_ID before starting (repeatable; e.g. g01 after g0)
   --workspace-root DIR         Parent workspace root (default: /root/phai-data/lgx)
   --ppo-runs-root DIR          Checkpoint/run parent dir (default: <workspace-root>/ppo-runs)
   --checkpoint-every N         Checkpoint save cadence (default: 20)
@@ -101,6 +103,7 @@ while [[ $# -gt 0 ]]; do
     --gpu-ids) GPU_IDS="$2"; shift 2 ;;
     --pueue-group) PUEUE_GROUP="$2"; shift 2 ;;
     --label) JOB_LABEL="$2"; shift 2 ;;
+    --after) AFTER_IDS+=("$2"); shift 2 ;;
     --workspace-root) WORKSPACE_ROOT="$2"; shift 2 ;;
     --ppo-runs-root) PPO_RUNS_DIR="$2"; shift 2 ;;
     --checkpoint-every) CHECKPOINT_EVERY="$2"; shift 2 ;;
@@ -369,11 +372,21 @@ if [[ -d "\${_cu13}" ]]; then
 fi
 
 cleanup_users() {
-  if [[ "${CHECK_CONFIG}" -eq 0 && "${USERS_TARGET}" != "none" ]]; then
+  if [[ "${CHECK_CONFIG}" -eq 0 ]]; then
+  source "${REPO_ROOT}/scripts/b300/b300_primitives.sh"
+  b300_require_gpus_idle ${GPU_IDS@Q}
+fi
+
+if [[ "${CHECK_CONFIG}" -eq 0 && "${USERS_TARGET}" != "none" ]]; then
     bash "${REPO_ROOT}/scripts/ailab/serve-local-users.sh" stop "${USERS_TARGET}" || true
   fi
 }
 trap cleanup_users EXIT INT TERM
+
+if [[ "${CHECK_CONFIG}" -eq 0 ]]; then
+  source "${REPO_ROOT}/scripts/b300/b300_primitives.sh"
+  b300_require_gpus_idle ${GPU_IDS@Q}
+fi
 
 if [[ "${CHECK_CONFIG}" -eq 0 && "${USERS_TARGET}" != "none" ]]; then
   echo "=== [B300] Starting local user simulators (${USERS_TARGET}) on GPU ${USER_GPU} (ports ${B300_GW_27B_PORT}/${B300_GW_3_4B_PORT}/${B300_GW_35_4B_PORT}) ==="
@@ -399,13 +412,18 @@ cat <<SUMMARY
   job_script  : ${JOB_SCRIPT}
 SUMMARY
 
+PUEUE_AFTER_ARGS=()
+for _aid in "${AFTER_IDS[@]}"; do
+  PUEUE_AFTER_ARGS+=(--after "${_aid}")
+done
+
 case "${ACTION}" in
   dry-run)
-    echo "[dry-run] Would enqueue: pueue add -g ${PUEUE_GROUP} --label ${JOB_LABEL} -- bash ${JOB_SCRIPT}"
+    echo "[dry-run] Would enqueue: pueue add -g ${PUEUE_GROUP} ${PUEUE_AFTER_ARGS[*]} --label ${JOB_LABEL} -- bash ${JOB_SCRIPT}"
     ;;
   submit)
     b300_ensure_pueue_group "${PUEUE_GROUP}"
-    pueue add -g "${PUEUE_GROUP}" --label "${JOB_LABEL}" -- bash "${JOB_SCRIPT}"
+    pueue add -g "${PUEUE_GROUP}" "${PUEUE_AFTER_ARGS[@]}" --label "${JOB_LABEL}" -- bash "${JOB_SCRIPT}"
     ;;
   run-now)
     exec bash "${JOB_SCRIPT}"
