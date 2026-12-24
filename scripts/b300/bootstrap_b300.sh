@@ -163,7 +163,7 @@ ensure_gateway_and_key() {
   fi
   if [[ ! -s "${env_file}" ]]; then
     umask 077
-    printf 'TAU2_LOCAL_USER_API_KEY=%s\n' "$(tr -d '[:space:]' < "${key_file}")" > "${env_file}"
+    printf 'export TAU2_LOCAL_USER_API_KEY=%s\n' "$(tr -d '[:space:]' < "${key_file}")" > "${env_file}"
     chmod 600 "${env_file}"
   fi
 

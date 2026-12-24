@@ -361,7 +361,9 @@ export TAU2_EVAL_USER_BASE_URL="http://127.0.0.1:${B300_GW_27B_PORT}/v1"
 export TAU2_NL_JUDGE_BASE_URL="http://127.0.0.1:${B300_GW_27B_PORT}/v1"
 export COLBENCH_WITH_ASYNC_EVAL=0
 if [[ -r "\${TAU2_USER_ENV_FILE}" ]]; then
+  set -a
   source "\${TAU2_USER_ENV_FILE}"
+  set +a
 fi
 
 # Activate cu13 headers/libs from B300 venv for FlashInfer JIT (matches sglang-b300/activate.sh)
