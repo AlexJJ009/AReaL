@@ -363,12 +363,15 @@ if [[ -r "\${TAU2_USER_ENV_FILE}" ]]; then
   source "\${TAU2_USER_ENV_FILE}"
 fi
 
-# Activate cu13 headers/libs from B300 venv for FlashInfer JIT
+# Activate cu13 headers/libs from B300 venv for FlashInfer JIT (matches sglang-b300/activate.sh)
 _cu13="\${SGLANG_STACK}/venv/lib/python3.12/site-packages/nvidia/cu13"
 if [[ -d "\${_cu13}" ]]; then
   export CUDA_HOME="\${_cu13}"
   export PATH="\${_cu13}/bin:\${PATH}"
-  export LD_LIBRARY_PATH="\${_cu13}/lib:\${LD_LIBRARY_PATH:-}"
+  export CPATH="\${_cu13}/include:\${_cu13}/cccl\${CPATH:+:\${CPATH}}"
+  export CPLUS_INCLUDE_PATH="/usr/local/cuda/include\${CPLUS_INCLUDE_PATH:+:\${CPLUS_INCLUDE_PATH}}"
+  export LIBRARY_PATH="\${_cu13}/lib:/usr/local/cuda/lib64\${LIBRARY_PATH:+:\${LIBRARY_PATH}}"
+  export LD_LIBRARY_PATH="\${_cu13}/lib:/usr/local/cuda/lib64\${LD_LIBRARY_PATH:+:\${LD_LIBRARY_PATH}}"
 fi
 
 if [[ "${CHECK_CONFIG}" -eq 0 ]]; then
