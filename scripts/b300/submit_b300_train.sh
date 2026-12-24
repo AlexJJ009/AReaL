@@ -164,24 +164,39 @@ fi
 [[ -n "${PUEUE_GROUP}" ]] || PUEUE_GROUP="$(b300_default_pueue_group "${GPU_IDS}")"
 b300_compute_ports "${GPU_IDS}"
 
+IS_CRITIC_ALGO=1
+if [[ "${ALGO}" == "grpo" || "${ALGO}" == "gigpo" || "${ARM}" == grpo_* || "${ARM}" == gigpo_* ]]; then
+  IS_CRITIC_ALGO=0
+fi
+
 ACTOR_PATH="$(b300_resolve_actor_path "${ACTOR_MODEL}")"
 if [[ "${ACTOR_MODEL}" == "qwen3-8b" || "${ACTOR_MODEL}" == "8b" ]]; then
   TAU2_ACTOR_PIN="Qwen/Qwen3-8B@b968826d9c46dd6066d109eabc6255188de91218"
   B300_MB_TOKENS="${B300_MB_TOKENS:-32768}"
   B300_GRAD_CKPT_DEFAULT="true"
+  B300_SKIP_EMPTY_CACHE_DEFAULT="0"
 else
   TAU2_ACTOR_PIN="Qwen/Qwen3-4B-Instruct-2507@cdbee75f17c01a7cc42f958dc650907174af0554"
   # On B300 (268.6 GiB HBM3e), disabling gradient_checkpointing on dedicated 4B trainer
-  # eliminates ~33% backward recompute while keeping peak VRAM well under 200 GiB.
+  # eliminates ~33% backward recompute. With PPO (Actor+Critic colocated on 268 GiB GPU 1),
+  # mb=8192 keeps both roles' warm CUDA allocators simultaneously resident (~115+110=225 GiB < 268 GiB),
+  # eliminating ~2.5s/step of inter-role empty_cache() + re-allocation stalls and halving padding waste.
   if [[ "${NUM_GPUS}" -ge 2 ]]; then
     B300_GRAD_CKPT_DEFAULT="false"
-    B300_MB_TOKENS="${B300_MB_TOKENS:-16384}"
+    B300_SKIP_EMPTY_CACHE_DEFAULT="1"
+    if [[ "${IS_CRITIC_ALGO}" -eq 1 ]]; then
+      B300_MB_TOKENS="${B300_MB_TOKENS:-8192}"
+    else
+      B300_MB_TOKENS="${B300_MB_TOKENS:-16384}"
+    fi
   else
     B300_GRAD_CKPT_DEFAULT="true"
+    B300_SKIP_EMPTY_CACHE_DEFAULT="0"
     B300_MB_TOKENS="${B300_MB_TOKENS:-65536}"
   fi
 fi
 B300_GRAD_CKPT="${B300_GRAD_CKPT:-${B300_GRAD_CKPT_DEFAULT}}"
+B300_SKIP_EMPTY_CACHE="${B300_SKIP_EMPTY_CACHE:-${B300_SKIP_EMPTY_CACHE_DEFAULT}}"
 
 # Compute B300 GPU role assignment & SGLang memory fractions (268.6 GiB HBM3e/GPU!)
 USER_GPU="${GPU_ARR[0]}"
@@ -261,8 +276,12 @@ if [[ "${B300_ATTN_IMPL}" == "flash_attention_4" ]]; then
 fi
 # On B300 (268.6 GiB HBM3e), expandable_segments causes ~2.5s cuMemUnmap stalls on
 # every empty_cache() handoff between actor and critic; default caching allocator is ~20x faster.
+# Also allow 16 CPU threads (on 192-core B300 host) for faster GAE/packing/DataBP prep.
 if [[ "${BENCHMARK}" == "colbench" ]]; then
-  B300_OVRS+=("~actor.scheduling_spec.0.env_vars.PYTORCH_CUDA_ALLOC_CONF")
+  B300_OVRS+=(
+    "~actor.scheduling_spec.0.env_vars.PYTORCH_CUDA_ALLOC_CONF"
+    "actor.scheduling_spec.0.cpu=16"
+  )
 fi
 if [[ "${NUM_GPUS}" -eq 1 ]]; then
   B300_OVRS+=(
@@ -345,6 +364,7 @@ export SGLANG_ADMIN_API_KEY="\${SGLANG_ADMIN_API_KEY:-\$(openssl rand -hex 24)}"
 # so cross-GPU xccl weight broadcast between FSDP2 Actor and SGLang never mismatches NCCL2/CUMEM.
 export TORCH_DIST_USE_NCCL2="\${TORCH_DIST_USE_NCCL2:-0}"
 export NCCL_CUMEM_ENABLE="\${NCCL_CUMEM_ENABLE:-0}"
+export AREAL_SKIP_INTER_ROLE_EMPTY_CACHE="\${AREAL_SKIP_INTER_ROLE_EMPTY_CACHE:-${B300_SKIP_EMPTY_CACHE}}"
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
 export AREAL_PORT_RANGE=${B300_AREAL_PORT_RANGE@Q}
 export PYTHONPATH=${REPO_ROOT@Q}
