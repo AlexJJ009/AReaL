@@ -1236,7 +1236,6 @@ class FSDPEngine(TrainEngine):
     def _release_unused_cuda_cache(self) -> None:
         gc.collect()
         current_platform.empty_cache()
-        gc.collect()
 
     def offload(self) -> None:
         """Offload model memory to CPU using torch_memory_saver.

@@ -254,6 +254,16 @@ B300_OVRS=(
   "sglang.max_running_requests=${SGLANG_MAX_RUNNING}"
   "actor.mb_spec.max_tokens_per_mb=${B300_MB_TOKENS}"
 )
+# Pad packed microbatches to fixed max_tokens_per_mb for FlashAttention-4 (CuTeDSL)
+# so kernels compile once on step 0 and never re-JIT on variable sequence lengths.
+if [[ "${B300_ATTN_IMPL}" == "flash_attention_4" ]]; then
+  B300_OVRS+=("actor.pad_to_maximum=true")
+fi
+# On B300 (268.6 GiB HBM3e), expandable_segments causes ~2.5s cuMemUnmap stalls on
+# every empty_cache() handoff between actor and critic; default caching allocator is ~20x faster.
+if [[ "${BENCHMARK}" == "colbench" ]]; then
+  B300_OVRS+=("~actor.scheduling_spec.0.env_vars.PYTORCH_CUDA_ALLOC_CONF")
+fi
 if [[ "${NUM_GPUS}" -eq 1 ]]; then
   B300_OVRS+=(
     "++rollout.scheduling_strategy.type=colocation"
@@ -261,9 +271,6 @@ if [[ "${NUM_GPUS}" -eq 1 ]]; then
     "enable_offload=true"
     "actor.weight_update_mode=disk"
   )
-  if [[ "${BENCHMARK}" == "colbench" ]]; then
-    B300_OVRS+=("~actor.scheduling_spec.0.env_vars.PYTORCH_CUDA_ALLOC_CONF")
-  fi
 fi
 if [[ "${BENCHMARK}" == "colbench" && "${ONLINE_EVAL}" -eq 0 ]]; then
   B300_OVRS+=("online_eval_enabled=false" "async_eval_policy_url=null")
@@ -277,6 +284,9 @@ if [[ "${ALGO}" != "grpo" && "${ALGO}" != "gigpo" && "${ARM}" != grpo_* && "${AR
     "critic.gradient_checkpointing=${B300_GRAD_CKPT}"
     "critic.mb_spec.max_tokens_per_mb=${B300_MB_TOKENS}"
   )
+  if [[ "${B300_ATTN_IMPL}" == "flash_attention_4" ]]; then
+    B300_OVRS+=("critic.pad_to_maximum=true")
+  fi
 fi
 if [[ "${USERS_TARGET}" == "auto" ]]; then
   if [[ "${ARM}" == *1user* ]]; then

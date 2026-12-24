@@ -688,6 +688,8 @@ class PPOTrainer:
             self._offload_model(self.actor, role="actor")
 
     def _release_unused_cuda_cache(self, engine, role: str) -> None:
+        if os.environ.get("AREAL_SKIP_INTER_ROLE_EMPTY_CACHE", "0") == "1":
+            return
         backend = str(getattr(getattr(engine, "config", None), "backend", ""))
         if not backend.startswith("fsdp"):
             return
