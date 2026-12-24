@@ -238,6 +238,9 @@ if [[ "${NUM_GPUS}" -eq 1 ]]; then
     "enable_offload=true"
     "actor.weight_update_mode=disk"
   )
+  if [[ "${BENCHMARK}" == "colbench" ]]; then
+    B300_OVRS+=("~actor.scheduling_spec.0.env_vars.PYTORCH_CUDA_ALLOC_CONF")
+  fi
 fi
 if [[ "${BENCHMARK}" == "colbench" && "${ONLINE_EVAL}" -eq 0 ]]; then
   B300_OVRS+=("online_eval_enabled=false" "async_eval_policy_url=null")
