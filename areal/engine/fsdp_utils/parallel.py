@@ -391,6 +391,6 @@ def parallelize_model(
         "mesh": nd_device_mesh["dp_sp"],
         "mp_policy": mixed_precision_policy,
         "offload_policy": cpu_offload,
-        "reshard_after_forward": True,
+        "reshard_after_forward": nd_device_mesh["dp_sp"].size() > 1,
     }
     apply_fsdp2(model, fsdp_kwargs, wrap_policy)

@@ -84,6 +84,10 @@ load_profile() {
       GATEWAY_PORT="${QWEN38_27B_GATEWAY_PORT:-23000}"
       if [[ -n "${QWEN38_27B_MODEL_PATH:-}" ]]; then
         MODEL_PATH="${QWEN38_27B_MODEL_PATH}"
+      elif [[ -d "${MODELS_ROOT}/Qwen3.8-27B-FP8" ]]; then
+        MODEL_PATH="${MODELS_ROOT}/Qwen3.8-27B-FP8"
+      elif [[ -d "/root/phai-data/shared/models/Qwen3.8-27B-FP8" ]]; then
+        MODEL_PATH="/root/phai-data/shared/models/Qwen3.8-27B-FP8"
       elif [[ -d "${MODELS_ROOT}/Qwen3.8-27B" ]]; then
         MODEL_PATH="${MODELS_ROOT}/Qwen3.8-27B"
       elif [[ -d "/root/phai-data/shared/models/Qwen3.8-27B" ]]; then
@@ -97,9 +101,10 @@ load_profile() {
       MODEL_ARGS=(
         --tool-call-parser qwen3_coder
         --reasoning-parser qwen3
-        --quantization fp8
         --dtype bfloat16
         --kv-cache-dtype fp8_e4m3
+        --mamba-ssm-dtype bfloat16
+        --chunked-prefill-size "${QWEN38_27B_CHUNKED_PREFILL_SIZE:-8192}"
         --mem-fraction-static "${QWEN38_27B_MEM_FRACTION:-0.80}"
         --max-running-requests "${QWEN38_27B_MAX_RUNNING:-16}"
         --cuda-graph-max-bs-decode "${QWEN38_27B_MAX_RUNNING:-16}"
@@ -108,6 +113,9 @@ load_profile() {
         --speculative-eagle-topk 1
         --speculative-num-draft-tokens 4
       )
+      if [[ "${MODEL_PATH}" != *-FP8 && "${MODEL_PATH}" != *-fp8 ]]; then
+        MODEL_ARGS+=(--quantization fp8)
+      fi
       ;;
     qwen3-4b)
       GPU="${QWEN3_4B_GPU:-1}"

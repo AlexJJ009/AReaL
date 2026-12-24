@@ -309,7 +309,7 @@ ACT
     uv venv --python "${py_sys}" "${REPO}/.venv"
   fi
   local areal_py="${REPO}/.venv/bin/python"
-  if ! PYTHONPATH="${REPO}" "${areal_py}" -c "import torch, sglang, areal, areal.trainer, swanlab, tau2, omegaconf, hydra, litellm, wandb, datasets; from areal.utils import pkg_version; assert pkg_version.is_version_greater_or_equal('sglang', '0.5.10.post1'); from examples.tau2.contracts import validate_installed_tau2_revision; validate_installed_tau2_revision()" >/dev/null 2>&1; then
+  if ! PYTHONPATH="${REPO}" "${areal_py}" -c "import torch, sglang, flash_attn.cute, areal, areal.trainer, swanlab, tau2, omegaconf, hydra, litellm, wandb, datasets; from areal.utils import pkg_version; assert pkg_version.is_version_greater_or_equal('sglang', '0.5.10.post1'); from examples.tau2.contracts import validate_installed_tau2_revision; validate_installed_tau2_revision()" >/dev/null 2>&1; then
     echo "== Installing AReaL B300 training venv into ${REPO}/.venv =="
     uv --no-config pip install --python "${areal_py}" setuptools setuptools-scm wheel hatchling editables torch==2.15.0 torchvision torchaudio
     uv --no-config pip install --python "${areal_py}" --no-sources --no-build-isolation --reinstall-package sglang -e "${SGL_STACK}/src/python"
@@ -324,7 +324,8 @@ ACT
       h5py "mathruler==0.1.0" wandb tensorboardx trackio colorama colorlog "swanboard==0.1.9b1" "swanlab[dashboard]==0.6.12" "ray[default]" redis \
       "fastapi>=0.115.12" uvicorn "uvloop>=0.21.0" flask "tenacity>=8.2.0" \
       "latex2sympy2-extended==1.11.0" "sympy==1.14.0" loguru toml typer addict deepdiff docstring-parser pytest pytest-asyncio
-    # Optional training acceleration packages (best-effort on cu132/torch 2.15)
+    # Blackwell native FlashAttention-4 (CuTeDSL varlen attention) + optional offload/weight-sync packages
+    uv --no-config pip install --python "${areal_py}" flash-attn-4
     uv --no-config pip install --python "${areal_py}" torch_memory_saver || say WARN "torch_memory_saver optional install skipped on cu132"
     uv --no-config pip install --python "${areal_py}" awex==0.8.1 || say WARN "awex optional install skipped on cu132"
     uv --no-config pip install --python "${areal_py}" --no-deps --no-build-isolation -e "${REPO}"

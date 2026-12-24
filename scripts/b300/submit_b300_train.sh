@@ -168,10 +168,20 @@ ACTOR_PATH="$(b300_resolve_actor_path "${ACTOR_MODEL}")"
 if [[ "${ACTOR_MODEL}" == "qwen3-8b" || "${ACTOR_MODEL}" == "8b" ]]; then
   TAU2_ACTOR_PIN="Qwen/Qwen3-8B@b968826d9c46dd6066d109eabc6255188de91218"
   B300_MB_TOKENS="${B300_MB_TOKENS:-32768}"
+  B300_GRAD_CKPT_DEFAULT="true"
 else
   TAU2_ACTOR_PIN="Qwen/Qwen3-4B-Instruct-2507@cdbee75f17c01a7cc42f958dc650907174af0554"
-  B300_MB_TOKENS="${B300_MB_TOKENS:-65536}"
+  # On B300 (268.6 GiB HBM3e), disabling gradient_checkpointing on dedicated 4B trainer
+  # eliminates ~33% backward recompute while keeping peak VRAM well under 200 GiB.
+  if [[ "${NUM_GPUS}" -ge 2 ]]; then
+    B300_GRAD_CKPT_DEFAULT="false"
+    B300_MB_TOKENS="${B300_MB_TOKENS:-32768}"
+  else
+    B300_GRAD_CKPT_DEFAULT="true"
+    B300_MB_TOKENS="${B300_MB_TOKENS:-65536}"
+  fi
 fi
+B300_GRAD_CKPT="${B300_GRAD_CKPT:-${B300_GRAD_CKPT_DEFAULT}}"
 
 # Compute B300 GPU role assignment & SGLang memory fractions (268.6 GiB HBM3e/GPU!)
 USER_GPU="${GPU_ARR[0]}"
@@ -189,14 +199,14 @@ case "${NUM_GPUS}" in
   2)
     # 2x B300 sweet spot: LocalScheduler places actor(+critic) on CUDA_VISIBLE_DEVICES[0]
     # and rollout on CUDA_VISIBLE_DEVICES[1]. Order TRAIN_GPUS as (GPU 1, GPU 0) so
-    # FSDP2 Actor+Critic gets dedicated GPU 1 (268 GiB) while Policy SGLang (36%) shares
-    # GPU 0 alongside the 3 Seen Qwen Users (46%) -> ~82% total on GPU 0, zero offload!
+    # FSDP2 Actor+Critic gets dedicated GPU 1 (268 GiB) while Policy SGLang (38%) shares
+    # GPU 0 alongside the 3 Seen Qwen Users (52%) -> ~90% total on GPU 0, zero offload!
     TRAIN_GPUS="${GPU_ARR[1]},${GPU_ARR[0]}"
     NUM_TRAIN_GPUS=2
     ACTOR_BACKEND="fsdp:d1p1t1"
-    POLICY_SGLANG_MEM="0.36"
+    POLICY_SGLANG_MEM="0.38"
     SGLANG_MAX_RUNNING=192
-    U27B_MEM="0.28"; U4B_MEM="0.09"; U35_MEM="0.09"
+    U27B_MEM="0.32"; U4B_MEM="0.10"; U35_MEM="0.10"
     USER_MAX_RUN=128
     ;;
   3)
@@ -229,14 +239,20 @@ mkdir -p "${JOB_DIR}"
 JOB_SCRIPT="${JOB_DIR}/${JOB_LABEL}-$(date -u +%Y%m%dT%H%M%SZ).sh"
 
 # Compose extra Hydra overrides for B300 allocation + throughput optimization
-B300_ATTN_IMPL="${B300_ATTN_IMPL:-sdpa}"
+# Default to native Blackwell CuTeDSL FlashAttention-4 (exact varlen cu_seqlens packing)
+# and TensorRT-LLM MHA for Policy SGLang on sm_103.
+B300_ATTN_IMPL="${B300_ATTN_IMPL:-flash_attention_4}"
+B300_SGLANG_ATTN_BACKEND="${B300_SGLANG_ATTN_BACKEND:-trtllm_mha}"
 B300_OVRS=(
   "cluster.n_gpus_per_node=${NUM_TRAIN_GPUS}"
   "rollout.backend=${ROLLOUT_BACKEND}"
   "actor.backend=${ACTOR_BACKEND}"
   "actor.attn_impl=${B300_ATTN_IMPL}"
+  "actor.gradient_checkpointing=${B300_GRAD_CKPT}"
+  "sglang.attention_backend=${B300_SGLANG_ATTN_BACKEND}"
   "sglang.mem_fraction_static=${POLICY_SGLANG_MEM}"
   "sglang.max_running_requests=${SGLANG_MAX_RUNNING}"
+  "sglang.cuda_graph_max_bs=${SGLANG_MAX_RUNNING}"
   "actor.mb_spec.max_tokens_per_mb=${B300_MB_TOKENS}"
 )
 if [[ "${NUM_GPUS}" -eq 1 ]]; then
@@ -257,7 +273,11 @@ if [[ "${BENCHMARK}" == "tau2" && "${ONLINE_EVAL}" -eq 0 ]]; then
   B300_OVRS+=("offline_eval_only=true")
 fi
 if [[ "${ALGO}" != "grpo" && "${ALGO}" != "gigpo" && "${ARM}" != grpo_* && "${ARM}" != gigpo_* ]]; then
-  B300_OVRS+=("critic.attn_impl=${B300_ATTN_IMPL}" "critic.mb_spec.max_tokens_per_mb=${B300_MB_TOKENS}")
+  B300_OVRS+=(
+    "critic.attn_impl=${B300_ATTN_IMPL}"
+    "critic.gradient_checkpointing=${B300_GRAD_CKPT}"
+    "critic.mb_spec.max_tokens_per_mb=${B300_MB_TOKENS}"
+  )
 fi
 if [[ "${USERS_TARGET}" == "auto" ]]; then
   if [[ "${ARM}" == *1user* ]]; then
@@ -347,6 +367,7 @@ export QWEN35_4B_GPU=${USER_GPU@Q}
 export QWEN38_27B_MEM_FRACTION=${U27B_MEM@Q}
 export QWEN3_4B_MEM_FRACTION=${U4B_MEM@Q}
 export QWEN35_4B_MEM_FRACTION=${U35_MEM@Q}
+$( [[ "${BENCHMARK}" == "colbench" ]] && printf 'export QWEN38_27B_CONTEXT_LENGTH=16384\nexport QWEN3_4B_CONTEXT_LENGTH=16384\nexport QWEN35_4B_CONTEXT_LENGTH=16384\n' )
 export QWEN38_27B_MAX_RUNNING=${USER_MAX_RUN@Q}
 export QWEN3_4B_MAX_RUNNING=${USER_MAX_RUN@Q}
 export QWEN35_4B_MAX_RUNNING=${USER_MAX_RUN@Q}

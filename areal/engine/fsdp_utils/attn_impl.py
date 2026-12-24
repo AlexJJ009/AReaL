@@ -7,6 +7,7 @@ BUILTIN_ATTN_IMPLS = (
     "sdpa",
     "flash_attention_2",
     "flash_attention_3",
+    "flash_attention_4",
     "flex_attention",
 )
 
