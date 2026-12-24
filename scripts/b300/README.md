@@ -60,23 +60,34 @@ concurrent fetch):
 
 ## 4. Unified `pueue` Training & Eval Recipes (no `rjob`)
 
-Every 2-GPU slice maps to a dedicated 1-parallel `pueue` group (`g01`, `g23`, `g45`,
-`g67`) so multiple experiments queue cleanly on a fixed 2-GPU slice without colliding
-with other jobs on the pod (`b300_require_gpus_idle` includes a 30 s VRAM-drain grace
-window for back-to-back queued jobs).
+The submission script only enqueues jobs into `pueue` and returns immediately:
+
+- **Auto slice & queue selection (`--gpu-ids auto`, default)**: inspects live
+  `pueue status --json` and `nvidia-smi` across all candidate slices
+  (`g01`/`g23`/`g45`/`g67` for 2 GPUs; `g0123`/`g4567` for 4 GPUs), choosing an idle
+  slice first or the shortest-queue slice otherwise. Explicit `--gpu-ids 0,1` or
+  `--pueue-group g01` pins to a specific slice.
+- **Priority & wait-in-queue**: `--priority N` forwards directly to
+  `pueue add --priority N` (higher integer runs sooner). If an overlapping group
+  temporarily holds a GPU when dequeued, `b300_require_gpus_idle` waits cleanly until
+  the GPUs become free (`--gpu-wait-sec 0`, default).
+- **Automatic GPU release**: every job installs an `EXIT INT TERM` trap
+  (`cleanup_and_release_gpus`) that stops slice user simulators and terminates its
+  entire descendant PID tree so GPUs are guaranteed to be released on completion, error,
+  or `pueue kill`.
 
 ```bash
-# 2-GPU B300 ColBench VAPO (dry-run by default; append --submit to enqueue)
+# 2-GPU B300 ColBench VAPO with auto slice selection & priority (append --submit to enqueue)
 bash scripts/b300/submit_b300_train.sh \
   --benchmark colbench --algo vapo --arm 3user_ensemble \
-  --actor-model qwen3-8b --gpus 2 --gpu-ids 0,1 --dry-run
+  --actor-model qwen3-8b --gpus 2 --priority 10 --dry-run
 
-# Or route directly from the existing unified CLI via --card b300:
+# Or route directly from the existing unified CLI via --card b300 (or --card auto):
 bash scripts/train/submit_colbench_train.sh \
-  --card b300 --gpus 2 --gpu-ids 2,3 --arm grpo_3user_groupmixed --dry-run
+  --card b300 --gpus 2 --priority 10 --arm grpo_3user_groupmixed --dry-run
 
 bash scripts/train/submit_tau2_train.sh \
-  --card b300 --gpus 2 --gpu-ids 4,5 --domain retail --arm uacritic_emalen --dry-run
+  --card auto --gpus 2 --priority 5 --domain retail --arm uacritic_emalen --dry-run
 
 # Custom checkpoint parent directory (relative layout preserved):
 bash scripts/b300/submit_b300_train.sh \

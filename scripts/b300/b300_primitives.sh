@@ -51,17 +51,19 @@ b300_verify_card() {
   printf '%s' "${detected}"
 }
 
-# Fail-closed check that target GPUs are idle (< max_used_mib) before launching a job.
-# Prevents accidental VRAM collisions across overlapping pueue groups (e.g. g0 vs g01).
+# Wait until target GPUs are idle (< max_used_mib) before launching a job.
+# Prevents VRAM collisions across overlapping pueue groups (e.g. g0 vs g01 or g2 vs g23).
+# wait_secs=0 (default) waits indefinitely ("没排到就继续排队"); wait_secs>0 fails after timeout.
 b300_require_gpus_idle() {
   local gpu_ids="$1"
   local max_used_mib="${2:-${B300_MAX_OCCUPIED_MIB:-8192}}"
-  local wait_secs="${B300_GPU_IDLE_WAIT_SECS:-30}"
+  local wait_secs="${3:-${B300_GPU_IDLE_WAIT_SECS:-0}}"
   if [[ "${B300_SKIP_GPU_IDLE_CHECK:-0}" == "1" ]]; then
     return 0
   fi
   local smi_bin="${NVIDIA_SMI_BIN:-nvidia-smi}"
-  local deadline=$((SECONDS + wait_secs))
+  local start_s="${SECONDS}"
+  local last_log_s=-60
   while true; do
     local rows
     rows="$("${smi_bin}" -i "${gpu_ids}" --query-gpu=index,memory.used --format=csv,noheader,nounits)" || return 1
@@ -78,12 +80,186 @@ b300_require_gpus_idle() {
     if (( busy == 0 )); then
       return 0
     fi
-    if (( SECONDS >= deadline )); then
+    local elapsed=$((SECONDS - start_s))
+    if (( wait_secs > 0 && elapsed >= wait_secs )); then
       echo "ERROR: Target GPUs still occupied after ${wait_secs}s (${busy_msg% }). Aborting to prevent VRAM collision (set B300_SKIP_GPU_IDLE_CHECK=1 to override)." >&2
       return 1
     fi
-    sleep 2
+    if (( elapsed - last_log_s >= 60 )); then
+      echo "[gpu-queue] Waiting for target GPUs (${gpu_ids}) to become free (${busy_msg% }; elapsed=${elapsed}s)..." >&2
+      last_log_s="${elapsed}"
+    fi
+    sleep "$( (( elapsed < 30 )) && echo 3 || echo 15 )"
   done
+}
+
+# Auto-select the best GPU slice (idle first, otherwise shortest overlapping pueue queue)
+# for a requested GPU count (1|2|3|4) on an 8-GPU node.
+b300_auto_select_gpu_ids() {
+  local num_gpus="$1"
+  local max_used_mib="${B300_MAX_OCCUPIED_MIB:-8192}"
+  python3 - "${num_gpus}" "${max_used_mib}" <<'PY'
+import json
+import re
+import subprocess
+import sys
+
+num_gpus = int(sys.argv[1])
+max_used_mib = int(sys.argv[2])
+
+candidates_map = {
+    1: ["0", "1", "2", "3", "4", "5", "6", "7"],
+    2: ["0,1", "2,3", "4,5", "6,7"],
+    3: ["0,1,2", "4,5,6"],
+    4: ["0,1,2,3", "4,5,6,7"],
+}
+candidates = candidates_map.get(num_gpus)
+if not candidates:
+    print(f"ERROR: unsupported --gpus {num_gpus} for auto selection", file=sys.stderr)
+    sys.exit(2)
+
+# Parse live nvidia-smi memory usage per GPU
+occupied_gpus: set[int] = set()
+try:
+    out = subprocess.check_output(
+        ["nvidia-smi", "--query-gpu=index,memory.used", "--format=csv,noheader,nounits"],
+        text=True,
+        stderr=subprocess.DEVNULL,
+        timeout=10,
+    )
+    for line in out.strip().splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+            if int(parts[1]) > max_used_mib:
+                occupied_gpus.add(int(parts[0]))
+except Exception:
+    pass
+
+# Map pueue group name -> physical GPU set
+def group_to_gpus(grp: str) -> set[int]:
+    if grp == "g_all":
+        return set(range(8))
+    m = re.fullmatch(r"g([0-7]+)", grp)
+    if m:
+        return {int(ch) for ch in m.group(1)}
+    return set()
+
+# Parse live pueue status --json for active/queued tasks per group
+active_by_gpu: dict[int, int] = {i: 0 for i in range(8)}
+active_by_group: dict[str, int] = {}
+try:
+    raw = subprocess.check_output(
+        ["pueue", "status", "--json"],
+        text=True,
+        stderr=subprocess.DEVNULL,
+        timeout=10,
+    )
+    data = json.loads(raw)
+    for task in data.get("tasks", {}).values():
+        status = task.get("status")
+        if isinstance(status, dict) and "Done" in status:
+            continue
+        if isinstance(status, str) and status == "Done":
+            continue
+        grp = str(task.get("group", ""))
+        gset = group_to_gpus(grp)
+        if not gset:
+            continue
+        active_by_group[grp] = active_by_group.get(grp, 0) + 1
+        for g in gset:
+            active_by_gpu[g] = active_by_gpu.get(g, 0) + 1
+except Exception:
+    pass
+
+best_cand = None
+best_score = None
+for idx, cand in enumerate(candidates):
+    glist = [int(x) for x in cand.split(",")]
+    grp_name = "g" + "".join(str(x) for x in glist)
+    overlap_load = max(active_by_gpu.get(g, 0) for g in glist)
+    total_overlap = sum(active_by_gpu.get(g, 0) for g in glist)
+    grp_load = active_by_group.get(grp_name, 0)
+    occ_cnt = sum(1 for g in glist if g in occupied_gpus)
+    score = (overlap_load, occ_cnt, grp_load, total_overlap, idx)
+    if best_score is None or score < best_score:
+        best_score = score
+        best_cand = cand
+
+print(best_cand)
+PY
+}
+
+# Recursively terminate all descendant processes of a job shell and wait for them
+# to exit so GPU VRAM is guaranteed to be released on exit, failure, or `pueue kill`.
+b300_release_descendants() {
+  local root_pid="$1"
+  local wait_secs="${2:-12}"
+  python3 - "${root_pid}" "${wait_secs}" <<'PY' 2>/dev/null || true
+import os
+import signal
+import sys
+import time
+
+root_pid = int(sys.argv[1])
+wait_secs = float(sys.argv[2])
+my_pid = os.getpid()
+
+
+def get_descendants(pid: int) -> list[int]:
+    children: dict[int, list[int]] = {}
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        p = int(entry)
+        try:
+            with open(f"/proc/{p}/stat", "r", encoding="utf-8", errors="ignore") as f:
+                s = f.read()
+            rparen = s.rfind(")")
+            if rparen == -1:
+                continue
+            fields = s[rparen + 2 :].split()
+            ppid = int(fields[1])
+            children.setdefault(ppid, []).append(p)
+        except OSError:
+            continue
+    out: list[int] = []
+    stack = list(children.get(pid, []))
+    while stack:
+        cur = stack.pop()
+        if cur == my_pid:
+            continue
+        out.append(cur)
+        stack.extend(children.get(cur, []))
+    return out
+
+
+desc = get_descendants(root_pid)
+if not desc:
+    sys.exit(0)
+for p in desc:
+    try:
+        os.kill(p, signal.SIGTERM)
+    except OSError:
+        pass
+deadline = time.monotonic() + wait_secs
+while time.monotonic() < deadline:
+    alive = []
+    for p in get_descendants(root_pid):
+        try:
+            os.kill(p, 0)
+            alive.append(p)
+        except OSError:
+            pass
+    if not alive:
+        sys.exit(0)
+    time.sleep(0.5)
+for p in get_descendants(root_pid):
+    try:
+        os.kill(p, signal.SIGKILL)
+    except OSError:
+        pass
+time.sleep(1.0)
+PY
 }
 
 # Map GPU ID CSV (e.g. "1", "0,1", "2,3", "0,1,2,3") to canonical pueue group name.

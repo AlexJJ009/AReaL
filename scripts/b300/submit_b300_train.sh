@@ -37,8 +37,11 @@ ACTOR_MODEL="qwen3-4b"
 MODE="formal"
 CARD="b300"
 NUM_GPUS=""
-GPU_IDS=""
+GPU_IDS="auto"
 PUEUE_GROUP=""
+PUEUE_PRIORITY=""
+PUEUE_STASHED=0
+GPU_WAIT_SECS="${B300_GPU_IDLE_WAIT_SECS:-0}"
 JOB_LABEL=""
 AFTER_IDS=()
 WORKSPACE_ROOT="${B300_WORKSPACE_ROOT}"
@@ -71,8 +74,11 @@ Options:
   --mode formal|smoke          Training mode (default: formal)
   --card auto|b300|h200        Hardware profile & nvidia-smi guard (default: b300; h200 restores H200 defaults)
   --gpus 1|2|3|4               Number of GPUs (default: 2 for b300, 4 for h200)
-  --gpu-ids CSV                Physical GPU indices (e.g. 1, 0,1, 2,3, 4,5,6,7)
+  --gpu-ids auto|CSV           Physical GPU indices (default: auto -> picks idle/shortest-queue slice; or pin e.g. 0,1 / 2,3)
   --pueue-group GRP            pueue queue group (default: auto from --gpu-ids, e.g. g01)
+  --priority N                 pueue task priority integer (higher runs sooner; passed to pueue add --priority)
+  --stashed                    Enqueue task in Stashed state (pueue add --stashed)
+  --gpu-wait-sec N             Max seconds to wait if overlapping group holds target GPUs (default: 0 = wait until free)
   --label NAME                 pueue task label
   --after TASK_ID              Wait for pueue TASK_ID before starting (repeatable; e.g. g01 after g0)
   --workspace-root DIR         Parent workspace root (default: /root/phai-data/lgx)
@@ -105,6 +111,9 @@ while [[ $# -gt 0 ]]; do
     --gpus) NUM_GPUS="$2"; shift 2 ;;
     --gpu-ids) GPU_IDS="$2"; shift 2 ;;
     --pueue-group) PUEUE_GROUP="$2"; shift 2 ;;
+    --priority) PUEUE_PRIORITY="$2"; shift 2 ;;
+    --stashed) PUEUE_STASHED=1; shift ;;
+    --gpu-wait-sec) GPU_WAIT_SECS="$2"; shift 2 ;;
     --label) JOB_LABEL="$2"; shift 2 ;;
     --after) AFTER_IDS+=("$2"); shift 2 ;;
     --workspace-root) WORKSPACE_ROOT="$2"; shift 2 ;;
@@ -149,7 +158,8 @@ fi
 # probes nvidia-smi when available and falls back to `b300`.
 CARD_PROFILE="${CARD}"
 if [[ "${CARD_PROFILE}" == "auto" ]]; then
-  if _det="$(b300_verify_card auto "${GPU_IDS:-0}" 2>/dev/null)" && [[ "${_det}" == "b300" || "${_det}" == "h200" ]]; then
+  _probe_gpu="$( [[ -n "${GPU_IDS}" && "${GPU_IDS}" != "auto" ]] && echo "${GPU_IDS}" || echo "0" )"
+  if _det="$(b300_verify_card auto "${_probe_gpu}" 2>/dev/null)" && [[ "${_det}" == "b300" || "${_det}" == "h200" ]]; then
     CARD_PROFILE="${_det}"
   else
     CARD_PROFILE="b300"
@@ -168,14 +178,17 @@ if [[ -z "${NUM_GPUS}" ]]; then
   fi
 fi
 
-if [[ -z "${GPU_IDS}" ]]; then
-  case "${NUM_GPUS}" in
-    1) GPU_IDS="1" ;;
-    2) GPU_IDS="0,1" ;;
-    3) GPU_IDS="0,1,2" ;;
-    4) GPU_IDS="0,1,2,3" ;;
-    *) echo "ERROR: --gpus must be 1|2|3|4 (got '${NUM_GPUS}')" >&2; exit 2 ;;
-  esac
+if [[ -z "${GPU_IDS}" || "${GPU_IDS}" == "auto" ]]; then
+  if [[ -n "${PUEUE_GROUP}" ]]; then
+    # Derive GPU IDs from explicit pueue group (e.g. g01 -> 0,1; g23 -> 2,3; g4567 -> 4,5,6,7)
+    _digits="${PUEUE_GROUP#g}"
+    if [[ "${_digits}" =~ ^[0-7]+$ ]]; then
+      GPU_IDS="$(echo "${_digits}" | sed 's/./&,/g; s/,$//')"
+    fi
+  fi
+  if [[ -z "${GPU_IDS}" || "${GPU_IDS}" == "auto" ]]; then
+    GPU_IDS="$(b300_auto_select_gpu_ids "${NUM_GPUS}")"
+  fi
 fi
 
 IFS=',' read -r -a GPU_ARR <<< "${GPU_IDS}"
@@ -552,15 +565,22 @@ fi
 
 if [[ "${CHECK_CONFIG}" -eq 0 ]]; then
   source "${REPO_ROOT}/scripts/b300/b300_primitives.sh"
-  b300_require_gpus_idle ${GPU_IDS@Q}
+  b300_require_gpus_idle ${GPU_IDS@Q} "" ${GPU_WAIT_SECS@Q}
 fi
 
-cleanup_users() {
-  if [[ "${CHECK_CONFIG}" -eq 0 && "${USERS_TARGET}" != "none" ]]; then
-    bash "${REPO_ROOT}/scripts/ailab/serve-local-users.sh" stop "${USERS_TARGET}" || true
+cleanup_and_release_gpus() {
+  local rc=\$?
+  trap - EXIT INT TERM
+  if [[ "${CHECK_CONFIG}" -eq 0 ]]; then
+    if [[ "${USERS_TARGET}" != "none" ]]; then
+      bash "${REPO_ROOT}/scripts/ailab/serve-local-users.sh" stop "${USERS_TARGET}" || true
+    fi
+    source "${REPO_ROOT}/scripts/b300/b300_primitives.sh"
+    b300_release_descendants "\$\$" 12 || true
   fi
+  exit "\${rc}"
 }
-trap cleanup_users EXIT INT TERM
+trap cleanup_and_release_gpus EXIT INT TERM
 
 if [[ "${CHECK_CONFIG}" -eq 0 && "${USERS_TARGET}" != "none" ]]; then
   echo "=== [B300] Starting local user simulators (${USERS_TARGET}) on GPU ${USER_GPU} (ports ${B300_GW_27B_PORT}/${B300_GW_3_4B_PORT}/${B300_GW_35_4B_PORT}) ==="
@@ -578,7 +598,7 @@ cat <<SUMMARY
   benchmark   : ${BENCHMARK} (domain=${DOMAIN})
   algo / arm  : ${ALGO} / ${ARM} (mode=${MODE})
   actor_model : ${ACTOR_MODEL} -> ${ACTOR_PATH}
-  gpus        : ${NUM_GPUS}x ${CARD_PROFILE^^} (gpu_ids=${GPU_IDS}, pueue_group=${PUEUE_GROUP})
+  gpus        : ${NUM_GPUS}x ${CARD_PROFILE^^} (gpu_ids=${GPU_IDS}, pueue_group=${PUEUE_GROUP}, priority=${PUEUE_PRIORITY:-default}, gpu_wait_sec=${GPU_WAIT_SECS})
   layout      : user_gpu=${USER_GPU} (mem ${U27B_MEM}/${U4B_MEM}/${U35_MEM}) | train_gpus=${TRAIN_GPUS} | rollout=${ROLLOUT_BACKEND} actor=${ACTOR_BACKEND} | policy_sglang_mem=${POLICY_SGLANG_MEM}
   profile     : attn=${B300_ATTN_IMPL} | sglang_attn=${B300_SGLANG_ATTN_BACKEND} | grad_ckpt=${B300_GRAD_CKPT} | mb_tokens=${B300_MB_TOKENS} | skip_empty_cache=${B300_SKIP_EMPTY_CACHE} | no_save_optim=$( [[ "${SAVE_OPTIM}" != "1" ]] && echo true || echo false )
   wandb_mode  : ${RESOLVED_WANDB_MODE}
@@ -587,18 +607,25 @@ cat <<SUMMARY
   job_script  : ${JOB_SCRIPT}
 SUMMARY
 
-PUEUE_AFTER_ARGS=()
+PUEUE_ADD_ARGS=(-g "${PUEUE_GROUP}")
+if [[ -n "${PUEUE_PRIORITY}" ]]; then
+  PUEUE_ADD_ARGS+=(--priority "${PUEUE_PRIORITY}")
+fi
+if [[ "${PUEUE_STASHED}" -eq 1 ]]; then
+  PUEUE_ADD_ARGS+=(--stashed)
+fi
 for _aid in "${AFTER_IDS[@]}"; do
-  PUEUE_AFTER_ARGS+=(--after "${_aid}")
+  PUEUE_ADD_ARGS+=(--after "${_aid}")
 done
+PUEUE_ADD_ARGS+=(--label "${JOB_LABEL}")
 
 case "${ACTION}" in
   dry-run)
-    echo "[dry-run] Would enqueue: pueue add -g ${PUEUE_GROUP} ${PUEUE_AFTER_ARGS[*]} --label ${JOB_LABEL} -- bash ${JOB_SCRIPT}"
+    echo "[dry-run] Would enqueue: pueue add ${PUEUE_ADD_ARGS[*]} -- bash ${JOB_SCRIPT}"
     ;;
   submit)
     b300_ensure_pueue_group "${PUEUE_GROUP}"
-    pueue add -g "${PUEUE_GROUP}" "${PUEUE_AFTER_ARGS[@]}" --label "${JOB_LABEL}" -- bash "${JOB_SCRIPT}"
+    pueue add "${PUEUE_ADD_ARGS[@]}" -- bash "${JOB_SCRIPT}"
     ;;
   run-now)
     exec bash "${JOB_SCRIPT}"

@@ -235,6 +235,7 @@ if [[ "${CARD}" == "b300" || "${BACKEND}" == "pueue" ]]; then
   )
   [[ -n "${GPU_IDS}" ]] && B300_ARGS+=(--gpu-ids "${GPU_IDS}")
   [[ -n "${PUEUE_GROUP}" ]] && B300_ARGS+=(--pueue-group "${PUEUE_GROUP}")
+  [[ -n "${PRIORITY}" ]] && B300_ARGS+=(--priority "${PRIORITY}")
   [[ -n "${JOB_NAME}" ]] && B300_ARGS+=(--label "${JOB_NAME}")
   [[ -n "${PPO_RUNS_ROOT_OVERRIDE}" ]] && B300_ARGS+=(--ppo-runs-root "${PPO_RUNS_ROOT_OVERRIDE}")
   for ovr in "${EXTRA_OVRS[@]}"; do
