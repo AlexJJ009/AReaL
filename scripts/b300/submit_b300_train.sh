@@ -252,7 +252,7 @@ B300_OVRS=(
   "sglang.attention_backend=${B300_SGLANG_ATTN_BACKEND}"
   "sglang.mem_fraction_static=${POLICY_SGLANG_MEM}"
   "sglang.max_running_requests=${SGLANG_MAX_RUNNING}"
-  "sglang.cuda_graph_max_bs=${SGLANG_MAX_RUNNING}"
+  "++sglang.cuda_graph_max_bs=${SGLANG_MAX_RUNNING}"
   "actor.mb_spec.max_tokens_per_mb=${B300_MB_TOKENS}"
 )
 if [[ "${NUM_GPUS}" -eq 1 ]]; then
