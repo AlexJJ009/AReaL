@@ -246,7 +246,7 @@ if [[ "${BENCHMARK}" == "colbench" && "${ONLINE_EVAL}" -eq 0 ]]; then
   B300_OVRS+=("online_eval_enabled=false" "async_eval_policy_url=null")
 fi
 if [[ "${BENCHMARK}" == "tau2" && "${ONLINE_EVAL}" -eq 0 ]]; then
-  B300_OVRS+=("evaluation_rollout=null")
+  B300_OVRS+=("offline_eval_only=true")
 fi
 if [[ "${ALGO}" != "grpo" && "${ALGO}" != "gigpo" && "${ARM}" != grpo_* && "${ARM}" != gigpo_* ]]; then
   B300_OVRS+=("critic.attn_impl=${B300_ATTN_IMPL}" "critic.mb_spec.max_tokens_per_mb=${B300_MB_TOKENS}")
