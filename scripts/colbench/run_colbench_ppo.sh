@@ -675,10 +675,12 @@ if [[ "${COLBENCH_ACTOR_MODEL}" == "qwen3-8b" ]]; then
     MODEL_OVRS=(
       "enable_offload=true"
       "critic.offload=true"
-      "~actor.scheduling_spec.0.env_vars.PYTORCH_CUDA_ALLOC_CONF"
       "actor.mb_spec.max_tokens_per_mb=16384"
       "critic.mb_spec.max_tokens_per_mb=20480"
     )
+    if [[ " ${PASSTHROUGH[*]} " != *"PYTORCH_CUDA_ALLOC_CONF"* ]]; then
+      MODEL_OVRS+=("~actor.scheduling_spec.0.env_vars.PYTORCH_CUDA_ALLOC_CONF")
+    fi
   fi
 fi
 
@@ -710,7 +712,7 @@ export WANDB_MODE="${COLBENCH_WANDB_MODE:-offline}"
 
 TMS_CUDA_RUNTIME_LIB="$(
   "${PYTHON_BIN}" -c \
-    'import sysconfig; print(sysconfig.get_path("purelib") + "/nvidia/cuda_runtime/lib")' 2>/dev/null || true
+    'import os, sysconfig; p = sysconfig.get_path("purelib"); print(next((d for d, f in ((p + "/nvidia/cu13/lib", "libcudart.so.13"), (p + "/nvidia/cuda_runtime/lib", "libcudart.so.12")) if os.path.isfile(os.path.join(d, f))), ""))' 2>/dev/null || true
 )"
 if [[ -n "${TMS_CUDA_RUNTIME_LIB}" && -d "${TMS_CUDA_RUNTIME_LIB}" ]]; then
   export LD_LIBRARY_PATH="${TMS_CUDA_RUNTIME_LIB}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"

@@ -89,12 +89,25 @@ prepare_runtime_env() {
   # TMS is preloaded by AReaL's local scheduler before the worker Python process
   # starts. Make its venv-provided CUDA runtime dependency visible to the dynamic
   # loader; importing torch later is too late for an LD_PRELOAD dependency.
+  # Supports both CUDA 13 (B300: nvidia/cu13/lib/libcudart.so.13) and CUDA 12
+  # (H200: nvidia/cuda_runtime/lib/libcudart.so.12).
   TMS_CUDA_RUNTIME_LIB="$(
-    "${PYTHON_BIN}" -c \
-      'import sysconfig; print(sysconfig.get_path("purelib") + "/nvidia/cuda_runtime/lib")'
+    "${PYTHON_BIN}" -c '
+import os, sysconfig
+p = sysconfig.get_path("purelib")
+for d, f in (
+    (p + "/nvidia/cu13/lib", "libcudart.so.13"),
+    (p + "/nvidia/cuda_runtime/lib", "libcudart.so.12"),
+    ("/usr/local/cuda/lib64", "libcudart.so.13"),
+    ("/usr/local/cuda/lib64", "libcudart.so.12"),
+):
+    if os.path.isfile(os.path.join(d, f)):
+        print(d)
+        break
+'
   )"
-  if [[ ! -f "${TMS_CUDA_RUNTIME_LIB}/libcudart.so.12" ]]; then
-    printf 'TMS CUDA runtime library is missing: %s\n' "${TMS_CUDA_RUNTIME_LIB}" >&2
+  if [[ -z "${TMS_CUDA_RUNTIME_LIB}" ]]; then
+    printf 'TMS CUDA runtime library (libcudart.so.13 or libcudart.so.12) is missing from venv and /usr/local/cuda/lib64\n' >&2
     exit 2
   fi
   export LD_LIBRARY_PATH="${TMS_CUDA_RUNTIME_LIB}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"

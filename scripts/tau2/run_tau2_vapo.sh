@@ -442,9 +442,19 @@ fi
 : "${HF_HUB_CACHE:?Set HF_HUB_CACHE to the cache containing the pinned actor}"
 : "${TAU2_DATA_DIR:?Set TAU2_DATA_DIR to the pinned official tau2 data directory}"
 
-_cu13_inc="/root/phai-data/zjy/sglang-qwen38/venv/lib/python3.12/site-packages/nvidia/cu13/include"
-_cu13_lib="/root/phai-data/zjy/sglang-qwen38/venv/lib/python3.12/site-packages/nvidia/cu13/lib"
-if [[ -d "${_cu13_inc}" && -z "${NVCC_PREPEND_FLAGS:-}" ]]; then
+_cu13_root=""
+for _cand in \
+  "${SGLANG_STACK:-/root/phai-data/lgx/sglang-b300}/venv/lib/python3.12/site-packages/nvidia/cu13" \
+  "${REPO_ROOT}/.venv/lib/python3.12/site-packages/nvidia/cu13" \
+  "/root/phai-data/zjy/sglang-qwen38/venv/lib/python3.12/site-packages/nvidia/cu13"; do
+  if [[ -d "${_cand}/include" && -f "${_cand}/lib/libcudart.so.13" ]]; then
+    _cu13_root="${_cand}"
+    break
+  fi
+done
+if [[ -n "${_cu13_root}" && -z "${NVCC_PREPEND_FLAGS:-}" ]]; then
+  _cu13_inc="${_cu13_root}/include"
+  _cu13_lib="${_cu13_root}/lib"
   export NVCC_PREPEND_FLAGS="-Xcompiler -idirafter,${_cu13_inc}/cccl -Xcompiler -idirafter,${_cu13_inc}"
   mkdir -p "${SAO_ARTIFACT_ROOT}/env/cuda-lib"
   ln -sfn "${_cu13_lib}/libcudart.so.13" "${SAO_ARTIFACT_ROOT}/env/cuda-lib/libcudart.so"
@@ -455,12 +465,25 @@ fi
 source "${REPO_ROOT}/scripts/sao/runtime_env.sh"
 export WANDB_MODE="${TAU2_WANDB_MODE:-offline}"
 
+# Supports both CUDA 13 (B300: nvidia/cu13/lib/libcudart.so.13) and CUDA 12
+# (H200: nvidia/cuda_runtime/lib/libcudart.so.12).
 TMS_CUDA_RUNTIME_LIB="$(
-  "${PYTHON_BIN}" -c \
-    'import sysconfig; print(sysconfig.get_path("purelib") + "/nvidia/cuda_runtime/lib")'
+  "${PYTHON_BIN}" -c '
+import os, sysconfig
+p = sysconfig.get_path("purelib")
+for d, f in (
+    (p + "/nvidia/cu13/lib", "libcudart.so.13"),
+    (p + "/nvidia/cuda_runtime/lib", "libcudart.so.12"),
+    ("/usr/local/cuda/lib64", "libcudart.so.13"),
+    ("/usr/local/cuda/lib64", "libcudart.so.12"),
+):
+    if os.path.isfile(os.path.join(d, f)):
+        print(d)
+        break
+'
 )"
-if [[ ! -f "${TMS_CUDA_RUNTIME_LIB}/libcudart.so.12" ]]; then
-  printf 'TMS CUDA runtime library is missing: %s\n' "${TMS_CUDA_RUNTIME_LIB}" >&2
+if [[ -z "${TMS_CUDA_RUNTIME_LIB}" ]]; then
+  printf 'TMS CUDA runtime library (libcudart.so.13 or libcudart.so.12) is missing from venv and /usr/local/cuda/lib64\n' >&2
   exit 2
 fi
 export LD_LIBRARY_PATH="${TMS_CUDA_RUNTIME_LIB}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"

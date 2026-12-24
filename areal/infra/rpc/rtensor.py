@@ -85,7 +85,7 @@ class TensorShardInfo:
 
 
 class HttpRTensorBackend:
-    def __init__(self, max_shards_per_request: int = 32) -> None:
+    def __init__(self, max_shards_per_request: int = 512) -> None:
         if max_shards_per_request <= 0:
             raise ValueError("max_shards_per_request must be positive")
         self.max_shards_per_request = max_shards_per_request
@@ -225,11 +225,17 @@ class HttpRTensorBackend:
                 async def _fetch_node(
                     node_addr: str, grouped: list[tuple[int, TensorShardInfo]]
                 ) -> None:
-                    for start in range(0, len(grouped), self.max_shards_per_request):
-                        chunk = grouped[start : start + self.max_shards_per_request]
-                        tensors = await self._fetch_shard_group(
-                            session, node_addr, chunk
-                        )
+                    chunks = [
+                        grouped[start : start + self.max_shards_per_request]
+                        for start in range(0, len(grouped), self.max_shards_per_request)
+                    ]
+                    chunk_results = await asyncio.gather(
+                        *[
+                            self._fetch_shard_group(session, node_addr, chunk)
+                            for chunk in chunks
+                        ]
+                    )
+                    for chunk, tensors in zip(chunks, chunk_results, strict=True):
                         for (original_index, _), tensor in zip(
                             chunk, tensors, strict=True
                         ):
@@ -356,6 +362,12 @@ class RTensor:
     def to_local(self) -> torch.Tensor:
         if not self.data.is_meta:
             return self.data
+        # Fast path: shard lives in this process's own local RTensor storage.
+        with _storage_lock:
+            local = _storage.get(self.shard.shard_id)
+            if local is not None:
+                self.data = local
+                return self.data
         # Check client-side fetch buffer before making a network request.
         with _fetch_buffer_lock:
             cached = _fetch_buffer.get(self.shard.shard_id)
@@ -445,15 +457,26 @@ class RTensor:
         RTensor._collect_all(obj, rtensors)
         meta_rtensors = [rt for rt in rtensors if rt.data.is_meta]
         if meta_rtensors:
-            # Resolve as many as possible from the client-side fetch buffer.
-            to_fetch: list[RTensor] = []
-            with _fetch_buffer_lock:
+            # Resolve as many as possible from local in-process storage first,
+            # then from the client-side fetch buffer (avoids loopback HTTP+base64).
+            remaining: list[RTensor] = []
+            with _storage_lock:
                 for rt in meta_rtensors:
-                    cached = _fetch_buffer.get(rt.shard.shard_id)
-                    if cached is not None:
-                        rt.data = cached
+                    local = _storage.get(rt.shard.shard_id)
+                    if local is not None:
+                        rt.data = local
                     else:
-                        to_fetch.append(rt)
+                        remaining.append(rt)
+
+            to_fetch: list[RTensor] = []
+            if remaining:
+                with _fetch_buffer_lock:
+                    for rt in remaining:
+                        cached = _fetch_buffer.get(rt.shard.shard_id)
+                        if cached is not None:
+                            rt.data = cached
+                        else:
+                            to_fetch.append(rt)
 
             # Batch-fetch only the misses from the backend.
             if to_fetch:
