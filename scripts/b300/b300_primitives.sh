@@ -56,22 +56,34 @@ b300_verify_card() {
 b300_require_gpus_idle() {
   local gpu_ids="$1"
   local max_used_mib="${2:-${B300_MAX_OCCUPIED_MIB:-8192}}"
+  local wait_secs="${B300_GPU_IDLE_WAIT_SECS:-30}"
   if [[ "${B300_SKIP_GPU_IDLE_CHECK:-0}" == "1" ]]; then
     return 0
   fi
   local smi_bin="${NVIDIA_SMI_BIN:-nvidia-smi}"
-  local rows
-  rows="$("${smi_bin}" -i "${gpu_ids}" --query-gpu=index,memory.used --format=csv,noheader,nounits)" || return 1
-  local busy=0
-  while IFS=',' read -r idx used_mib; do
-    idx="$(echo "${idx}" | xargs)"
-    used_mib="$(echo "${used_mib}" | xargs)"
-    if (( used_mib > max_used_mib )); then
-      echo "ERROR: GPU ${idx} is currently occupied (${used_mib} MiB used > ${max_used_mib} MiB threshold). Aborting to prevent VRAM collision (set B300_SKIP_GPU_IDLE_CHECK=1 to override)." >&2
-      busy=1
+  local deadline=$((SECONDS + wait_secs))
+  while true; do
+    local rows
+    rows="$("${smi_bin}" -i "${gpu_ids}" --query-gpu=index,memory.used --format=csv,noheader,nounits)" || return 1
+    local busy=0
+    local busy_msg=""
+    while IFS=',' read -r idx used_mib; do
+      idx="$(echo "${idx}" | xargs)"
+      used_mib="$(echo "${used_mib}" | xargs)"
+      if (( used_mib > max_used_mib )); then
+        busy_msg+="GPU ${idx}: ${used_mib} MiB (> ${max_used_mib} MiB); "
+        busy=1
+      fi
+    done <<< "${rows}"
+    if (( busy == 0 )); then
+      return 0
     fi
-  done <<< "${rows}"
-  return "${busy}"
+    if (( SECONDS >= deadline )); then
+      echo "ERROR: Target GPUs still occupied after ${wait_secs}s (${busy_msg% }). Aborting to prevent VRAM collision (set B300_SKIP_GPU_IDLE_CHECK=1 to override)." >&2
+      return 1
+    fi
+    sleep 2
+  done
 }
 
 # Map GPU ID CSV (e.g. "1", "0,1", "2,3", "0,1,2,3") to canonical pueue group name.
