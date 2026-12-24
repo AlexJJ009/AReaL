@@ -255,6 +255,9 @@ build_sglang_and_areal_venvs() {
   export PIP_INDEX_URL=https://pypi.org/simple
   export SGLANG_BUILD_RUST_EXTS=none
   export UV_HTTP_TIMEOUT=600
+  # Shallow git clones of sglang lack v*.*.* tags, causing setuptools-scm to emit 0.0.0.dev0
+  # which fails AReaL's sglang>=0.5.10.post1 guard. Pin a PEP 440 version matching this commit.
+  export SETUPTOOLS_SCM_PRETEND_VERSION_FOR_SGLANG="0.5.24.dev0+g${SGLANG_B300_COMMIT:0:8}"
 
   local py_sys
   py_sys="$(command -v python3.12 || command -v python3)"
@@ -306,10 +309,10 @@ ACT
     uv venv --python "${py_sys}" "${REPO}/.venv"
   fi
   local areal_py="${REPO}/.venv/bin/python"
-  if ! PYTHONPATH="${REPO}" "${areal_py}" -c "import torch, sglang, areal, areal.trainer, swanlab, tau2, omegaconf, hydra, litellm, wandb, datasets; from examples.tau2.contracts import validate_installed_tau2_revision; validate_installed_tau2_revision()" >/dev/null 2>&1; then
+  if ! PYTHONPATH="${REPO}" "${areal_py}" -c "import torch, sglang, areal, areal.trainer, swanlab, tau2, omegaconf, hydra, litellm, wandb, datasets; from areal.utils import pkg_version; assert pkg_version.is_version_greater_or_equal('sglang', '0.5.10.post1'); from examples.tau2.contracts import validate_installed_tau2_revision; validate_installed_tau2_revision()" >/dev/null 2>&1; then
     echo "== Installing AReaL B300 training venv into ${REPO}/.venv =="
     uv --no-config pip install --python "${areal_py}" setuptools setuptools-scm wheel hatchling editables torch==2.15.0 torchvision torchaudio
-    uv --no-config pip install --python "${areal_py}" --no-sources --no-build-isolation -e "${SGL_STACK}/src/python"
+    uv --no-config pip install --python "${areal_py}" --no-sources --no-build-isolation --reinstall-package sglang -e "${SGL_STACK}/src/python"
     uv --no-config pip install --python "${areal_py}" \
       torchdata huggingface_hub "datasets>=3.0.0" "mistral-common>=1.11.1" peft \
       qwen_agent openai-agents anthropic "litellm[proxy]>=1.81.3" langchain langchain-openai \
@@ -394,7 +397,7 @@ run_checks() {
     say FAIL "SGLang B300 venv check failed (${SGL_STACK}/venv)"
   fi
 
-  if [[ -x "${REPO}/.venv/bin/python" ]] && PYTHONPATH="${REPO}" "${REPO}/.venv/bin/python" -c "import torch, sglang, areal, areal.trainer, swanlab, tau2; from examples.tau2.contracts import validate_installed_tau2_revision; validate_installed_tau2_revision(); assert torch.cuda.is_available(); print('areal-b300 OK:', torch.__version__, 'sglang=', sglang.__version__, 'gpus=', torch.cuda.device_count())" 2>/dev/null; then
+  if [[ -x "${REPO}/.venv/bin/python" ]] && PYTHONPATH="${REPO}" "${REPO}/.venv/bin/python" -c "import torch, sglang, areal, areal.trainer, swanlab, tau2; from areal.utils import pkg_version; assert pkg_version.is_version_greater_or_equal('sglang', '0.5.10.post1'); from examples.tau2.contracts import validate_installed_tau2_revision; validate_installed_tau2_revision(); assert torch.cuda.is_available(); print('areal-b300 OK:', torch.__version__, 'sglang=', sglang.__version__, 'gpus=', torch.cuda.device_count())" 2>/dev/null; then
     say OK "AReaL B300 venv (${REPO}/.venv)"
   else
     say FAIL "AReaL B300 venv check failed (${REPO}/.venv)"
