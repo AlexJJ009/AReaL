@@ -306,7 +306,7 @@ ACT
     uv venv --python "${py_sys}" "${REPO}/.venv"
   fi
   local areal_py="${REPO}/.venv/bin/python"
-  if ! "${areal_py}" -c "import torch, sglang, areal, areal.trainer, swanlab, tau2, omegaconf, hydra, litellm, wandb, datasets" >/dev/null 2>&1; then
+  if ! PYTHONPATH="${REPO}" "${areal_py}" -c "import torch, sglang, areal, areal.trainer, swanlab, tau2, omegaconf, hydra, litellm, wandb, datasets; from examples.tau2.contracts import validate_installed_tau2_revision; validate_installed_tau2_revision()" >/dev/null 2>&1; then
     echo "== Installing AReaL B300 training venv into ${REPO}/.venv =="
     uv --no-config pip install --python "${areal_py}" setuptools setuptools-scm wheel hatchling editables torch==2.15.0 torchvision torchaudio
     uv --no-config pip install --python "${areal_py}" --no-sources --no-build-isolation -e "${SGL_STACK}/src/python"
@@ -325,9 +325,8 @@ ACT
     uv --no-config pip install --python "${areal_py}" torch_memory_saver || say WARN "torch_memory_saver optional install skipped on cu132"
     uv --no-config pip install --python "${areal_py}" awex==0.8.1 || say WARN "awex optional install skipped on cu132"
     uv --no-config pip install --python "${areal_py}" --no-deps --no-build-isolation -e "${REPO}"
-    if [[ -d "${BENCHMARK_DIR}/tau2-bench" ]]; then
-      uv --no-config pip install --python "${areal_py}" --no-deps --no-build-isolation -e "${BENCHMARK_DIR}/tau2-bench"
-    fi
+    uv --no-config pip install --python "${areal_py}" --no-deps --no-build-isolation --reinstall-package tau2 \
+      "tau2 @ git+https://github.com/sierra-research/tau2-bench.git@b7ea9074c1cba482b30687fecdb5c8425fd6f619"
   fi
 }
 
@@ -395,7 +394,7 @@ run_checks() {
     say FAIL "SGLang B300 venv check failed (${SGL_STACK}/venv)"
   fi
 
-  if [[ -x "${REPO}/.venv/bin/python" ]] && "${REPO}/.venv/bin/python" -c "import torch, sglang, areal, areal.trainer, swanlab, tau2; assert torch.cuda.is_available(); print('areal-b300 OK:', torch.__version__, 'sglang=', sglang.__version__, 'gpus=', torch.cuda.device_count())" 2>/dev/null; then
+  if [[ -x "${REPO}/.venv/bin/python" ]] && PYTHONPATH="${REPO}" "${REPO}/.venv/bin/python" -c "import torch, sglang, areal, areal.trainer, swanlab, tau2; from examples.tau2.contracts import validate_installed_tau2_revision; validate_installed_tau2_revision(); assert torch.cuda.is_available(); print('areal-b300 OK:', torch.__version__, 'sglang=', sglang.__version__, 'gpus=', torch.cuda.device_count())" 2>/dev/null; then
     say OK "AReaL B300 venv (${REPO}/.venv)"
   else
     say FAIL "AReaL B300 venv check failed (${REPO}/.venv)"
