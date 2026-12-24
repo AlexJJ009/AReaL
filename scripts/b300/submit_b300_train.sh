@@ -232,7 +232,12 @@ B300_OVRS=(
   "actor.mb_spec.max_tokens_per_mb=${B300_MB_TOKENS}"
 )
 if [[ "${NUM_GPUS}" -eq 1 ]]; then
-  B300_OVRS+=("++rollout.scheduling_strategy.type=colocation" "++rollout.scheduling_strategy.target=actor")
+  B300_OVRS+=(
+    "++rollout.scheduling_strategy.type=colocation"
+    "++rollout.scheduling_strategy.target=actor"
+    "enable_offload=true"
+    "actor.weight_update_mode=disk"
+  )
 fi
 if [[ "${BENCHMARK}" == "colbench" && "${ONLINE_EVAL}" -eq 0 ]]; then
   B300_OVRS+=("online_eval_enabled=false" "async_eval_policy_url=null")
