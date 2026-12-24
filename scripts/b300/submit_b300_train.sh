@@ -311,7 +311,7 @@ export PYTHONPATH=${REPO_ROOT@Q}
 export HF_HOME="\${AREAL_WORKSPACE_ROOT}/home/.cache/huggingface"
 export HF_HUB_CACHE="\${HF_HOME}/hub"
 export SAO_ARTIFACT_ROOT="\${AREAL_WORKSPACE_ROOT}/_artifacts/sao"
-export TAU2_DATA_DIR="\${AREAL_DATASETS_ROOT}/tau2-data"
+export TAU2_DATA_DIR="\${AREAL_DATASETS_ROOT}/tau2-data-fixed-v3/data"
 export TAU2_AREAL_PACK="\${AREAL_DATASETS_ROOT}/tau2-packs/$( [[ "${DOMAIN}" == "mixed" ]] && echo "areal-all-1982" || echo "areal-retail-563" )"
 export COLBENCH_PPO_ARTIFACT_ROOT=${PPO_RUNS_DIR@Q}
 export TAU2_PPO_ARTIFACT_ROOT=${PPO_RUNS_DIR@Q}
