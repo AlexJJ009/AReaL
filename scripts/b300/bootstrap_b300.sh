@@ -228,15 +228,21 @@ restore_models() {
   for spec in "${MODEL_SPECS[@]}"; do
     IFS='|' read -r dir_name repo rev <<< "${spec}"
     local target="${MODELS_DIR}/${dir_name}"
-    if [[ -d "${target}" ]] && find "${target}" -maxdepth 2 -name '*.safetensors' -print -quit 2>/dev/null | grep -q .; then
-      continue
+    if [[ ! -d "${target}" ]] || ! find "${target}" -maxdepth 2 -name '*.safetensors' -print -quit 2>/dev/null | grep -q .; then
+      echo "== Downloading ${repo} -> ${target} =="
+      mkdir -p "${target}"
+      local rev_args=()
+      [[ -n "${rev}" ]] && rev_args=(--revision "${rev}")
+      env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u ALL_PROXY \
+        hf download "${repo}" "${rev_args[@]}" --local-dir "${target}"
     fi
-    echo "== Downloading ${repo} -> ${target} =="
-    mkdir -p "${target}"
-    local rev_args=()
-    [[ -n "${rev}" ]] && rev_args=(--revision "${rev}")
-    env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u ALL_PROXY \
-      hf download "${repo}" "${rev_args[@]}" --local-dir "${target}"
+    # Expose pinned org/repo@rev directly inside HF_HUB_CACHE via zero-copy symlinks
+    if [[ -n "${rev}" && -d "${target}" ]]; then
+      local cache_repo="${D}/home/.cache/huggingface/hub/models--${repo/\//--}"
+      mkdir -p "${cache_repo}/snapshots" "${cache_repo}/refs"
+      ln -sfn "${target}" "${cache_repo}/snapshots/${rev}"
+      printf '%s\n' "${rev}" > "${cache_repo}/refs/main"
+    fi
   done
 }
 
