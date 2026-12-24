@@ -127,6 +127,12 @@ if __name__ == "__main__":
     _suppress_noisy_warnings()
 
     server_args = prepare_server_args(sys.argv[1:])
+    if (
+        hasattr(server_args, "admin_api_key")
+        and not getattr(server_args, "admin_api_key", None)
+        and os.environ.get("SGLANG_ADMIN_API_KEY")
+    ):
+        server_args.admin_api_key = os.environ["SGLANG_ADMIN_API_KEY"]
 
     try:
         areal_launch_server(server_args)

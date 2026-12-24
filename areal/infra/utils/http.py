@@ -161,18 +161,25 @@ async def arequest_with_retry(
     else:
         _session = session
 
+    admin_key = os.environ.get("SGLANG_ADMIN_API_KEY")
+    req_headers = {"Authorization": f"Bearer {admin_key}"} if admin_key else None
+
     for attempt in range(max_retries):
         try:
             if verbose:
                 logger.info("enter client session, start sending requests")
             if method.upper() == "GET":
-                ctx = _session.get(url, timeout=timeo)
+                ctx = _session.get(url, headers=req_headers, timeout=timeo)
             elif method.upper() == "POST":
-                ctx = _session.post(url, json=payload, timeout=timeo)
+                ctx = _session.post(
+                    url, json=payload, headers=req_headers, timeout=timeo
+                )
             elif method.upper() == "PUT":
-                ctx = _session.put(url, json=payload, timeout=timeo)
+                ctx = _session.put(
+                    url, json=payload, headers=req_headers, timeout=timeo
+                )
             elif method.upper() == "DELETE":
-                ctx = _session.delete(url, timeout=timeo)
+                ctx = _session.delete(url, headers=req_headers, timeout=timeo)
             else:
                 raise ValueError(f"Unsupported HTTP method: {method}")
             async with ctx as response:

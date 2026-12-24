@@ -308,6 +308,7 @@ export TAU2_USER_ENV_FILE="\${AREAL_WORKSPACE_ROOT}/home/.config/local-user-gate
 export SGLANG_LOCAL_USERS_STATE_ROOT="\${AREAL_WORKSPACE_ROOT}/sglang-local-users/slice-${GPU_ARR[0]}"
 export FLASHINFER_CUBIN_DIR="\${SGLANG_STACK}/flashinfer-cubins"
 export FLASHINFER_WORKSPACE_BASE="\${AREAL_WORKSPACE_ROOT}/sglang-qwen38-serve/workspace"
+export SGLANG_ADMIN_API_KEY="\${SGLANG_ADMIN_API_KEY:-\$(openssl rand -hex 24)}"
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
 export AREAL_PORT_RANGE=${B300_AREAL_PORT_RANGE@Q}
 export PYTHONPATH=${REPO_ROOT@Q}

@@ -1523,8 +1523,16 @@ class RemoteInfEngine(InferenceEngine):
                     try:
                         with requests.Session() as session:
                             session.trust_env = False
+                            admin_key = os.environ.get("SGLANG_ADMIN_API_KEY")
+                            headers = (
+                                {"Authorization": f"Bearer {admin_key}"}
+                                if admin_key
+                                else None
+                            )
                             response = session.get(
-                                f"http://{address}/get_server_info", timeout=10
+                                f"http://{address}/get_server_info",
+                                headers=headers,
+                                timeout=10,
                             )
                             response.raise_for_status()
                             snapshot["loaded_server_info"] = response.json()
