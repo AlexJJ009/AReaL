@@ -45,6 +45,7 @@ PPO_RUNS_DIR=""
 CHECKPOINT_EVERY=20
 TRAIN_STEPS=""
 ONLINE_EVAL=0
+USERS_TARGET="auto"
 STAGE_TO_GDRIVE=0
 CHECK_CONFIG=0
 ACTION="dry-run"
@@ -75,6 +76,7 @@ Options:
   --checkpoint-every N         Checkpoint save cadence (default: 20)
   --train-steps N              Override total training steps
   --online-eval 0|1            Enable in-training online eval (default: 0)
+  --users TARGET               Local user sims to start: auto|all|qwen38-27b|qwen3-4b|none (default: auto)
   --stage-to-gdrive 0|1        Stage evicted checkpoints for GDrive daemon (default: 0)
   --vapo-arg ARG               Extra flag passed to run_*_vapo.sh (repeatable)
   --ovr KEY=VAL                Extra Hydra override passed to train.py (repeatable)
@@ -104,6 +106,7 @@ while [[ $# -gt 0 ]]; do
     --checkpoint-every) CHECKPOINT_EVERY="$2"; shift 2 ;;
     --train-steps) TRAIN_STEPS="$2"; shift 2 ;;
     --online-eval) ONLINE_EVAL="$2"; shift 2 ;;
+    --users) USERS_TARGET="$2"; shift 2 ;;
     --stage-to-gdrive) STAGE_TO_GDRIVE="$2"; shift 2 ;;
     --vapo-arg) VAPO_ARGS+=("$2"); shift 2 ;;
     --ovr) EXTRA_OVRS+=("$2"); shift 2 ;;
@@ -231,11 +234,21 @@ B300_OVRS=(
 if [[ "${NUM_GPUS}" -eq 1 ]]; then
   B300_OVRS+=("++rollout.scheduling_strategy.type=colocation" "++rollout.scheduling_strategy.target=actor")
 fi
+if [[ "${BENCHMARK}" == "colbench" && "${ONLINE_EVAL}" -eq 0 ]]; then
+  B300_OVRS+=("online_eval_enabled=false" "async_eval_policy_url=null")
+fi
 if [[ "${BENCHMARK}" == "tau2" && "${ONLINE_EVAL}" -eq 0 ]]; then
   B300_OVRS+=("evaluation_rollout=null")
 fi
 if [[ "${ALGO}" != "grpo" && "${ALGO}" != "gigpo" && "${ARM}" != grpo_* && "${ARM}" != gigpo_* ]]; then
-  B300_OVRS+=("critic.mb_spec.max_tokens_per_mb=${B300_MB_TOKENS}")
+  B300_OVRS+=("critic.attn_impl=${B300_ATTN_IMPL}" "critic.mb_spec.max_tokens_per_mb=${B300_MB_TOKENS}")
+fi
+if [[ "${USERS_TARGET}" == "auto" ]]; then
+  if [[ "${ARM}" == *1user* ]]; then
+    USERS_TARGET="qwen38-27b"
+  else
+    USERS_TARGET="all"
+  fi
 fi
 if [[ "${#EXTRA_OVRS[@]}" -gt 0 ]]; then
   B300_OVRS+=("${EXTRA_OVRS[@]}")
@@ -346,15 +359,15 @@ if [[ -d "\${_cu13}" ]]; then
 fi
 
 cleanup_users() {
-  if [[ "${CHECK_CONFIG}" -eq 0 ]]; then
-    bash "${REPO_ROOT}/scripts/ailab/serve-local-users.sh" stop all || true
+  if [[ "${CHECK_CONFIG}" -eq 0 && "${USERS_TARGET}" != "none" ]]; then
+    bash "${REPO_ROOT}/scripts/ailab/serve-local-users.sh" stop "${USERS_TARGET}" || true
   fi
 }
 trap cleanup_users EXIT INT TERM
 
-if [[ "${CHECK_CONFIG}" -eq 0 ]]; then
-  echo "=== [B300] Starting local user simulators on GPU ${USER_GPU} (ports ${B300_GW_27B_PORT}/${B300_GW_3_4B_PORT}/${B300_GW_35_4B_PORT}) ==="
-  bash "${REPO_ROOT}/scripts/ailab/serve-local-users.sh" start all
+if [[ "${CHECK_CONFIG}" -eq 0 && "${USERS_TARGET}" != "none" ]]; then
+  echo "=== [B300] Starting local user simulators (${USERS_TARGET}) on GPU ${USER_GPU} (ports ${B300_GW_27B_PORT}/${B300_GW_3_4B_PORT}/${B300_GW_35_4B_PORT}) ==="
+  bash "${REPO_ROOT}/scripts/ailab/serve-local-users.sh" start "${USERS_TARGET}"
 fi
 
 cd ${REPO_ROOT@Q}

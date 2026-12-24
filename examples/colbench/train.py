@@ -381,15 +381,21 @@ def validate_colbench_recipe(config: ColBenchPPOConfig) -> None:
         raise ValueError("actor.temperature must match gconfig.temperature")
 
     # Verify GPU allocation totals match cluster.n_gpus_per_node (default: 3 AReaL GPUs
-    # = 1 rollout SGLang GPU + 2 colocated FSDP Actor/Critic GPUs).
+    # = 1 rollout SGLang GPU + 2 colocated FSDP Actor/Critic GPUs; or 1 GPU when rollout
+    # is explicitly colocated with actor via rollout.scheduling_strategy.type=colocation).
     rollout_alloc = ModelAllocation.from_str(config.rollout.backend, name="rollout")
     actor_alloc = ModelAllocation.from_str(config.actor.backend, name="actor")
-    expected_gpus = rollout_alloc.world_size + actor_alloc.world_size
+    rollout_strat = getattr(config.rollout, "scheduling_strategy", None)
+    rollout_strat_type = getattr(rollout_strat, "type", None)
+    if str(rollout_strat_type) == "colocation":
+        expected_gpus = max(rollout_alloc.world_size, actor_alloc.world_size)
+    else:
+        expected_gpus = rollout_alloc.world_size + actor_alloc.world_size
     if config.cluster.n_gpus_per_node != expected_gpus:
         raise ValueError(
             f"cluster.n_gpus_per_node ({config.cluster.n_gpus_per_node}) must equal "
-            f"rollout GPUs ({rollout_alloc.world_size}) + actor/critic GPUs "
-            f"({actor_alloc.world_size}) = {expected_gpus}"
+            f"expected GPUs ({expected_gpus}; rollout={rollout_alloc.world_size}, "
+            f"actor/critic={actor_alloc.world_size}, strategy={rollout_strat_type})"
         )
 
     if config.algorithm == "ppo":
