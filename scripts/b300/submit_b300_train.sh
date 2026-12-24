@@ -312,6 +312,10 @@ export SGLANG_LOCAL_USERS_STATE_ROOT="\${AREAL_WORKSPACE_ROOT}/sglang-local-user
 export FLASHINFER_CUBIN_DIR="\${SGLANG_STACK}/flashinfer-cubins"
 export FLASHINFER_WORKSPACE_BASE="\${AREAL_WORKSPACE_ROOT}/sglang-qwen38-serve/workspace"
 export SGLANG_ADMIN_API_KEY="\${SGLANG_ADMIN_API_KEY:-\$(openssl rand -hex 24)}"
+# Match SGLang >=0.5.24 NCCL transport on PyTorch 2.15+ (classic ProcessGroupNCCL + P2P IPC)
+# so cross-GPU xccl weight broadcast between FSDP2 Actor and SGLang never mismatches NCCL2/CUMEM.
+export TORCH_DIST_USE_NCCL2="\${TORCH_DIST_USE_NCCL2:-0}"
+export NCCL_CUMEM_ENABLE="\${NCCL_CUMEM_ENABLE:-0}"
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
 export AREAL_PORT_RANGE=${B300_AREAL_PORT_RANGE@Q}
 export PYTHONPATH=${REPO_ROOT@Q}

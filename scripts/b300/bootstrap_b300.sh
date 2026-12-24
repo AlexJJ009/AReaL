@@ -391,13 +391,15 @@ run_checks() {
     say FAIL "missing gateway.py or local-user-gateway.key under ${D}"
   fi
 
-  if [[ -x "${SGL_STACK}/venv/bin/python" ]] && "${SGL_STACK}/venv/bin/python" -c "import torch, sglang, flashinfer; assert torch.cuda.is_available(); print('sglang-b300 OK:', torch.__version__, sglang.__version__, 'gpus=', torch.cuda.device_count())" 2>/dev/null; then
+  # Note: when gpu-guard is active outside pueue, torch.cuda.is_available() returns False
+  # by design until run inside a pueue GPU group; check imports + CUDA build version cleanly.
+  if [[ -x "${SGL_STACK}/venv/bin/python" ]] && "${SGL_STACK}/venv/bin/python" -c "import torch, sglang, flashinfer; assert torch.version.cuda; gpus = torch.cuda.device_count() if torch.cuda.is_available() else 'gpu-guard'; print('sglang-b300 OK:', torch.__version__, sglang.__version__, 'gpus=', gpus)" 2>/dev/null; then
     say OK "SGLang B300 venv (${SGL_STACK}/venv)"
   else
     say FAIL "SGLang B300 venv check failed (${SGL_STACK}/venv)"
   fi
 
-  if [[ -x "${REPO}/.venv/bin/python" ]] && PYTHONPATH="${REPO}" "${REPO}/.venv/bin/python" -c "import torch, sglang, areal, areal.trainer, swanlab, tau2; from areal.utils import pkg_version; assert pkg_version.is_version_greater_or_equal('sglang', '0.5.10.post1'); from examples.tau2.contracts import validate_installed_tau2_revision; validate_installed_tau2_revision(); assert torch.cuda.is_available(); print('areal-b300 OK:', torch.__version__, 'sglang=', sglang.__version__, 'gpus=', torch.cuda.device_count())" 2>/dev/null; then
+  if [[ -x "${REPO}/.venv/bin/python" ]] && PYTHONPATH="${REPO}" "${REPO}/.venv/bin/python" -c "import torch, sglang, areal, areal.trainer, swanlab, tau2; from areal.utils import pkg_version; assert pkg_version.is_version_greater_or_equal('sglang', '0.5.10.post1'); from examples.tau2.contracts import validate_installed_tau2_revision; validate_installed_tau2_revision(); assert torch.version.cuda; gpus = torch.cuda.device_count() if torch.cuda.is_available() else 'gpu-guard'; print('areal-b300 OK:', torch.__version__, 'sglang=', sglang.__version__, 'gpus=', gpus)" 2>/dev/null; then
     say OK "AReaL B300 venv (${REPO}/.venv)"
   else
     say FAIL "AReaL B300 venv check failed (${REPO}/.venv)"

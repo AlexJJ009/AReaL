@@ -244,20 +244,34 @@ class SGLangBackend:
                 "SGLang distributed (XCCL/NCCL) weight update does not support LoRA. "
                 "Use weight_update_mode='disk' for LoRA weight updates with SGLang."
             )
-        return WeightUpdateRequests(
-            requests=[
-                HttpRequest(
-                    endpoint="/update_weights_from_distributed",
-                    payload={
-                        "names": [pspec.name for pspec in param_specs],
-                        "dtypes": [pspec.dtype for pspec in param_specs],
-                        "shapes": [pspec.shape for pspec in param_specs],
-                        "group_name": meta.nccl_group_name,
-                        "abort_all_requests": True,
-                    },
-                )
-            ]
+        update_req = HttpRequest(
+            endpoint="/update_weights_from_distributed",
+            payload={
+                "names": [pspec.name for pspec in param_specs],
+                "dtypes": [pspec.dtype for pspec in param_specs],
+                "shapes": [pspec.shape for pspec in param_specs],
+                "group_name": meta.nccl_group_name,
+                "abort_all_requests": True,
+            },
         )
+        # SGLang >=0.5.24 requires wrapping /update_weights_from_distributed
+        # between /begin_weight_update and /end_weight_update.
+        needs_session = False
+        try:
+            from sglang.srt.managers import io_struct as sglang_io_struct
+
+            needs_session = hasattr(sglang_io_struct, "BeginWeightUpdateReqInput")
+        except ImportError:
+            needs_session = False
+        if needs_session:
+            return WeightUpdateRequests(
+                requests=[
+                    HttpRequest(endpoint="/begin_weight_update", payload={}),
+                    update_req,
+                    HttpRequest(endpoint="/end_weight_update", payload={}),
+                ]
+            )
+        return WeightUpdateRequests(requests=[update_req])
 
     def build_init_weights_group_request(
         self, addr: str, server_idx: int, meta: WeightUpdateMeta
