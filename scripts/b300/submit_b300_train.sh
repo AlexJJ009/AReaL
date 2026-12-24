@@ -175,7 +175,7 @@ else
   # eliminates ~33% backward recompute while keeping peak VRAM well under 200 GiB.
   if [[ "${NUM_GPUS}" -ge 2 ]]; then
     B300_GRAD_CKPT_DEFAULT="false"
-    B300_MB_TOKENS="${B300_MB_TOKENS:-32768}"
+    B300_MB_TOKENS="${B300_MB_TOKENS:-16384}"
   else
     B300_GRAD_CKPT_DEFAULT="true"
     B300_MB_TOKENS="${B300_MB_TOKENS:-65536}"
