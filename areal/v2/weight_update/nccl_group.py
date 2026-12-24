@@ -80,20 +80,15 @@ def init_custom_process_group(
     if saved_bound_device_id is not None:
         default_pg.bound_device_id = None
     try:
-        helper_kwargs: dict = {
-            "group_name": group_name,
-            pg_options_param_name: pg_options,
-            "timeout": timeout,
-        }
-        if saved_bound_device_id is not None:
-            helper_kwargs["device_id"] = saved_bound_device_id
         pg, _ = _new_process_group_helper(
             world_size,
             rank,
             [],
             backend,
             store,
-            **helper_kwargs,
+            group_name=group_name,
+            **{pg_options_param_name: pg_options},
+            timeout=timeout,
         )
     finally:
         if saved_bound_device_id is not None:

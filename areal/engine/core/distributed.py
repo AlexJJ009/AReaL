@@ -123,9 +123,10 @@ def init_custom_process_group(
         store = PrefixStore(group_name, store)
 
     # PyTorch >=2.10 splits new groups from default_pg when default_pg has a
-    # bound_device_id, which cannot reach ranks from another launch (e.g. SGLang
-    # weight-update group) and returns NON_GROUP_MEMBER for empty group_ranks.
-    # Temporarily hide the binding while forwarding device_id explicitly.
+    # bound_device_id, returning NON_GROUP_MEMBER for empty group_ranks.
+    # Temporarily hide bound_device_id and keep device_id=None (lazy NCCL init)
+    # so rank 0 does not eagerly block in ncclCommInitRank while SGLang rank 1
+    # uses lazy init.
     default_pg = _world.default_pg
     saved_bound_device_id = (
         getattr(default_pg, "bound_device_id", None) if default_pg is not None else None
@@ -133,21 +134,16 @@ def init_custom_process_group(
     if saved_bound_device_id is not None:
         default_pg.bound_device_id = None
     try:
-        helper_kwargs: dict = {
-            "group_name": group_name,
-            "backend_options": backend_options,
-            "timeout": timeout,
-            "group_desc": group_name,
-        }
-        if saved_bound_device_id is not None:
-            helper_kwargs["device_id"] = saved_bound_device_id
         pg, _ = _new_process_group_helper(
             world_size,
             rank,
             [],
             backend,
             store,
-            **helper_kwargs,
+            group_name=group_name,
+            backend_options=backend_options,
+            timeout=timeout,
+            group_desc=group_name,
         )
     finally:
         if saved_bound_device_id is not None:
