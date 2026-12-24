@@ -300,7 +300,7 @@ ACT
     uv venv --python "${py_sys}" "${REPO}/.venv"
   fi
   local areal_py="${REPO}/.venv/bin/python"
-  if ! "${areal_py}" -c "import torch, sglang, areal, omegaconf, hydra, litellm, wandb, datasets" >/dev/null 2>&1; then
+  if ! "${areal_py}" -c "import torch, sglang, areal, areal.trainer, swanlab, tau2, omegaconf, hydra, litellm, wandb, datasets" >/dev/null 2>&1; then
     echo "== Installing AReaL B300 training venv into ${REPO}/.venv =="
     uv --no-config pip install --python "${areal_py}" setuptools setuptools-scm wheel torch==2.15.0 torchvision torchaudio
     uv --no-config pip install --python "${areal_py}" --no-sources --no-build-isolation -e "${SGL_STACK}/src/python"
@@ -312,13 +312,16 @@ ACT
       packaging lark tabulate pybase64 msgspec "math-verify==0.9.0" python-dotenv json5 psutil \
       nvidia-ml-py ninja numba blosc "pybind11>=2.10.0" "networkx==3.3" aiofiles "aiohttp>=3.13.3,<4" \
       "httpx[socks]>=0.28.1" pyzmq regex python_dateutil word2number pebble timeout-decorator prettytable \
-      h5py "mathruler==0.1.0" wandb tensorboardx trackio colorama colorlog "ray[default]" redis \
+      h5py "mathruler==0.1.0" wandb tensorboardx trackio colorama colorlog "swanboard==0.1.9b1" "swanlab[dashboard]==0.6.12" "ray[default]" redis \
       "fastapi>=0.115.12" uvicorn "uvloop>=0.21.0" flask "tenacity>=8.2.0" \
-      "latex2sympy2-extended==1.11.0" "sympy==1.14.0" pytest pytest-asyncio
+      "latex2sympy2-extended==1.11.0" "sympy==1.14.0" loguru toml typer pytest pytest-asyncio
     # Optional training acceleration packages (best-effort on cu132/torch 2.15)
     uv --no-config pip install --python "${areal_py}" torch_memory_saver || say WARN "torch_memory_saver optional install skipped on cu132"
     uv --no-config pip install --python "${areal_py}" awex==0.8.1 || say WARN "awex optional install skipped on cu132"
     uv --no-config pip install --python "${areal_py}" --no-deps --no-build-isolation -e "${REPO}"
+    if [[ -d "${BENCHMARK_DIR}/tau2-bench" ]]; then
+      uv --no-config pip install --python "${areal_py}" --no-deps --no-build-isolation -e "${BENCHMARK_DIR}/tau2-bench"
+    fi
   fi
 }
 
@@ -386,7 +389,7 @@ run_checks() {
     say FAIL "SGLang B300 venv check failed (${SGL_STACK}/venv)"
   fi
 
-  if [[ -x "${REPO}/.venv/bin/python" ]] && "${REPO}/.venv/bin/python" -c "import torch, sglang, areal; assert torch.cuda.is_available(); print('areal-b300 OK:', torch.__version__, 'sglang=', sglang.__version__, 'gpus=', torch.cuda.device_count())" 2>/dev/null; then
+  if [[ -x "${REPO}/.venv/bin/python" ]] && "${REPO}/.venv/bin/python" -c "import torch, sglang, areal, areal.trainer, swanlab, tau2; assert torch.cuda.is_available(); print('areal-b300 OK:', torch.__version__, 'sglang=', sglang.__version__, 'gpus=', torch.cuda.device_count())" 2>/dev/null; then
     say OK "AReaL B300 venv (${REPO}/.venv)"
   else
     say FAIL "AReaL B300 venv check failed (${REPO}/.venv)"

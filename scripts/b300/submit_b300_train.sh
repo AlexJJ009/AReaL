@@ -171,7 +171,7 @@ case "${NUM_GPUS}" in
   1)
     TRAIN_GPUS="${GPU_ARR[0]}"
     NUM_TRAIN_GPUS=1
-    ALLOC_MODE="sglang:d1p1t1+fsdp:d1p1t1"
+    ALLOC_MODE="sglang:d1p1t1|fsdp:d1p1t1"
     ACTOR_BACKEND="fsdp:d1p1t1"
     POLICY_SGLANG_MEM="0.28"
     SGLANG_MAX_RUNNING=128
