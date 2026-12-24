@@ -36,7 +36,7 @@ DOMAIN="retail"
 ACTOR_MODEL="qwen3-4b"
 MODE="formal"
 CARD="b300"
-NUM_GPUS=2
+NUM_GPUS=""
 GPU_IDS=""
 PUEUE_GROUP=""
 JOB_LABEL=""
@@ -47,6 +47,8 @@ CHECKPOINT_EVERY=20
 TRAIN_STEPS=""
 ONLINE_EVAL=0
 USERS_TARGET="auto"
+WANDB_MODE_OPT="auto"
+SAVE_OPTIM="${B300_SAVE_OPTIM:-0}"
 STAGE_TO_GDRIVE=0
 CHECK_CONFIG=0
 ACTION="dry-run"
@@ -67,8 +69,8 @@ Options:
   --domain retail|mixed        τ²-bench domain pack (default: retail)
   --actor-model qwen3-4b|qwen3-8b  Actor/Critic backbone (default: qwen3-4b)
   --mode formal|smoke          Training mode (default: formal)
-  --card auto|b300|h200        Hardware card guard via nvidia-smi (default: b300)
-  --gpus 1|2|3|4               Number of B300 GPUs (default: 2; recommended sweet spot)
+  --card auto|b300|h200        Hardware profile & nvidia-smi guard (default: b300; h200 restores H200 defaults)
+  --gpus 1|2|3|4               Number of GPUs (default: 2 for b300, 4 for h200)
   --gpu-ids CSV                Physical GPU indices (e.g. 1, 0,1, 2,3, 4,5,6,7)
   --pueue-group GRP            pueue queue group (default: auto from --gpu-ids, e.g. g01)
   --label NAME                 pueue task label
@@ -79,6 +81,7 @@ Options:
   --train-steps N              Override total training steps
   --online-eval 0|1            Enable in-training online eval (default: 0)
   --users TARGET               Local user sims to start: auto|all|qwen38-27b|qwen3-4b|none (default: auto)
+  --wandb-mode MODE            W&B mode: auto|online|offline|disabled (default: auto -> online if .netrc/WANDB_API_KEY exists)
   --stage-to-gdrive 0|1        Stage evicted checkpoints for GDrive daemon (default: 0)
   --vapo-arg ARG               Extra flag passed to run_*_vapo.sh (repeatable)
   --ovr KEY=VAL                Extra Hydra override passed to train.py (repeatable)
@@ -110,6 +113,7 @@ while [[ $# -gt 0 ]]; do
     --train-steps) TRAIN_STEPS="$2"; shift 2 ;;
     --online-eval) ONLINE_EVAL="$2"; shift 2 ;;
     --users) USERS_TARGET="$2"; shift 2 ;;
+    --wandb-mode) WANDB_MODE_OPT="$2"; shift 2 ;;
     --stage-to-gdrive) STAGE_TO_GDRIVE="$2"; shift 2 ;;
     --vapo-arg) VAPO_ARGS+=("$2"); shift 2 ;;
     --ovr) EXTRA_OVRS+=("$2"); shift 2 ;;
@@ -140,6 +144,30 @@ if [[ -z "${ARM}" ]]; then
   esac
 fi
 
+# Resolve active hardware profile (`b300` vs `h200`) before choosing defaults.
+# Explicit `--card b300|h200` picks that profile deterministically; `--card auto`
+# probes nvidia-smi when available and falls back to `b300`.
+CARD_PROFILE="${CARD}"
+if [[ "${CARD_PROFILE}" == "auto" ]]; then
+  if _det="$(b300_verify_card auto "${GPU_IDS:-0}" 2>/dev/null)" && [[ "${_det}" == "b300" || "${_det}" == "h200" ]]; then
+    CARD_PROFILE="${_det}"
+  else
+    CARD_PROFILE="b300"
+  fi
+fi
+if [[ "${CARD_PROFILE}" != "b300" && "${CARD_PROFILE}" != "h200" ]]; then
+  echo "ERROR: --card must be auto|b300|h200 (got '${CARD}')" >&2
+  exit 2
+fi
+
+if [[ -z "${NUM_GPUS}" ]]; then
+  if [[ "${CARD_PROFILE}" == "h200" ]]; then
+    NUM_GPUS=4
+  else
+    NUM_GPUS=2
+  fi
+fi
+
 if [[ -z "${GPU_IDS}" ]]; then
   case "${NUM_GPUS}" in
     1) GPU_IDS="1" ;;
@@ -158,7 +186,8 @@ fi
 
 if [[ "${ACTION}" != "dry-run" && "${CHECK_CONFIG}" -eq 0 ]]; then
   DETECTED_CARD="$(b300_verify_card "${CARD}" "${GPU_IDS}")"
-  echo "[b300-guard] Verified GPUs (${GPU_IDS}) match card=${DETECTED_CARD}"
+  CARD_PROFILE="${DETECTED_CARD}"
+  echo "[card-guard] Verified GPUs (${GPU_IDS}) match card=${DETECTED_CARD}"
 fi
 
 [[ -n "${PUEUE_GROUP}" ]] || PUEUE_GROUP="$(b300_default_pueue_group "${GPU_IDS}")"
@@ -172,80 +201,161 @@ fi
 ACTOR_PATH="$(b300_resolve_actor_path "${ACTOR_MODEL}")"
 if [[ "${ACTOR_MODEL}" == "qwen3-8b" || "${ACTOR_MODEL}" == "8b" ]]; then
   TAU2_ACTOR_PIN="Qwen/Qwen3-8B@b968826d9c46dd6066d109eabc6255188de91218"
-  B300_MB_TOKENS="${B300_MB_TOKENS:-32768}"
-  B300_GRAD_CKPT_DEFAULT="true"
-  B300_SKIP_EMPTY_CACHE_DEFAULT="0"
 else
   TAU2_ACTOR_PIN="Qwen/Qwen3-4B-Instruct-2507@cdbee75f17c01a7cc42f958dc650907174af0554"
-  # On B300 (268.6 GiB HBM3e), disabling gradient_checkpointing on dedicated 4B trainer
-  # eliminates ~33% backward recompute. With PPO (Actor+Critic colocated on 268 GiB GPU 1),
-  # mb=8192 keeps both roles' warm CUDA allocators simultaneously resident (~115+110=225 GiB < 268 GiB),
-  # eliminating ~2.5s/step of inter-role empty_cache() + re-allocation stalls and halving padding waste.
-  if [[ "${NUM_GPUS}" -ge 2 ]]; then
-    B300_GRAD_CKPT_DEFAULT="false"
-    B300_SKIP_EMPTY_CACHE_DEFAULT="1"
-    if [[ "${IS_CRITIC_ALGO}" -eq 1 ]]; then
-      B300_MB_TOKENS="${B300_MB_TOKENS:-8192}"
-    else
-      B300_MB_TOKENS="${B300_MB_TOKENS:-16384}"
-    fi
+fi
+
+# Per-card optimization profile (b300 vs h200 — zero hardcoded B300 leakage on H200!)
+if [[ "${CARD_PROFILE}" == "h200" ]]; then
+  CARD_ATTN_IMPL="${B300_ATTN_IMPL:-flash_attention_2}"
+  CARD_SGLANG_ATTN_BACKEND="${B300_SGLANG_ATTN_BACKEND:-flashinfer}"
+  CARD_GRAD_CKPT="${B300_GRAD_CKPT:-true}"
+  CARD_SKIP_EMPTY_CACHE="${B300_SKIP_EMPTY_CACHE:-0}"
+  CARD_DROP_EXPANDABLE_SEGMENTS=0
+  CARD_CPU_THREADS=""
+  if [[ "${ACTOR_MODEL}" == "qwen3-8b" || "${ACTOR_MODEL}" == "8b" ]]; then
+    CARD_MB_TOKENS="${B300_MB_TOKENS:-16384}"
+  elif [[ "${IS_CRITIC_ALGO}" -eq 0 ]]; then
+    CARD_MB_TOKENS="${B300_MB_TOKENS:-49152}"
   else
-    B300_GRAD_CKPT_DEFAULT="true"
-    B300_SKIP_EMPTY_CACHE_DEFAULT="0"
-    B300_MB_TOKENS="${B300_MB_TOKENS:-65536}"
+    CARD_MB_TOKENS="${B300_MB_TOKENS:-16384}"
+  fi
+else
+  CARD_ATTN_IMPL="${B300_ATTN_IMPL:-flash_attention_4}"
+  CARD_SGLANG_ATTN_BACKEND="${B300_SGLANG_ATTN_BACKEND:-trtllm_mha}"
+  CARD_DROP_EXPANDABLE_SEGMENTS=1
+  CARD_CPU_THREADS="${B300_CPU_THREADS:-16}"
+  if [[ "${ACTOR_MODEL}" == "qwen3-8b" || "${ACTOR_MODEL}" == "8b" ]]; then
+    CARD_MB_TOKENS="${B300_MB_TOKENS:-32768}"
+    CARD_GRAD_CKPT="${B300_GRAD_CKPT:-true}"
+    CARD_SKIP_EMPTY_CACHE="${B300_SKIP_EMPTY_CACHE:-0}"
+  else
+    # On B300 (268.6 GiB HBM3e), disabling gradient_checkpointing on dedicated 4B trainer
+    # eliminates ~33% backward recompute. With PPO/VAPO (Actor+Critic colocated on 268 GiB GPU 1),
+    # mb=8192 keeps both roles' warm CUDA allocators simultaneously resident (~125+121=246 GiB < 268 GiB),
+    # eliminating inter-role empty_cache() stalls and halving padding waste.
+    if [[ "${NUM_GPUS}" -ge 2 ]]; then
+      CARD_GRAD_CKPT="${B300_GRAD_CKPT:-false}"
+      CARD_SKIP_EMPTY_CACHE="${B300_SKIP_EMPTY_CACHE:-1}"
+      if [[ "${IS_CRITIC_ALGO}" -eq 1 ]]; then
+        CARD_MB_TOKENS="${B300_MB_TOKENS:-8192}"
+      else
+        CARD_MB_TOKENS="${B300_MB_TOKENS:-16384}"
+      fi
+    else
+      CARD_GRAD_CKPT="${B300_GRAD_CKPT:-true}"
+      CARD_SKIP_EMPTY_CACHE="${B300_SKIP_EMPTY_CACHE:-0}"
+      CARD_MB_TOKENS="${B300_MB_TOKENS:-65536}"
+    fi
   fi
 fi
-B300_GRAD_CKPT="${B300_GRAD_CKPT:-${B300_GRAD_CKPT_DEFAULT}}"
-B300_SKIP_EMPTY_CACHE="${B300_SKIP_EMPTY_CACHE:-${B300_SKIP_EMPTY_CACHE_DEFAULT}}"
+B300_MB_TOKENS="${CARD_MB_TOKENS}"
+B300_GRAD_CKPT="${CARD_GRAD_CKPT}"
+B300_SKIP_EMPTY_CACHE="${CARD_SKIP_EMPTY_CACHE}"
+B300_ATTN_IMPL="${CARD_ATTN_IMPL}"
+B300_SGLANG_ATTN_BACKEND="${CARD_SGLANG_ATTN_BACKEND}"
 
-# Compute B300 GPU role assignment & SGLang memory fractions (268.6 GiB HBM3e/GPU!)
+# Compute per-card GPU role assignment & SGLang memory fractions
 USER_GPU="${GPU_ARR[0]}"
 ROLLOUT_BACKEND="sglang:d1p1t1"
-case "${NUM_GPUS}" in
-  1)
-    TRAIN_GPUS="${GPU_ARR[0]}"
-    NUM_TRAIN_GPUS=1
-    ACTOR_BACKEND="fsdp:d1p1t1"
-    POLICY_SGLANG_MEM="0.28"
-    SGLANG_MAX_RUNNING=128
-    U27B_MEM="0.22"; U4B_MEM="0.07"; U35_MEM="0.07"
-    USER_MAX_RUN=64
-    ;;
-  2)
-    # 2x B300 sweet spot: LocalScheduler places actor(+critic) on CUDA_VISIBLE_DEVICES[0]
-    # and rollout on CUDA_VISIBLE_DEVICES[1]. Order TRAIN_GPUS as (GPU 1, GPU 0) so
-    # FSDP2 Actor+Critic gets dedicated GPU 1 (268 GiB) while Policy SGLang (38%) shares
-    # GPU 0 alongside the 3 Seen Qwen Users (52%) -> ~90% total on GPU 0, zero offload!
-    TRAIN_GPUS="${GPU_ARR[1]},${GPU_ARR[0]}"
-    NUM_TRAIN_GPUS=2
-    ACTOR_BACKEND="fsdp:d1p1t1"
-    POLICY_SGLANG_MEM="0.38"
-    SGLANG_MAX_RUNNING=192
-    U27B_MEM="0.32"; U4B_MEM="0.10"; U35_MEM="0.10"
-    USER_MAX_RUN=128
-    ;;
-  3)
-    TRAIN_GPUS="${GPU_ARR[1]},${GPU_ARR[2]}"
-    NUM_TRAIN_GPUS=2
-    ACTOR_BACKEND="fsdp:d1p1t1"
-    POLICY_SGLANG_MEM="0.82"
-    SGLANG_MAX_RUNNING=256
-    U27B_MEM="0.42"; U4B_MEM="0.16"; U35_MEM="0.16"
-    USER_MAX_RUN=128
-    ;;
-  4)
-    TRAIN_GPUS="${GPU_ARR[1]},${GPU_ARR[2]},${GPU_ARR[3]}"
-    NUM_TRAIN_GPUS=3
-    ACTOR_BACKEND="fsdp:d2p1t1"
-    POLICY_SGLANG_MEM="0.85"
-    SGLANG_MAX_RUNNING=256
-    U27B_MEM="0.42"; U4B_MEM="0.16"; U35_MEM="0.16"
-    USER_MAX_RUN=128
-    ;;
-esac
+if [[ "${CARD_PROFILE}" == "h200" ]]; then
+  case "${NUM_GPUS}" in
+    4)
+      TRAIN_GPUS="${GPU_ARR[1]},${GPU_ARR[2]},${GPU_ARR[3]}"
+      NUM_TRAIN_GPUS=3
+      ACTOR_BACKEND="fsdp:d2p1t1"
+      POLICY_SGLANG_MEM="$( [[ "${IS_CRITIC_ALGO}" -eq 0 ]] && echo "0.85" || echo "0.75" )"
+      SGLANG_MAX_RUNNING="$( [[ "${IS_CRITIC_ALGO}" -eq 0 ]] && echo "128" || echo "96" )"
+      U27B_MEM="0.48"; U4B_MEM="0.26"; U35_MEM="0.14"
+      USER_MAX_RUN=64
+      ;;
+    3)
+      TRAIN_GPUS="${GPU_ARR[1]},${GPU_ARR[2]}"
+      NUM_TRAIN_GPUS=2
+      ACTOR_BACKEND="fsdp:d1p1t1"
+      POLICY_SGLANG_MEM="0.75"
+      SGLANG_MAX_RUNNING=96
+      U27B_MEM="0.48"; U4B_MEM="0.26"; U35_MEM="0.14"
+      USER_MAX_RUN=64
+      ;;
+    2)
+      TRAIN_GPUS="${GPU_ARR[1]},${GPU_ARR[0]}"
+      NUM_TRAIN_GPUS=2
+      ACTOR_BACKEND="fsdp:d1p1t1"
+      POLICY_SGLANG_MEM="0.30"
+      SGLANG_MAX_RUNNING=64
+      U27B_MEM="0.38"; U4B_MEM="0.12"; U35_MEM="0.12"
+      USER_MAX_RUN=64
+      ;;
+    1)
+      TRAIN_GPUS="${GPU_ARR[0]}"
+      NUM_TRAIN_GPUS=1
+      ACTOR_BACKEND="fsdp:d1p1t1"
+      POLICY_SGLANG_MEM="0.25"
+      SGLANG_MAX_RUNNING=64
+      U27B_MEM="0.30"; U4B_MEM="0.10"; U35_MEM="0.10"
+      USER_MAX_RUN=32
+      ;;
+  esac
+else
+  case "${NUM_GPUS}" in
+    1)
+      TRAIN_GPUS="${GPU_ARR[0]}"
+      NUM_TRAIN_GPUS=1
+      ACTOR_BACKEND="fsdp:d1p1t1"
+      POLICY_SGLANG_MEM="0.28"
+      SGLANG_MAX_RUNNING=128
+      U27B_MEM="0.22"; U4B_MEM="0.07"; U35_MEM="0.07"
+      USER_MAX_RUN=64
+      ;;
+    2)
+      # 2x B300 sweet spot: LocalScheduler places actor(+critic) on CUDA_VISIBLE_DEVICES[0]
+      # and rollout on CUDA_VISIBLE_DEVICES[1]. Order TRAIN_GPUS as (GPU 1, GPU 0) so
+      # FSDP2 Actor+Critic gets dedicated GPU 1 (268 GiB) while Policy SGLang (38%) shares
+      # GPU 0 alongside the 3 Seen Qwen Users (52%) -> ~90% total on GPU 0, zero offload!
+      TRAIN_GPUS="${GPU_ARR[1]},${GPU_ARR[0]}"
+      NUM_TRAIN_GPUS=2
+      ACTOR_BACKEND="fsdp:d1p1t1"
+      POLICY_SGLANG_MEM="0.38"
+      SGLANG_MAX_RUNNING=192
+      U27B_MEM="0.32"; U4B_MEM="0.10"; U35_MEM="0.10"
+      USER_MAX_RUN=128
+      ;;
+    3)
+      TRAIN_GPUS="${GPU_ARR[1]},${GPU_ARR[2]}"
+      NUM_TRAIN_GPUS=2
+      ACTOR_BACKEND="fsdp:d1p1t1"
+      POLICY_SGLANG_MEM="0.82"
+      SGLANG_MAX_RUNNING=256
+      U27B_MEM="0.42"; U4B_MEM="0.16"; U35_MEM="0.16"
+      USER_MAX_RUN=128
+      ;;
+    4)
+      TRAIN_GPUS="${GPU_ARR[1]},${GPU_ARR[2]},${GPU_ARR[3]}"
+      NUM_TRAIN_GPUS=3
+      ACTOR_BACKEND="fsdp:d2p1t1"
+      POLICY_SGLANG_MEM="0.85"
+      SGLANG_MAX_RUNNING=256
+      U27B_MEM="0.42"; U4B_MEM="0.16"; U35_MEM="0.16"
+      USER_MAX_RUN=128
+      ;;
+  esac
+fi
 
 if [[ -z "${JOB_LABEL}" ]]; then
-  JOB_LABEL="b300-${BENCHMARK}-${ALGO}-${ARM}-${ACTOR_MODEL}-g${NUM_GPUS}"
+  JOB_LABEL="${CARD_PROFILE}-${BENCHMARK}-${ALGO}-${ARM}-${ACTOR_MODEL}-g${NUM_GPUS}"
+fi
+
+# Resolve W&B mode (default: online when W&B credentials exist on host, else offline)
+RESOLVED_WANDB_MODE="${WANDB_MODE_OPT}"
+if [[ "${RESOLVED_WANDB_MODE}" == "auto" ]]; then
+  if [[ -n "${WANDB_API_KEY:-}" ]] \
+     || grep -q "api.wandb.ai" "${B300_WORKSPACE_ROOT}/home/.netrc" 2>/dev/null \
+     || grep -q "api.wandb.ai" "${HOME:-/root}/.netrc" 2>/dev/null; then
+    RESOLVED_WANDB_MODE="online"
+  else
+    RESOLVED_WANDB_MODE="offline"
+  fi
 fi
 
 # Build launch wrapper script under $PPO_RUNS_DIR/_b300_jobs/
@@ -253,11 +363,7 @@ JOB_DIR="${PPO_RUNS_DIR}/_b300_jobs"
 mkdir -p "${JOB_DIR}"
 JOB_SCRIPT="${JOB_DIR}/${JOB_LABEL}-$(date -u +%Y%m%dT%H%M%SZ).sh"
 
-# Compose extra Hydra overrides for B300 allocation + throughput optimization
-# Default to native Blackwell CuTeDSL FlashAttention-4 (exact varlen cu_seqlens packing)
-# and TensorRT-LLM MHA for Policy SGLang on sm_103.
-B300_ATTN_IMPL="${B300_ATTN_IMPL:-flash_attention_4}"
-B300_SGLANG_ATTN_BACKEND="${B300_SGLANG_ATTN_BACKEND:-trtllm_mha}"
+# Compose extra Hydra overrides from the active card profile (b300 vs h200)
 B300_OVRS=(
   "cluster.n_gpus_per_node=${NUM_TRAIN_GPUS}"
   "rollout.backend=${ROLLOUT_BACKEND}"
@@ -269,6 +375,10 @@ B300_OVRS=(
   "sglang.max_running_requests=${SGLANG_MAX_RUNNING}"
   "actor.mb_spec.max_tokens_per_mb=${B300_MB_TOKENS}"
 )
+# Always save weights only (no optimizer states in recover checkpoints) unless opted in.
+if [[ "${SAVE_OPTIM}" != "1" ]]; then
+  B300_OVRS+=("++recover.no_save_optim=true")
+fi
 # Pad packed microbatches to fixed max_tokens_per_mb for FlashAttention-4 (CuTeDSL)
 # so kernels compile once on step 0 and never re-JIT on variable sequence lengths.
 if [[ "${B300_ATTN_IMPL}" == "flash_attention_4" ]]; then
@@ -277,11 +387,11 @@ fi
 # On B300 (268.6 GiB HBM3e), expandable_segments causes ~2.5s cuMemUnmap stalls on
 # every empty_cache() handoff between actor and critic; default caching allocator is ~20x faster.
 # Also allow 16 CPU threads (on 192-core B300 host) for faster GAE/packing/DataBP prep.
-if [[ "${BENCHMARK}" == "colbench" ]]; then
-  B300_OVRS+=(
-    "~actor.scheduling_spec.0.env_vars.PYTORCH_CUDA_ALLOC_CONF"
-    "actor.scheduling_spec.0.cpu=16"
-  )
+if [[ "${BENCHMARK}" == "colbench" && "${CARD_DROP_EXPANDABLE_SEGMENTS}" -eq 1 ]]; then
+  B300_OVRS+=("~actor.scheduling_spec.0.env_vars.PYTORCH_CUDA_ALLOC_CONF")
+fi
+if [[ "${BENCHMARK}" == "colbench" && -n "${CARD_CPU_THREADS}" ]]; then
+  B300_OVRS+=("actor.scheduling_spec.0.cpu=${CARD_CPU_THREADS}")
 fi
 if [[ "${NUM_GPUS}" -eq 1 ]]; then
   B300_OVRS+=(
@@ -386,6 +496,12 @@ export TAU2_CHECKPOINT_EVERY=${CHECKPOINT_EVERY@Q}
 export ONLINE_EVAL_ENABLED=${ONLINE_EVAL@Q}
 export STAGE_TO_GDRIVE=${STAGE_TO_GDRIVE@Q}
 export TAU2_STAGE_TO_GDRIVE=${STAGE_TO_GDRIVE@Q}
+export WANDB_MODE=${RESOLVED_WANDB_MODE@Q}
+export COLBENCH_WANDB_MODE=${RESOLVED_WANDB_MODE@Q}
+export TAU2_WANDB_MODE=${RESOLVED_WANDB_MODE@Q}
+if [[ -s "\${AREAL_WORKSPACE_ROOT}/home/.netrc" && ! -e "\${HOME:-/root}/.netrc" ]]; then
+  ln -sfn "\${AREAL_WORKSPACE_ROOT}/home/.netrc" "\${HOME:-/root}/.netrc"
+fi
 $( [[ -n "${TRAIN_STEPS}" ]] && printf 'export TRAIN_STEPS=%q\n' "${TRAIN_STEPS}" )
 
 # Slice-isolated local user simulator ports & B300 VRAM shares
@@ -458,13 +574,14 @@ EOF
 chmod +x "${JOB_SCRIPT}"
 
 cat <<SUMMARY
-=== B300 Training Plan ===
+=== Unified Training Plan (card=${CARD_PROFILE}) ===
   benchmark   : ${BENCHMARK} (domain=${DOMAIN})
   algo / arm  : ${ALGO} / ${ARM} (mode=${MODE})
   actor_model : ${ACTOR_MODEL} -> ${ACTOR_PATH}
-  gpus        : ${NUM_GPUS}x B300 (gpu_ids=${GPU_IDS}, pueue_group=${PUEUE_GROUP})
+  gpus        : ${NUM_GPUS}x ${CARD_PROFILE^^} (gpu_ids=${GPU_IDS}, pueue_group=${PUEUE_GROUP})
   layout      : user_gpu=${USER_GPU} (mem ${U27B_MEM}/${U4B_MEM}/${U35_MEM}) | train_gpus=${TRAIN_GPUS} | rollout=${ROLLOUT_BACKEND} actor=${ACTOR_BACKEND} | policy_sglang_mem=${POLICY_SGLANG_MEM}
-  mb_tokens   : ${B300_MB_TOKENS}
+  profile     : attn=${B300_ATTN_IMPL} | sglang_attn=${B300_SGLANG_ATTN_BACKEND} | grad_ckpt=${B300_GRAD_CKPT} | mb_tokens=${B300_MB_TOKENS} | skip_empty_cache=${B300_SKIP_EMPTY_CACHE} | no_save_optim=$( [[ "${SAVE_OPTIM}" != "1" ]] && echo true || echo false )
+  wandb_mode  : ${RESOLVED_WANDB_MODE}
   ports       : gw=${B300_GW_27B_PORT}/${B300_GW_3_4B_PORT}/${B300_GW_35_4B_PORT} | areal=${B300_AREAL_PORT_RANGE}
   ckpt_root   : ${PPO_RUNS_DIR}
   job_script  : ${JOB_SCRIPT}

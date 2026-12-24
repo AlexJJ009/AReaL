@@ -48,6 +48,8 @@ NUM_GPUS="${NUM_GPUS:-4}"
 NUM_GPUS_EXPLICIT=0
 CARD="${CARD:-h200}"
 BACKEND="${BACKEND:-auto}"
+ALGO_OVERRIDE="${ALGO_OVERRIDE:-}"
+WANDB_MODE_ARG="${WANDB_MODE_ARG:-auto}"
 GPU_IDS="${GPU_IDS:-}"
 PUEUE_GROUP="${PUEUE_GROUP:-}"
 WORKSPACE_ROOT="${AREAL_WORKSPACE_ROOT:-/root/phai-data/lgx}"
@@ -101,8 +103,10 @@ Usage: submit_tau2_train.sh [options] [--dry-run|--submit]
 
 Options:
   --domain retail|mixed            Training task pack: retail (563+69=632) or mixed (Airline+Retail 1982) (default: mixed)
-  --card h200|b300|auto            Target GPU family (default: h200; b300 routes to scripts/b300/submit_b300_train.sh via pueue)
+  --card h200|b300|auto            Target GPU family (default: h200; b300 or auto-detected B300 routes to scripts/b300/submit_b300_train.sh via pueue)
   --backend auto|rjob|pueue        Scheduler backend (default: auto -> pueue for b300, rjob for h200)
+  --algo ppo|grpo|gigpo|vapo       [b300] Explicit algorithm family override (auto-inferred from --arm when omitted)
+  --wandb-mode MODE                [b300] W&B mode: auto|online|offline|disabled (default: auto)
   --gpus 1|2|3|4|6                 Total GPUs (h200: 4|6 default 4; b300: 1|2|3|4 default 2)
   --gpu-ids CSV                    [b300] Physical GPU indices (e.g. 0,1 or 2,3)
   --pueue-group GRP                [b300] pueue queue group (default: auto from --gpu-ids)
@@ -156,6 +160,8 @@ while [[ $# -gt 0 ]]; do
     --domain) DOMAIN="$2"; shift 2 ;;
     --card) CARD="$2"; shift 2 ;;
     --backend) BACKEND="$2"; shift 2 ;;
+    --algo) ALGO_OVERRIDE="$2"; shift 2 ;;
+    --wandb-mode) WANDB_MODE_ARG="$2"; shift 2 ;;
     --gpus) NUM_GPUS="$2"; NUM_GPUS_EXPLICIT=1; shift 2 ;;
     --gpu-ids) GPU_IDS="$2"; shift 2 ;;
     --pueue-group) PUEUE_GROUP="$2"; shift 2 ;;
@@ -194,14 +200,24 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+if [[ "${CARD}" == "auto" ]]; then
+  if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | grep -qE "B300|B200"; then
+    CARD="b300"
+  else
+    CARD="h200"
+  fi
+fi
+
 if [[ "${CARD}" == "b300" || "${BACKEND}" == "pueue" ]]; then
   B300_GPUS="${NUM_GPUS}"
   if [[ "${NUM_GPUS_EXPLICIT}" -eq 0 ]]; then
     B300_GPUS=2
   fi
-  B300_ALGO="ppo"
-  [[ "${ARM_KIND}" == grpo_* ]] && B300_ALGO="grpo"
-  [[ "${ARM_KIND}" == gigpo_* ]] && B300_ALGO="gigpo"
+  B300_ALGO="${ALGO_OVERRIDE:-ppo}"
+  if [[ -z "${ALGO_OVERRIDE}" ]]; then
+    [[ "${ARM_KIND}" == grpo_* ]] && B300_ALGO="grpo"
+    [[ "${ARM_KIND}" == gigpo_* ]] && B300_ALGO="gigpo"
+  fi
   B300_SUB_FLAG="--dry-run"
   [[ "${DO_SUBMIT}" -eq 1 ]] && B300_SUB_FLAG="--submit"
   B300_ARGS=(
@@ -214,6 +230,7 @@ if [[ "${CARD}" == "b300" || "${BACKEND}" == "pueue" ]]; then
     --gpus "${B300_GPUS}"
     --checkpoint-every "${CHECKPOINT_EVERY}"
     --online-eval "${ONLINE_EVAL}"
+    --wandb-mode "${WANDB_MODE_ARG}"
     --workspace-root "${WORKSPACE_ROOT}"
   )
   [[ -n "${GPU_IDS}" ]] && B300_ARGS+=(--gpu-ids "${GPU_IDS}")

@@ -32,6 +32,8 @@ COLBENCH_ACTOR_MODEL="${COLBENCH_ACTOR_MODEL:-qwen3-4b}"
 EXTRA_OVRS=()
 CARD="${CARD:-h200}"
 BACKEND="${BACKEND:-auto}"
+ALGO_OVERRIDE="${ALGO_OVERRIDE:-}"
+WANDB_MODE_ARG="${WANDB_MODE_ARG:-auto}"
 B300_GPUS="${B300_GPUS:-2}"
 GPU_IDS="${GPU_IDS:-}"
 PUEUE_GROUP="${PUEUE_GROUP:-}"
@@ -85,8 +87,10 @@ Options:
   --unseen-pool POOL           Unseen pool for Stage-2 (default: auto -> unseen7 for 1user, unseen4 for 3user)
   --best-metric KEY            Metric for Stage-1 best selection (default: auto -> eval/qwen38-27b/pass_frac for 1user, eval/reward_mean for 3user)
   --node-tag TAG               Optional RJob node positive-tag
-  --card h200|b300|auto        Target GPU family (default: h200; b300 routes to scripts/b300/submit_b300_train.sh via pueue)
+  --card h200|b300|auto        Target GPU family (default: h200; b300 or auto-detected B300 routes to scripts/b300/submit_b300_train.sh via pueue)
   --backend auto|rjob|pueue    Scheduler backend (default: auto -> pueue for b300, rjob for h200)
+  --algo ppo|grpo|gigpo|vapo   [b300] Explicit algorithm family override (auto-inferred from --arm when omitted)
+  --wandb-mode MODE            [b300] W&B mode: auto|online|offline|disabled (default: auto)
   --gpus N                     [b300] GPU count: 1|2|3|4 (default: 2)
   --gpu-ids CSV                [b300] Physical GPU indices (e.g. 0,1 or 2,3)
   --pueue-group GRP            [b300] pueue queue group (default: auto from --gpu-ids)
@@ -127,6 +131,8 @@ while [[ $# -gt 0 ]]; do
     --node-tag) NODE_TAG="$2"; shift 2 ;;
     --card) CARD="$2"; shift 2 ;;
     --backend) BACKEND="$2"; shift 2 ;;
+    --algo) ALGO_OVERRIDE="$2"; shift 2 ;;
+    --wandb-mode) WANDB_MODE_ARG="$2"; shift 2 ;;
     --gpus) B300_GPUS="$2"; shift 2 ;;
     --gpu-ids) GPU_IDS="$2"; shift 2 ;;
     --pueue-group) PUEUE_GROUP="$2"; shift 2 ;;
@@ -151,10 +157,12 @@ elif [[ "${CUSTOM_FLAG_SET}" -eq 1 && "${ARM}" != "custom" ]]; then
 fi
 
 BASE_ARM="${ARM%_nowarm}"
-case "${BASE_ARM}" in
-  all|custom|gigpo_3user_groupmixed|grpo_3user_groupmixed|grpo_3user_promptfixed|grpo_1user_27b|3user_whiten_w20|warmup_blind|uacritic_3arms|uacritic_turn_2arms|uacritic_userwhiten_2arms|1user_whiten|3user_whiten|uacritic_emalen|uacritic_userseq128|uacritic_bal|uacritic_turn_mean|uacritic_turn_sqrt|turn_mean|turn_sqrt|uacritic_userwhiten_bal|uacritic_userwhiten_turn_mean|uacritic_userwhiten_turn_sqrt|userwhiten_bal|userwhiten_turn_mean|userwhiten_turn_sqrt|warmup) ;;
-  *) echo "ERROR: Unsupported --arm '${ARM}'" >&2; exit 2 ;;
-esac
+if [[ "${ALGO_OVERRIDE}" != "vapo" ]]; then
+  case "${BASE_ARM}" in
+    all|custom|gigpo_3user_groupmixed|grpo_3user_groupmixed|grpo_3user_promptfixed|grpo_1user_27b|3user_whiten_w20|warmup_blind|uacritic_3arms|uacritic_turn_2arms|uacritic_userwhiten_2arms|1user_whiten|3user_whiten|uacritic_emalen|uacritic_userseq128|uacritic_bal|uacritic_turn_mean|uacritic_turn_sqrt|turn_mean|turn_sqrt|uacritic_userwhiten_bal|uacritic_userwhiten_turn_mean|uacritic_userwhiten_turn_sqrt|userwhiten_bal|userwhiten_turn_mean|userwhiten_turn_sqrt|warmup) ;;
+    *) echo "ERROR: Unsupported --arm '${ARM}'" >&2; exit 2 ;;
+  esac
+fi
 if [[ "${ARM}" == *_nowarm && ( "${BASE_ARM}" == "1user_whiten" || "${BASE_ARM}" == "3user_whiten" || "${BASE_ARM}" == "3user_whiten_w20" || "${BASE_ARM}" == grpo_* || "${BASE_ARM}" == gigpo_* || "${BASE_ARM}" == "warmup" || "${BASE_ARM}" == "warmup_blind" || "${BASE_ARM}" == "custom" || "${BASE_ARM}" == "all" ) ]]; then
   echo "ERROR: _nowarm suffix is only valid on uacritic_* presets (got '${ARM}')" >&2
   exit 2
@@ -239,10 +247,20 @@ case "${COLBENCH_ACTOR_MODEL}" in
   *) echo "ERROR: --actor-model must be qwen3-4b|qwen3-8b (got '${COLBENCH_ACTOR_MODEL}')" >&2; exit 2 ;;
 esac
 
+if [[ "${CARD}" == "auto" ]]; then
+  if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | grep -qE "B300|B200"; then
+    CARD="b300"
+  else
+    CARD="h200"
+  fi
+fi
+
 if [[ "${CARD}" == "b300" || "${BACKEND}" == "pueue" ]]; then
-  B300_ALGO="ppo"
-  [[ "${BASE_ARM}" == grpo_* ]] && B300_ALGO="grpo"
-  [[ "${BASE_ARM}" == gigpo_* ]] && B300_ALGO="gigpo"
+  B300_ALGO="${ALGO_OVERRIDE:-ppo}"
+  if [[ -z "${ALGO_OVERRIDE}" ]]; then
+    [[ "${BASE_ARM}" == grpo_* ]] && B300_ALGO="grpo"
+    [[ "${BASE_ARM}" == gigpo_* ]] && B300_ALGO="gigpo"
+  fi
   B300_ARGS=(
     --benchmark colbench
     --algo "${B300_ALGO}"
@@ -253,6 +271,7 @@ if [[ "${CARD}" == "b300" || "${BACKEND}" == "pueue" ]]; then
     --checkpoint-every "${CHECKPOINT_EVERY}"
     --train-steps "${TRAIN_STEPS}"
     --online-eval "${ONLINE_EVAL_ENABLED}"
+    --wandb-mode "${WANDB_MODE_ARG}"
     --workspace-root "${WORKSPACE_ROOT}"
   )
   [[ -n "${GPU_IDS}" ]] && B300_ARGS+=(--gpu-ids "${GPU_IDS}")

@@ -392,6 +392,15 @@ run_checks() {
     say FAIL "missing gateway.py or local-user-gateway.key under ${D}"
   fi
 
+  if [[ -s "${D}/home/.netrc" ]] && grep -q "api.wandb.ai" "${D}/home/.netrc" 2>/dev/null; then
+    [[ -e /root/.netrc ]] || ln -sfn "${D}/home/.netrc" /root/.netrc
+    say OK "W&B credentials ready (${D}/home/.netrc -> /root/.netrc)"
+  elif [[ -s /root/.netrc ]] && grep -q "api.wandb.ai" /root/.netrc 2>/dev/null; then
+    say OK "W&B credentials ready (/root/.netrc)"
+  else
+    say WARN "W&B credentials not found in ${D}/home/.netrc (runs will default to WANDB_MODE=offline)"
+  fi
+
   # Note: when gpu-guard is active outside pueue, torch.cuda.is_available() returns False
   # by design until run inside a pueue GPU group; check imports + CUDA build version cleanly.
   if [[ -x "${SGL_STACK}/venv/bin/python" ]] && "${SGL_STACK}/venv/bin/python" -c "import torch, sglang, flashinfer; assert torch.version.cuda; gpus = torch.cuda.device_count() if torch.cuda.is_available() else 'gpu-guard'; print('sglang-b300 OK:', torch.__version__, sglang.__version__, 'gpus=', gpus)" 2>/dev/null; then

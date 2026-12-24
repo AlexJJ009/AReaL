@@ -269,6 +269,7 @@ recover:
   freq_epochs: null
   freq_steps: 5
   freq_secs: null
+  no_save_optim: true
 
 evaluator:
   experiment_name: ${experiment_name}
