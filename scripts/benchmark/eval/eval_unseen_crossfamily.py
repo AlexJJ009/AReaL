@@ -223,11 +223,21 @@ def judge_requires_disable_thinking(
     return True
 
 
+def _resolve_model_dir(local_name: str, hub_dir: Path) -> str:
+    """Prefer $AREAL_MODELS_ROOT/<local_name> (B300/portable), else AiLab HF hub snapshot."""
+    models_root = Path(os.environ.get("AREAL_MODELS_ROOT", str(D / "models")))
+    direct = models_root / local_name
+    if direct.exists():
+        return str(direct)
+    return resolve_hf_snapshot(hub_dir)
+
+
 def get_unseen_user_specs() -> dict[str, dict]:
     """Return canonical serving specs for the 3 unseen cross-family user simulators."""
+    models_root = Path(os.environ.get("AREAL_MODELS_ROOT", str(D / "models")))
     return {
         "ministral-3-3b": {
-            "model_path": str(D / "models/Ministral-3-3B-Instruct-2512"),
+            "model_path": str(models_root / "Ministral-3-3B-Instruct-2512"),
             "served_name": "mistralai/Ministral-3-3B-Instruct-2512",
             "nb_alias": "user_ministral_3_3b",
             "tool_parser": "mistral",
@@ -240,8 +250,8 @@ def get_unseen_user_specs() -> dict[str, dict]:
             "port": 31001,
         },
         "gemma-4-e4b": {
-            "model_path": resolve_hf_snapshot(
-                SHARED_HF_HUB / "models--google--gemma-4-E4B-it"
+            "model_path": _resolve_model_dir(
+                "gemma-4-E4B-it", SHARED_HF_HUB / "models--google--gemma-4-E4B-it"
             ),
             "served_name": "google/gemma-4-E4B-it",
             "nb_alias": "user_gemma_4_e4b",
@@ -255,8 +265,8 @@ def get_unseen_user_specs() -> dict[str, dict]:
             "port": 31002,
         },
         "glm-4.7-flash": {
-            "model_path": resolve_hf_snapshot(
-                SHARED_HF_HUB / "models--zai-org--GLM-4.7-Flash"
+            "model_path": _resolve_model_dir(
+                "GLM-4.7-Flash", SHARED_HF_HUB / "models--zai-org--GLM-4.7-Flash"
             ),
             "served_name": "zai-org/GLM-4.7-Flash",
             "nb_alias": "user_glm_4_7_flash",
@@ -274,11 +284,12 @@ def get_unseen_user_specs() -> dict[str, dict]:
 
 def get_all_candidate_user_specs() -> dict[str, dict]:
     """Return serving specs for the primary 3 unseen users plus extra candidate models."""
+    models_root = Path(os.environ.get("AREAL_MODELS_ROOT", str(D / "models")))
     specs = get_unseen_user_specs()
     specs.update(
         {
             "gemma-4-12b": {
-                "model_path": str(D / "models/gemma-4-12B-it"),
+                "model_path": str(models_root / "gemma-4-12B-it"),
                 "served_name": "google/gemma-4-12B-it",
                 "nb_alias": "user_gemma_4_12b",
                 "tool_parser": "gemma4",
@@ -292,8 +303,8 @@ def get_all_candidate_user_specs() -> dict[str, dict]:
                 "port": 31004,
             },
             "glm-4.6v-flash": {
-                "model_path": resolve_hf_snapshot(
-                    SHARED_HF_HUB / "models--zai-org--GLM-4.6V-Flash"
+                "model_path": _resolve_model_dir(
+                    "GLM-4.6V-Flash", SHARED_HF_HUB / "models--zai-org--GLM-4.6V-Flash"
                 ),
                 "served_name": "zai-org/GLM-4.6V-Flash",
                 "nb_alias": "user_glm_4_6v_flash",
@@ -308,8 +319,8 @@ def get_all_candidate_user_specs() -> dict[str, dict]:
                 "port": 31005,
             },
             "gpt-oss-20b": {
-                "model_path": resolve_hf_snapshot(
-                    SHARED_HF_HUB / "models--openai--gpt-oss-20b"
+                "model_path": _resolve_model_dir(
+                    "gpt-oss-20b", SHARED_HF_HUB / "models--openai--gpt-oss-20b"
                 ),
                 "served_name": "openai/gpt-oss-20b",
                 "nb_alias": "user_gpt_oss_20b",

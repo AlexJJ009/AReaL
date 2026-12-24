@@ -13,11 +13,39 @@
 set -euo pipefail
 export UV_USE_IO_URING=0
 
-STACK="${SGLANG_STACK:-/root/phai-data/zjy/sglang-qwen38}"
-GATEWAY_PY="${SGLANG_GATEWAY_PY:-/root/phai-dev/bin/sglang-serve/gateway.py}"
-API_KEY_FILE="${SGLANG_API_KEY_FILE:-/root/phai-dev/home/.config/phai-keys/sglang-gateway.key}"
-STATE_ROOT="${SGLANG_LOCAL_USERS_STATE_ROOT:-/root/phai-data/lgx/sglang-local-users}"
-FLASHINFER_WORKSPACE_BASE="${FLASHINFER_WORKSPACE_BASE:-/root/phai-data/lgx/sglang-qwen38-serve/workspace}"
+WORKSPACE_ROOT="${AREAL_WORKSPACE_ROOT:-/root/phai-data/lgx}"
+MODELS_ROOT="${AREAL_MODELS_ROOT:-${WORKSPACE_ROOT}/models}"
+if [[ -z "${SGLANG_STACK:-}" ]]; then
+  if [[ -x "${WORKSPACE_ROOT}/sglang-b300/venv/bin/python" ]]; then
+    STACK="${WORKSPACE_ROOT}/sglang-b300"
+  else
+    STACK="/root/phai-data/zjy/sglang-qwen38"
+  fi
+else
+  STACK="${SGLANG_STACK}"
+fi
+if [[ -z "${SGLANG_GATEWAY_PY:-}" ]]; then
+  if [[ -r "${WORKSPACE_ROOT}/bin/gateway.py" ]]; then
+    GATEWAY_PY="${WORKSPACE_ROOT}/bin/gateway.py"
+  elif [[ -r "${WORKSPACE_ROOT}/bin/sglang-local-users-recipe/gateway.py" ]]; then
+    GATEWAY_PY="${WORKSPACE_ROOT}/bin/sglang-local-users-recipe/gateway.py"
+  else
+    GATEWAY_PY="/root/phai-dev/bin/sglang-serve/gateway.py"
+  fi
+else
+  GATEWAY_PY="${SGLANG_GATEWAY_PY}"
+fi
+if [[ -z "${SGLANG_API_KEY_FILE:-}" ]]; then
+  if [[ -s "${WORKSPACE_ROOT}/home/.config/local-user-gateway.key" ]]; then
+    API_KEY_FILE="${WORKSPACE_ROOT}/home/.config/local-user-gateway.key"
+  else
+    API_KEY_FILE="/root/phai-dev/home/.config/phai-keys/sglang-gateway.key"
+  fi
+else
+  API_KEY_FILE="${SGLANG_API_KEY_FILE}"
+fi
+STATE_ROOT="${SGLANG_LOCAL_USERS_STATE_ROOT:-${WORKSPACE_ROOT}/sglang-local-users}"
+FLASHINFER_WORKSPACE_BASE="${FLASHINFER_WORKSPACE_BASE:-${WORKSPACE_ROOT}/sglang-qwen38-serve/workspace}"
 DRIVER_LIB_DIR="${DRIVER_LIB_DIR:-/usr/lib/x86_64-linux-gnu}"
 NVIDIA_DEV_GLOB="${NVIDIA_DEV_GLOB:-/dev/nvidia[0-9]*}"
 NVIDIA_SMI_BIN="${NVIDIA_SMI_BIN:-/usr/bin/nvidia-smi}"
@@ -54,7 +82,15 @@ load_profile() {
       GPU="${QWEN38_27B_GPU:-0}"
       SGLANG_PORT="${QWEN38_27B_SGLANG_PORT:-30000}"
       GATEWAY_PORT="${QWEN38_27B_GATEWAY_PORT:-23000}"
-      MODEL_PATH="${QWEN38_27B_MODEL_PATH:-/root/phai-data/yzc/models/Qwen3.8-27B}"
+      if [[ -n "${QWEN38_27B_MODEL_PATH:-}" ]]; then
+        MODEL_PATH="${QWEN38_27B_MODEL_PATH}"
+      elif [[ -d "${MODELS_ROOT}/Qwen3.8-27B" ]]; then
+        MODEL_PATH="${MODELS_ROOT}/Qwen3.8-27B"
+      elif [[ -d "/root/phai-data/shared/models/Qwen3.8-27B" ]]; then
+        MODEL_PATH="/root/phai-data/shared/models/Qwen3.8-27B"
+      else
+        MODEL_PATH="/root/phai-data/yzc/models/Qwen3.8-27B"
+      fi
       SERVED_MODEL_NAME="Qwen/Qwen3.8-27B-FP8"
       CONTEXT_LENGTH="${QWEN38_27B_CONTEXT_LENGTH:-262144}"
       EXPECT_REASONING=1
@@ -77,7 +113,7 @@ load_profile() {
       GPU="${QWEN3_4B_GPU:-1}"
       SGLANG_PORT="${QWEN3_4B_SGLANG_PORT:-30001}"
       GATEWAY_PORT="${QWEN3_4B_GATEWAY_PORT:-23001}"
-      MODEL_PATH="/root/phai-data/lgx/models/Qwen3-4B-Instruct-2507"
+      MODEL_PATH="${QWEN3_4B_MODEL_PATH:-${MODELS_ROOT}/Qwen3-4B-Instruct-2507}"
       SERVED_MODEL_NAME="Qwen/Qwen3-4B-Instruct-2507"
       CONTEXT_LENGTH="${QWEN3_4B_CONTEXT_LENGTH:-65536}"
       EXPECT_REASONING=0
@@ -96,7 +132,7 @@ load_profile() {
       GPU="${QWEN35_4B_GPU:-1}"
       SGLANG_PORT="${QWEN35_4B_SGLANG_PORT:-30002}"
       GATEWAY_PORT="${QWEN35_4B_GATEWAY_PORT:-23002}"
-      MODEL_PATH="/root/phai-data/lgx/models/Qwen3.5-4B"
+      MODEL_PATH="${QWEN35_4B_MODEL_PATH:-${MODELS_ROOT}/Qwen3.5-4B}"
       SERVED_MODEL_NAME="Qwen/Qwen3.5-4B"
       CONTEXT_LENGTH="${QWEN35_4B_CONTEXT_LENGTH:-65536}"
       EXPECT_REASONING=1
@@ -206,7 +242,11 @@ start_one() {
       unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
       export LD_LIBRARY_PATH="$DRIVER_LIB_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
       export LIBRARY_PATH="$RUN_DIR/cuda-lib:$DRIVER_LIB_DIR:$STACK/venv/lib/python3.12/site-packages/nvidia/cu13/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
-      export CUDA_HOME="$STACK/toolchain-nvcc130/nvidia/cu13"
+      if [[ -d "$STACK/toolchain-nvcc130/nvidia/cu13" ]]; then
+        export CUDA_HOME="$STACK/toolchain-nvcc130/nvidia/cu13"
+      else
+        export CUDA_HOME="$STACK/venv/lib/python3.12/site-packages/nvidia/cu13"
+      fi
       export PATH="$STACK/venv/bin:$CUDA_HOME/bin:$PATH"
       export NVCC_PREPEND_FLAGS="-Xcompiler -idirafter,$cu13_include/cccl -Xcompiler -idirafter,$cu13_include${NVCC_PREPEND_FLAGS:+ $NVCC_PREPEND_FLAGS}"
       export FLASHINFER_CUBIN_DIR="$STACK/flashinfer-cubins"

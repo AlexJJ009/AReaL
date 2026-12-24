@@ -45,6 +45,13 @@ DOMAIN="${DOMAIN:-mixed}"
 ARM_KIND="${ARM_KIND:-uacritic_emalen}"
 ARM_NAME="${ARM_NAME:-}"
 NUM_GPUS="${NUM_GPUS:-4}"
+NUM_GPUS_EXPLICIT=0
+CARD="${CARD:-h200}"
+BACKEND="${BACKEND:-auto}"
+GPU_IDS="${GPU_IDS:-}"
+PUEUE_GROUP="${PUEUE_GROUP:-}"
+WORKSPACE_ROOT="${AREAL_WORKSPACE_ROOT:-/root/phai-data/lgx}"
+PPO_RUNS_ROOT_OVERRIDE="${PPO_RUNS_ROOT:-}"
 ACTOR_MODEL="${ACTOR_MODEL:-qwen3-4b}"
 NODE_TAG="${NODE_TAG:-}"
 PRIORITY="${PRIORITY:-2}"
@@ -94,7 +101,13 @@ Usage: submit_tau2_train.sh [options] [--dry-run|--submit]
 
 Options:
   --domain retail|mixed            Training task pack: retail (563+69=632) or mixed (Airline+Retail 1982) (default: mixed)
-  --gpus 4|6                       Total GPUs for training + post-train Seen-3/Unseen-4 eval (default: 4)
+  --card h200|b300|auto            Target GPU family (default: h200; b300 routes to scripts/b300/submit_b300_train.sh via pueue)
+  --backend auto|rjob|pueue        Scheduler backend (default: auto -> pueue for b300, rjob for h200)
+  --gpus 1|2|3|4|6                 Total GPUs (h200: 4|6 default 4; b300: 1|2|3|4 default 2)
+  --gpu-ids CSV                    [b300] Physical GPU indices (e.g. 0,1 or 2,3)
+  --pueue-group GRP                [b300] pueue queue group (default: auto from --gpu-ids)
+  --workspace-root DIR             [b300] Parent workspace dir (default: /root/phai-data/lgx)
+  --ppo-runs-root DIR              [b300] Checkpoint parent dir (default: <workspace-root>/ppo-runs)
   --actor-model qwen3-4b|qwen3-8b  Base policy/critic model family (default: qwen3-4b)
   --arm PRESET                     uacritic_emalen[_nowarm] | uacritic_userseq128[_nowarm] | uacritic_bal[_nowarm] |
                                    uacritic_turn_mean[_nowarm] | uacritic_turn_sqrt[_nowarm] |
@@ -141,7 +154,13 @@ while [[ $# -gt 0 ]]; do
     --submit) DO_SUBMIT=1; shift ;;
     --dry-run) DO_SUBMIT=0; shift ;;
     --domain) DOMAIN="$2"; shift 2 ;;
-    --gpus) NUM_GPUS="$2"; shift 2 ;;
+    --card) CARD="$2"; shift 2 ;;
+    --backend) BACKEND="$2"; shift 2 ;;
+    --gpus) NUM_GPUS="$2"; NUM_GPUS_EXPLICIT=1; shift 2 ;;
+    --gpu-ids) GPU_IDS="$2"; shift 2 ;;
+    --pueue-group) PUEUE_GROUP="$2"; shift 2 ;;
+    --workspace-root) WORKSPACE_ROOT="$2"; shift 2 ;;
+    --ppo-runs-root) PPO_RUNS_ROOT_OVERRIDE="$2"; shift 2 ;;
     --actor-model) ACTOR_MODEL="$2"; shift 2 ;;
     --arm) ARM_KIND="$2"; shift 2 ;;
     --arm-name) ARM_NAME="$2"; shift 2 ;;
@@ -174,6 +193,38 @@ while [[ $# -gt 0 ]]; do
     *) echo "ERROR: Unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
+
+if [[ "${CARD}" == "b300" || "${BACKEND}" == "pueue" ]]; then
+  B300_GPUS="${NUM_GPUS}"
+  if [[ "${NUM_GPUS_EXPLICIT}" -eq 0 ]]; then
+    B300_GPUS=2
+  fi
+  B300_ALGO="ppo"
+  [[ "${ARM_KIND}" == grpo_* ]] && B300_ALGO="grpo"
+  [[ "${ARM_KIND}" == gigpo_* ]] && B300_ALGO="gigpo"
+  B300_SUB_FLAG="--dry-run"
+  [[ "${DO_SUBMIT}" -eq 1 ]] && B300_SUB_FLAG="--submit"
+  B300_ARGS=(
+    --benchmark tau2
+    --domain "${DOMAIN}"
+    --algo "${B300_ALGO}"
+    --arm "${ARM_KIND}"
+    --actor-model "${ACTOR_MODEL}"
+    --card "${CARD}"
+    --gpus "${B300_GPUS}"
+    --checkpoint-every "${CHECKPOINT_EVERY}"
+    --online-eval "${ONLINE_EVAL}"
+    --workspace-root "${WORKSPACE_ROOT}"
+  )
+  [[ -n "${GPU_IDS}" ]] && B300_ARGS+=(--gpu-ids "${GPU_IDS}")
+  [[ -n "${PUEUE_GROUP}" ]] && B300_ARGS+=(--pueue-group "${PUEUE_GROUP}")
+  [[ -n "${JOB_NAME}" ]] && B300_ARGS+=(--label "${JOB_NAME}")
+  [[ -n "${PPO_RUNS_ROOT_OVERRIDE}" ]] && B300_ARGS+=(--ppo-runs-root "${PPO_RUNS_ROOT_OVERRIDE}")
+  for ovr in "${EXTRA_OVRS[@]}"; do
+    B300_ARGS+=(--ovr "${ovr}")
+  done
+  exec bash "${REPO_ROOT}/scripts/b300/submit_b300_train.sh" "${B300_ARGS[@]}" "${B300_SUB_FLAG}"
+fi
 
 case "${NUM_GPUS}" in
   4)

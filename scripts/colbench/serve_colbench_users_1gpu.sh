@@ -22,9 +22,18 @@ if [[ ! -x "${BASE_SCRIPT}" && -x "/root/phai-data/lgx/bin/serve-local-users.sh"
   BASE_SCRIPT="/root/phai-data/lgx/bin/serve-local-users.sh"
 fi
 
-STACK="${SGLANG_STACK:-/root/phai-data/zjy/sglang-qwen38}"
-STATE_ROOT="${SGLANG_LOCAL_USERS_STATE_ROOT:-/root/phai-data/lgx/sglang-local-users}"
-FLASHINFER_WORKSPACE_BASE="${FLASHINFER_WORKSPACE_BASE:-/root/phai-data/lgx/sglang-qwen38-serve/workspace}"
+WORKSPACE_ROOT="${AREAL_WORKSPACE_ROOT:-/root/phai-data/lgx}"
+if [[ -z "${SGLANG_STACK:-}" ]]; then
+  if [[ -x "${WORKSPACE_ROOT}/sglang-b300/venv/bin/python" ]]; then
+    STACK="${WORKSPACE_ROOT}/sglang-b300"
+  else
+    STACK="/root/phai-data/zjy/sglang-qwen38"
+  fi
+else
+  STACK="${SGLANG_STACK}"
+fi
+STATE_ROOT="${SGLANG_LOCAL_USERS_STATE_ROOT:-${WORKSPACE_ROOT}/sglang-local-users}"
+FLASHINFER_WORKSPACE_BASE="${FLASHINFER_WORKSPACE_BASE:-${WORKSPACE_ROOT}/sglang-qwen38-serve/workspace}"
 DRIVER_LIB_DIR="${DRIVER_LIB_DIR:-/usr/lib/x86_64-linux-gnu}"
 STARTUP_TIMEOUT_SECS="${STARTUP_TIMEOUT_SECS:-420}"
 
@@ -34,7 +43,7 @@ USER_MAX_RUNNING="${COLBENCH_USER_MAX_RUNNING:-64}"
 
 WITH_ASYNC_EVAL="${COLBENCH_WITH_ASYNC_EVAL:-1}"
 EVAL_POLICY_PORT="${COLBENCH_EVAL_POLICY_PORT:-30090}"
-EVAL_POLICY_MODEL_PATH="${COLBENCH_EVAL_POLICY_MODEL_PATH:-/root/phai-data/lgx/models/Qwen3-4B-Instruct-2507}"
+EVAL_POLICY_MODEL_PATH="${COLBENCH_EVAL_POLICY_MODEL_PATH:-${WORKSPACE_ROOT}/models/Qwen3-4B-Instruct-2507}"
 EVAL_POLICY_SERVED_NAME="${COLBENCH_EVAL_POLICY_SERVED_NAME:-colbench-eval-policy}"
 EVAL_POLICY_MEM_FRACTION="${COLBENCH_EVAL_POLICY_MEM_FRACTION:-0.32}"
 EVAL_POLICY_MAX_RUNNING="${COLBENCH_EVAL_POLICY_MAX_RUNNING:-64}"
@@ -88,7 +97,11 @@ start_eval_policy() {
       unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
       export LD_LIBRARY_PATH="${DRIVER_LIB_DIR}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
       export LIBRARY_PATH="${EVAL_RUN_DIR}/cuda-lib:${DRIVER_LIB_DIR}:${STACK}/venv/lib/python3.12/site-packages/nvidia/cu13/lib${LIBRARY_PATH:+:${LIBRARY_PATH}}"
-      export CUDA_HOME="${STACK}/toolchain-nvcc130/nvidia/cu13"
+      if [[ -d "${STACK}/toolchain-nvcc130/nvidia/cu13" ]]; then
+        export CUDA_HOME="${STACK}/toolchain-nvcc130/nvidia/cu13"
+      else
+        export CUDA_HOME="${STACK}/venv/lib/python3.12/site-packages/nvidia/cu13"
+      fi
       export PATH="${STACK}/venv/bin:${CUDA_HOME}/bin:${PATH}"
       export NVCC_PREPEND_FLAGS="-Xcompiler -idirafter,${cu13_include}/cccl -Xcompiler -idirafter,${cu13_include}${NVCC_PREPEND_FLAGS:+ ${NVCC_PREPEND_FLAGS}}"
       export FLASHINFER_CUBIN_DIR="${STACK}/flashinfer-cubins"

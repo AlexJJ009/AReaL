@@ -47,11 +47,12 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-D = Path("/root/phai-data/lgx")
+D = Path(os.environ.get("AREAL_WORKSPACE_ROOT", "/root/phai-data/lgx"))
 REPO = D / "Areal"
 PYTHON = str(REPO / ".venv/bin/python")
-PREV_TAU2_ROOT = D / "eval-runs/20261129-a1-a2-baseline-3user-matrix"
-OUT_ROOT = D / "eval-runs/20261129-unified-tau2-noisebench"
+EVAL_RUNS_ROOT = Path(os.environ.get("EVAL_RUNS_ROOT", str(D / "eval-runs")))
+PREV_TAU2_ROOT = EVAL_RUNS_ROOT / "20261129-a1-a2-baseline-3user-matrix"
+OUT_ROOT = EVAL_RUNS_ROOT / "20261129-unified-tau2-noisebench"
 TAU2_OUT = OUT_ROOT / "tau2"
 NB_OUT = OUT_ROOT / "noisebench-ms200"
 SUMMARY_PATH = OUT_ROOT / "SUMMARY-ms200.md"
@@ -91,11 +92,18 @@ NB_TAU2_BIN = str(NB_ROOT / ".venv/bin/tau2")
 NB_DATA_DIR = str(NB_ROOT / "data")
 
 BASE_MODEL_SPEC = "Qwen/Qwen3-4B-Instruct-2507@cdbee75f17c01a7cc42f958dc650907174af0554"
+_MODELS_DIR = Path(os.environ.get("AREAL_MODELS_ROOT", str(D / "models")))
+_DIRECT_4B_DIR = _MODELS_DIR / "Qwen3-4B-Instruct-2507"
 BASE_MODEL_SNAPSHOT = str(
-    D
-    / "_artifacts/sao/env/hf/hub/models--Qwen--Qwen3-4B-Instruct-2507/snapshots/cdbee75f17c01a7cc42f958dc650907174af0554"
+    _DIRECT_4B_DIR
+    if _DIRECT_4B_DIR.exists()
+    else (
+        D
+        / "_artifacts/sao/env/hf/hub/models--Qwen--Qwen3-4B-Instruct-2507/snapshots/cdbee75f17c01a7cc42f958dc650907174af0554"
+    )
 )
 QWEN3_8B_MODEL_SPEC = "Qwen/Qwen3-8B@b968826d9c46dd6066d109eabc6255188de91218"
+_DIRECT_8B_DIR = _MODELS_DIR / "Qwen3-8B"
 _SHARED_QWEN3_8B_SNAPSHOT = Path(
     "/mnt/shared-storage-gpfs2/gpfs2-shared-public/huggingface/hub/models--Qwen--Qwen3-8B/snapshots/b968826d9c46dd6066d109eabc6255188de91218"
 )
@@ -104,9 +112,13 @@ _LOCAL_QWEN3_8B_SNAPSHOT = (
     / "_artifacts/sao/env/hf/hub/models--Qwen--Qwen3-8B/snapshots/b968826d9c46dd6066d109eabc6255188de91218"
 )
 QWEN3_8B_MODEL_SNAPSHOT = str(
-    _SHARED_QWEN3_8B_SNAPSHOT
-    if _SHARED_QWEN3_8B_SNAPSHOT.exists()
-    else _LOCAL_QWEN3_8B_SNAPSHOT
+    _DIRECT_8B_DIR
+    if _DIRECT_8B_DIR.exists()
+    else (
+        _SHARED_QWEN3_8B_SNAPSHOT
+        if _SHARED_QWEN3_8B_SNAPSHOT.exists()
+        else _LOCAL_QWEN3_8B_SNAPSHOT
+    )
 )
 
 # Permanent local user-simulator gateway endpoints on GPU 0 & GPU 1
@@ -123,13 +135,26 @@ LOCAL_35_4B_MODEL_PATH = os.environ.get(
     "LOCAL_35_4B_MODEL_PATH", str(D / "models/Qwen3.5-4B")
 )
 
-# Qwen3.8-27B serving stack (mirrors /root/phai-dev/bin/sglang-serve/serve.env & launch.sh)
-QWEN38_STACK = Path("/root/phai-data/zjy/sglang-qwen38")
+# Qwen3.8-27B serving stack: prefer $D/sglang-b300 when present (B300), else AiLab zjy stack
+_B300_STACK = D / "sglang-b300"
+QWEN38_STACK = Path(
+    os.environ.get(
+        "SGLANG_STACK",
+        str(
+            _B300_STACK
+            if (_B300_STACK / "venv/bin/python").exists()
+            else Path("/root/phai-data/zjy/sglang-qwen38")
+        ),
+    )
+)
 QWEN38_STATE_ROOT = D / "sglang-qwen38-serve"
 QWEN38_PYTHON = str(QWEN38_STACK / "venv/bin/python")
-QWEN38_MODEL_PATH = os.environ.get(
-    "QWEN38_MODEL_PATH", "/root/phai-data/yzc/models/Qwen3.8-27B"
+_DEFAULT_27B = (
+    _MODELS_DIR / "Qwen3.8-27B"
+    if (_MODELS_DIR / "Qwen3.8-27B").exists()
+    else Path("/root/phai-data/yzc/models/Qwen3.8-27B")
 )
+QWEN38_MODEL_PATH = os.environ.get("QWEN38_MODEL_PATH", str(_DEFAULT_27B))
 DRIVER_LIB_DIR = "/usr/lib/x86_64-linux-gnu"
 
 # V2 8-GPU Phase B layout:

@@ -30,6 +30,13 @@ WARMUP_KIND="${WARMUP_KIND:-auto}"
 COLBENCH_ARM_NAME="${COLBENCH_ARM_NAME:-}"
 COLBENCH_ACTOR_MODEL="${COLBENCH_ACTOR_MODEL:-qwen3-4b}"
 EXTRA_OVRS=()
+CARD="${CARD:-h200}"
+BACKEND="${BACKEND:-auto}"
+B300_GPUS="${B300_GPUS:-2}"
+GPU_IDS="${GPU_IDS:-}"
+PUEUE_GROUP="${PUEUE_GROUP:-}"
+WORKSPACE_ROOT="${AREAL_WORKSPACE_ROOT:-/root/phai-data/lgx}"
+PPO_RUNS_ROOT_OVERRIDE="${PPO_RUNS_ROOT:-}"
 NODE_TAG="${NODE_TAG:-}"
 PRIORITY="${PRIORITY:-2}"
 JOB_NAME="${JOB_NAME:-}"
@@ -78,6 +85,13 @@ Options:
   --unseen-pool POOL           Unseen pool for Stage-2 (default: auto -> unseen7 for 1user, unseen4 for 3user)
   --best-metric KEY            Metric for Stage-1 best selection (default: auto -> eval/qwen38-27b/pass_frac for 1user, eval/reward_mean for 3user)
   --node-tag TAG               Optional RJob node positive-tag
+  --card h200|b300|auto        Target GPU family (default: h200; b300 routes to scripts/b300/submit_b300_train.sh via pueue)
+  --backend auto|rjob|pueue    Scheduler backend (default: auto -> pueue for b300, rjob for h200)
+  --gpus N                     [b300] GPU count: 1|2|3|4 (default: 2)
+  --gpu-ids CSV                [b300] Physical GPU indices (e.g. 0,1 or 2,3)
+  --pueue-group GRP            [b300] pueue queue group (default: auto from --gpu-ids)
+  --workspace-root DIR         [b300] Parent workspace dir (default: /root/phai-data/lgx)
+  --ppo-runs-root DIR          [b300] Checkpoint parent dir (default: <workspace-root>/ppo-runs)
   --priority N                 RJob priority (default: 2)
   --job-name NAME              Optional RJob name override
   --privileged 0|1|auto        Container privilege mode (default: 0; Volcano GPU isolation)
@@ -111,6 +125,13 @@ while [[ $# -gt 0 ]]; do
     --unseen-pool) POST_TRAIN_UNSEEN_POOL="$2"; shift 2 ;;
     --best-metric) EVAL_BEST_METRIC="$2"; shift 2 ;;
     --node-tag) NODE_TAG="$2"; shift 2 ;;
+    --card) CARD="$2"; shift 2 ;;
+    --backend) BACKEND="$2"; shift 2 ;;
+    --gpus) B300_GPUS="$2"; shift 2 ;;
+    --gpu-ids) GPU_IDS="$2"; shift 2 ;;
+    --pueue-group) PUEUE_GROUP="$2"; shift 2 ;;
+    --workspace-root) WORKSPACE_ROOT="$2"; shift 2 ;;
+    --ppo-runs-root) PPO_RUNS_ROOT_OVERRIDE="$2"; shift 2 ;;
     --priority) PRIORITY="$2"; shift 2 ;;
     --job-name) JOB_NAME="$2"; shift 2 ;;
     --privileged) PRIVILEGED="$2"; shift 2 ;;
@@ -217,6 +238,32 @@ case "${COLBENCH_ACTOR_MODEL}" in
   qwen3-8b|8b) COLBENCH_ACTOR_MODEL="qwen3-8b" ;;
   *) echo "ERROR: --actor-model must be qwen3-4b|qwen3-8b (got '${COLBENCH_ACTOR_MODEL}')" >&2; exit 2 ;;
 esac
+
+if [[ "${CARD}" == "b300" || "${BACKEND}" == "pueue" ]]; then
+  B300_ALGO="ppo"
+  [[ "${BASE_ARM}" == grpo_* ]] && B300_ALGO="grpo"
+  [[ "${BASE_ARM}" == gigpo_* ]] && B300_ALGO="gigpo"
+  B300_ARGS=(
+    --benchmark colbench
+    --algo "${B300_ALGO}"
+    --arm "${ARM}"
+    --actor-model "${COLBENCH_ACTOR_MODEL}"
+    --card "${CARD}"
+    --gpus "${B300_GPUS}"
+    --checkpoint-every "${CHECKPOINT_EVERY}"
+    --train-steps "${TRAIN_STEPS}"
+    --online-eval "${ONLINE_EVAL_ENABLED}"
+    --workspace-root "${WORKSPACE_ROOT}"
+  )
+  [[ -n "${GPU_IDS}" ]] && B300_ARGS+=(--gpu-ids "${GPU_IDS}")
+  [[ -n "${PUEUE_GROUP}" ]] && B300_ARGS+=(--pueue-group "${PUEUE_GROUP}")
+  [[ -n "${JOB_NAME}" ]] && B300_ARGS+=(--label "${JOB_NAME}")
+  [[ -n "${PPO_RUNS_ROOT_OVERRIDE}" ]] && B300_ARGS+=(--ppo-runs-root "${PPO_RUNS_ROOT_OVERRIDE}")
+  for ovr in "${EXTRA_OVRS[@]}"; do
+    B300_ARGS+=(--ovr "${ovr}")
+  done
+  exec bash "${REPO_ROOT}/scripts/b300/submit_b300_train.sh" "${B300_ARGS[@]}" "${SUB_FLAG}"
+fi
 
 echo "[PLAN] colbench train: arm=${ARM} model=${COLBENCH_ACTOR_MODEL} (users=${EFF_USERS} cmem=${COLBENCH_CRITIC_MEM} adv=${COLBENCH_ADV_NORM} agg=${COLBENCH_LOSS_AGG} warmup=${WARMUP_KIND} fmt_gate=${REQUIRE_ANSWER_FORMAT} name=${COLBENCH_ARM_NAME:-<auto>}) epochs=${TRAIN_EPOCHS} steps=${TRAIN_STEPS} ckpt_every=${CHECKPOINT_EVERY} online_eval=${ONLINE_EVAL_ENABLED} post_eval_prune=${POST_TRAIN_EVAL_PRUNE} best_metric=${EVAL_BEST_METRIC} unseen_eval=${POST_TRAIN_UNSEEN_EVAL} (${POST_TRAIN_UNSEEN_POOL}) priority=${PRIORITY} node_tag=${NODE_TAG:-<any>}"
 if [[ "${DO_SUBMIT}" -eq 0 ]] && ! command -v rjob >/dev/null 2>&1; then
