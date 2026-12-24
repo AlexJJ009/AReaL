@@ -86,8 +86,10 @@ def areal_launch_server(server_args) -> None:
         # ---- END AREAL ----
 
         # ---- BEGIN AREAL ----
-        rpc_proxy = RpcProxy(port_args, result_ipc)
-        register_awex_endpoints(app, rpc_proxy)
+        rpc_proxy = None
+        if hasattr(port_args, "rpc_ipc_name"):
+            rpc_proxy = RpcProxy(port_args, result_ipc)
+            register_awex_endpoints(app, rpc_proxy)
         # ---- END AREAL ----
 
         setup_kwargs: dict = {"execute_warmup_func": _execute_server_warmup}
@@ -108,7 +110,8 @@ def areal_launch_server(server_args) -> None:
             )
         finally:
             # ---- BEGIN AREAL ----
-            rpc_proxy.close()
+            if rpc_proxy is not None:
+                rpc_proxy.close()
             # ---- END AREAL ----
     finally:
         if reserved_socket is not None:
