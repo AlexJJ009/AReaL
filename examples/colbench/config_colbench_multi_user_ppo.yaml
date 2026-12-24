@@ -48,7 +48,7 @@ econfig:
   user_pool:
     - name: qwen3-4b
       user_llm: openai/Qwen/Qwen3-4B-Instruct-2507
-      user_llm_base_url: http://127.0.0.1:23001/v1
+      user_llm_base_url: ${oc.env:COLBENCH_USER_3_4B_URL,http://127.0.0.1:23001/v1}
       user_llm_api_key_env: ${oc.env:COLBENCH_USER_KEY_NAME,TAU2_LOCAL_USER_API_KEY}
       user_llm_args:
         temperature: 0.0
@@ -56,7 +56,7 @@ econfig:
         max_tokens: 256
     - name: qwen35-4b
       user_llm: openai/Qwen/Qwen3.5-4B
-      user_llm_base_url: http://127.0.0.1:23002/v1
+      user_llm_base_url: ${oc.env:COLBENCH_USER_35_4B_URL,http://127.0.0.1:23002/v1}
       user_llm_api_key_env: ${oc.env:COLBENCH_USER_KEY_NAME,TAU2_LOCAL_USER_API_KEY}
       user_llm_args:
         temperature: 0.0
@@ -67,7 +67,7 @@ econfig:
             enable_thinking: false
     - name: qwen38-27b
       user_llm: openai/Qwen/Qwen3.8-27B-FP8
-      user_llm_base_url: http://127.0.0.1:23000/v1
+      user_llm_base_url: ${oc.env:COLBENCH_USER_27B_URL,http://127.0.0.1:23000/v1}
       user_llm_api_key_env: ${oc.env:COLBENCH_USER_KEY_NAME,TAU2_LOCAL_USER_API_KEY}
       user_llm_args:
         temperature: 0.0

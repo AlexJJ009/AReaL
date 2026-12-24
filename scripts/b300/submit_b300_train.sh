@@ -170,30 +170,42 @@ USER_GPU="${GPU_ARR[0]}"
 case "${NUM_GPUS}" in
   1)
     TRAIN_GPUS="${GPU_ARR[0]}"
+    NUM_TRAIN_GPUS=1
     ALLOC_MODE="sglang:d1p1t1+fsdp:d1p1t1"
+    ACTOR_BACKEND="fsdp:d1p1t1"
     POLICY_SGLANG_MEM="0.28"
+    SGLANG_MAX_RUNNING=128
     U27B_MEM="0.22"; U4B_MEM="0.07"; U35_MEM="0.07"
     USER_MAX_RUN=64
     ;;
   2)
     # 2x B300 sweet spot: GPU 0 hosts 3 Seen users (46%) + Policy SGLang (36%); GPU 1 hosts dedicated FSDP (d1p1t1)
     TRAIN_GPUS="${GPU_ARR[0]},${GPU_ARR[1]}"
+    NUM_TRAIN_GPUS=2
     ALLOC_MODE="sglang:d1p1t1+fsdp:d1p1t1"
+    ACTOR_BACKEND="fsdp:d1p1t1"
     POLICY_SGLANG_MEM="0.36"
+    SGLANG_MAX_RUNNING=192
     U27B_MEM="0.28"; U4B_MEM="0.09"; U35_MEM="0.09"
     USER_MAX_RUN=128
     ;;
   3)
     TRAIN_GPUS="${GPU_ARR[1]},${GPU_ARR[2]}"
+    NUM_TRAIN_GPUS=2
     ALLOC_MODE="sglang:d1p1t1+fsdp:d1p1t1"
+    ACTOR_BACKEND="fsdp:d1p1t1"
     POLICY_SGLANG_MEM="0.82"
+    SGLANG_MAX_RUNNING=256
     U27B_MEM="0.42"; U4B_MEM="0.16"; U35_MEM="0.16"
     USER_MAX_RUN=128
     ;;
   4)
     TRAIN_GPUS="${GPU_ARR[1]},${GPU_ARR[2]},${GPU_ARR[3]}"
+    NUM_TRAIN_GPUS=3
     ALLOC_MODE="sglang:d1p1t1+fsdp:d2p1t1"
+    ACTOR_BACKEND="fsdp:d2p1t1"
     POLICY_SGLANG_MEM="0.85"
+    SGLANG_MAX_RUNNING=256
     U27B_MEM="0.42"; U4B_MEM="0.16"; U35_MEM="0.16"
     USER_MAX_RUN=128
     ;;
@@ -209,9 +221,14 @@ mkdir -p "${JOB_DIR}"
 JOB_SCRIPT="${JOB_DIR}/${JOB_LABEL}-$(date -u +%Y%m%dT%H%M%SZ).sh"
 
 # Compose extra Hydra overrides for B300 allocation + throughput optimization
+B300_ATTN_IMPL="${B300_ATTN_IMPL:-sdpa}"
 B300_OVRS=(
   "allocation_mode=${ALLOC_MODE}"
+  "cluster.n_gpus_per_node=${NUM_TRAIN_GPUS}"
+  "actor.backend=${ACTOR_BACKEND}"
+  "actor.attn_impl=${B300_ATTN_IMPL}"
   "sglang.mem_fraction_static=${POLICY_SGLANG_MEM}"
+  "sglang.max_running_requests=${SGLANG_MAX_RUNNING}"
   "actor.mb_spec.max_tokens_per_mb=${B300_MB_TOKENS}"
 )
 if [[ "${ALGO}" != "grpo" && "${ALGO}" != "gigpo" && "${ARM}" != grpo_* && "${ARM}" != gigpo_* ]]; then
@@ -302,6 +319,16 @@ export QWEN35_4B_SGLANG_PORT=${B300_SGL_35_4B_PORT@Q}
 export QWEN38_27B_GATEWAY_PORT=${B300_GW_27B_PORT@Q}
 export QWEN3_4B_GATEWAY_PORT=${B300_GW_3_4B_PORT@Q}
 export QWEN35_4B_GATEWAY_PORT=${B300_GW_35_4B_PORT@Q}
+export COLBENCH_USER_27B_URL="http://127.0.0.1:${B300_GW_27B_PORT}/v1"
+export COLBENCH_USER_3_4B_URL="http://127.0.0.1:${B300_GW_3_4B_PORT}/v1"
+export COLBENCH_USER_35_4B_URL="http://127.0.0.1:${B300_GW_35_4B_PORT}/v1"
+export COLBENCH_USER_LLM_BASE_URL="http://127.0.0.1:${B300_GW_27B_PORT}/v1"
+export COLBENCH_EVAL_USER_BASE_URL="http://127.0.0.1:${B300_GW_27B_PORT}/v1"
+export TAU2_USER_27B_URL="http://127.0.0.1:${B300_GW_27B_PORT}/v1"
+export TAU2_USER_3_4B_URL="http://127.0.0.1:${B300_GW_3_4B_PORT}/v1"
+export TAU2_USER_35_4B_URL="http://127.0.0.1:${B300_GW_35_4B_PORT}/v1"
+export TAU2_EVAL_USER_BASE_URL="http://127.0.0.1:${B300_GW_27B_PORT}/v1"
+export TAU2_NL_JUDGE_BASE_URL="http://127.0.0.1:${B300_GW_27B_PORT}/v1"
 export COLBENCH_WITH_ASYNC_EVAL=0
 if [[ -r "\${TAU2_USER_ENV_FILE}" ]]; then
   source "\${TAU2_USER_ENV_FILE}"
