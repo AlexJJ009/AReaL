@@ -122,17 +122,40 @@ def init_custom_process_group(
         # different systems (e.g. RPC) in case the store is multi-tenant.
         store = PrefixStore(group_name, store)
 
-    pg, _ = _new_process_group_helper(
-        world_size,
-        rank,
-        [],
-        backend,
-        store,
-        group_name=group_name,
-        backend_options=backend_options,
-        timeout=timeout,
-        group_desc=group_name,
+    # PyTorch >=2.10 splits new groups from default_pg when default_pg has a
+    # bound_device_id, which cannot reach ranks from another launch (e.g. SGLang
+    # weight-update group) and returns NON_GROUP_MEMBER for empty group_ranks.
+    # Temporarily hide the binding while forwarding device_id explicitly.
+    default_pg = _world.default_pg
+    saved_bound_device_id = (
+        getattr(default_pg, "bound_device_id", None) if default_pg is not None else None
     )
+    if saved_bound_device_id is not None:
+        default_pg.bound_device_id = None
+    try:
+        helper_kwargs: dict = {
+            "group_name": group_name,
+            "backend_options": backend_options,
+            "timeout": timeout,
+            "group_desc": group_name,
+        }
+        if saved_bound_device_id is not None:
+            helper_kwargs["device_id"] = saved_bound_device_id
+        pg, _ = _new_process_group_helper(
+            world_size,
+            rank,
+            [],
+            backend,
+            store,
+            **helper_kwargs,
+        )
+    finally:
+        if saved_bound_device_id is not None:
+            default_pg.bound_device_id = saved_bound_device_id
+    if pg is dist.GroupMember.NON_GROUP_MEMBER:
+        raise RuntimeError(
+            f"rank={rank} is not a member of custom process group {group_name!r}"
+        )
 
     _world.pg_group_ranks[pg] = {i: i for i in range(world_size)}
 

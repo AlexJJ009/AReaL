@@ -66,20 +66,42 @@ def init_custom_process_group(
 
     # NOTE: The pg_options parameter was renamed into backend_options in PyTorch 2.6.0
     # https://github.com/pytorch/pytorch/commit/a0c7029a75628cd5fa8df83c0de0ea98ee7fd844
-    # We need to determine the appropriate parameter name based on PyTorch version
+    from packaging.version import Version
+
     pg_options_param_name = (
-        "backend_options" if str(torch.__version__) >= "2.6" else "pg_options"
+        "backend_options"
+        if Version(torch.__version__.split("+", 1)[0]) >= Version("2.6.0")
+        else "pg_options"
     )
-    pg, _ = _new_process_group_helper(
-        world_size,
-        rank,
-        [],
-        backend,
-        store,
-        group_name=group_name,
-        **{pg_options_param_name: pg_options},
-        timeout=timeout,
+    default_pg = _world.default_pg
+    saved_bound_device_id = (
+        getattr(default_pg, "bound_device_id", None) if default_pg is not None else None
     )
+    if saved_bound_device_id is not None:
+        default_pg.bound_device_id = None
+    try:
+        helper_kwargs: dict = {
+            "group_name": group_name,
+            pg_options_param_name: pg_options,
+            "timeout": timeout,
+        }
+        if saved_bound_device_id is not None:
+            helper_kwargs["device_id"] = saved_bound_device_id
+        pg, _ = _new_process_group_helper(
+            world_size,
+            rank,
+            [],
+            backend,
+            store,
+            **helper_kwargs,
+        )
+    finally:
+        if saved_bound_device_id is not None:
+            default_pg.bound_device_id = saved_bound_device_id
+    if pg is dist.GroupMember.NON_GROUP_MEMBER:
+        raise RuntimeError(
+            f"rank={rank} is not a member of custom process group {group_name!r}"
+        )
     _world.pg_group_ranks[pg] = {i: i for i in range(world_size)}
     return pg
 

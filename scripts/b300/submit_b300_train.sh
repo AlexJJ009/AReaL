@@ -187,8 +187,11 @@ case "${NUM_GPUS}" in
     USER_MAX_RUN=64
     ;;
   2)
-    # 2x B300 sweet spot: GPU 0 hosts 3 Seen users (46%) + Policy SGLang (36%); GPU 1 hosts dedicated FSDP (d1p1t1)
-    TRAIN_GPUS="${GPU_ARR[0]},${GPU_ARR[1]}"
+    # 2x B300 sweet spot: LocalScheduler places actor(+critic) on CUDA_VISIBLE_DEVICES[0]
+    # and rollout on CUDA_VISIBLE_DEVICES[1]. Order TRAIN_GPUS as (GPU 1, GPU 0) so
+    # FSDP2 Actor+Critic gets dedicated GPU 1 (268 GiB) while Policy SGLang (36%) shares
+    # GPU 0 alongside the 3 Seen Qwen Users (46%) -> ~82% total on GPU 0, zero offload!
+    TRAIN_GPUS="${GPU_ARR[1]},${GPU_ARR[0]}"
     NUM_TRAIN_GPUS=2
     ACTOR_BACKEND="fsdp:d1p1t1"
     POLICY_SGLANG_MEM="0.36"
