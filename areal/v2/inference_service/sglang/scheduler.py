@@ -10,7 +10,6 @@ from typing import Any
 
 import torch.distributed as dist
 import zmq
-from sglang.srt.server_args import PortArgs, ServerArgs
 
 from areal.infra.rpc.serialization import serialize_value
 
@@ -145,27 +144,51 @@ class AwexSchedulerBridge:
 # ---------------------------------------------------------------------------
 
 
-def areal_run_scheduler_process(
-    server_args: ServerArgs,
-    port_args: PortArgs,
-    gpu_id: int,
-    tp_rank: int,
-    attn_cp_rank: int,
-    moe_dp_rank: int,
-    moe_ep_rank: int,
-    pp_rank: int,
-    dp_rank: int | None,
-    pipe_writer,
-) -> None:
+def areal_run_scheduler_process(*args: Any, **kwargs: Any) -> None:
     """Drop-in for ``sglang.srt.managers.scheduler.run_scheduler_process``.
 
-    Duplicated from SGLang source.  AReaL additions are between
-    ``# ---- BEGIN AREAL ----`` / ``# ---- END AREAL ----`` markers.
-
-    Deltas vs upstream:
-      1. After ``Scheduler()`` creation -> ``AwexSchedulerBridge(scheduler).bind()``
-      2. After ``Scheduler()`` creation -> ``PPSchedulerBridge(scheduler, server_args).bind()``
+    Supports both SGLang 0.5.10 (``configure_scheduler``) and SGLang >= 0.5.24
+    (``configure_scheduler_process`` / ``publish``) while binding
+    ``AwexSchedulerBridge`` and ``PPSchedulerBridge`` onto the created
+    ``Scheduler`` instance.
     """
+    from sglang.srt.managers import scheduler as sglang_scheduler_mod
+
+    from areal.v2.inference_service.sglang.pp_bridge import (
+        PPSchedulerBridge,
+    )
+
+    # SGLang >= 0.5.24 path: delegate directly to upstream run_scheduler_process
+    # while wrapping Scheduler.__init__ to bind AReaL's bridges cleanly.
+    if hasattr(sglang_scheduler_mod, "configure_scheduler_process"):
+        orig_scheduler_cls = sglang_scheduler_mod.Scheduler
+
+        class _ArealBoundScheduler(orig_scheduler_cls):  # type: ignore[misc,valid-type]
+            def __init__(self, *s_args: Any, **s_kwargs: Any) -> None:
+                super().__init__(*s_args, **s_kwargs)
+                AwexSchedulerBridge(self).bind()
+                PPSchedulerBridge(self, self.server_args).bind()
+
+        sglang_scheduler_mod.Scheduler = _ArealBoundScheduler
+        try:
+            sglang_scheduler_mod.run_scheduler_process(*args, **kwargs)
+        finally:
+            sglang_scheduler_mod.Scheduler = orig_scheduler_cls
+        return
+
+    # Legacy SGLang 0.5.10 path (unchanged).
+    (
+        server_args,
+        port_args,
+        gpu_id,
+        tp_rank,
+        attn_cp_rank,
+        moe_dp_rank,
+        moe_ep_rank,
+        pp_rank,
+        dp_rank,
+        pipe_writer,
+    ) = args
     import signal
 
     import psutil
@@ -185,10 +208,6 @@ def areal_run_scheduler_process(
         numa_bind_to_node,
     )
     from sglang.utils import get_exception_traceback
-
-    from areal.v2.inference_service.sglang.pp_bridge import (
-        PPSchedulerBridge,
-    )
 
     logger = logging.getLogger(__name__)
     dp_rank = configure_scheduler(

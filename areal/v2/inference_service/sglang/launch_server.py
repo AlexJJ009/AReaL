@@ -10,11 +10,24 @@
 
 from __future__ import annotations
 
+import inspect
 import os
 import sys
 
 
+def _suppress_noisy_warnings() -> None:
+    try:
+        from sglang.srt.utils.common import suppress_noisy_warnings
+    except ImportError:
+        try:
+            from sglang.srt.utils.log_utils import suppress_noisy_warnings
+        except ImportError:
+            return
+    suppress_noisy_warnings()
+
+
 def areal_launch_server(server_args) -> None:
+    from sglang.srt.entrypoints import http_server
     from sglang.srt.entrypoints.engine import Engine, init_tokenizer_manager
     from sglang.srt.entrypoints.http_server import (
         _execute_server_warmup,
@@ -38,53 +51,77 @@ def areal_launch_server(server_args) -> None:
     result_ipc = create_result_ipc()
     # ---- END AREAL ----
 
-    (
-        tokenizer_manager,
-        template_manager,
-        port_args,
-        scheduler_init_result,
-        subprocess_watchdog,
-    ) = Engine._launch_subprocesses(
-        server_args=server_args,
-        init_tokenizer_manager_func=init_tokenizer_manager,
-        # ---- BEGIN AREAL ----
-        run_scheduler_process_func=areal_run_scheduler_process,
-        # ---- END AREAL ----
-        run_detokenizer_process_func=run_detokenizer_process,
+    reserve_http_socket = getattr(http_server, "_reserve_http_socket", None)
+    setup_params = inspect.signature(_setup_and_run_http_server).parameters
+    reserved_socket = (
+        reserve_http_socket(server_args)
+        if reserve_http_socket is not None and "reserved_socket" in setup_params
+        else None
     )
-
-    # ---- BEGIN AREAL ----
-    if tokenizer_manager is None:
-        return
-    # ---- END AREAL ----
-
-    # ---- BEGIN AREAL ----
-    rpc_proxy = RpcProxy(port_args, result_ipc)
-    register_awex_endpoints(app, rpc_proxy)
-    # ---- END AREAL ----
+    reserved_metrics_socket = None
 
     try:
-        _setup_and_run_http_server(
-            server_args,
+        launch_result = Engine._launch_subprocesses(
+            server_args=server_args,
+            init_tokenizer_manager_func=init_tokenizer_manager,
+            # ---- BEGIN AREAL ----
+            run_scheduler_process_func=areal_run_scheduler_process,
+            # ---- END AREAL ----
+            run_detokenizer_process_func=run_detokenizer_process,
+        )
+        (
             tokenizer_manager,
             template_manager,
             port_args,
-            scheduler_init_result.scheduler_infos,
+            scheduler_init_result,
             subprocess_watchdog,
-            execute_warmup_func=_execute_server_warmup,
+        ) = launch_result[:5]
+        reserved_metrics_socket = getattr(
+            scheduler_init_result, "reserved_metrics_socket", None
         )
-    finally:
+
         # ---- BEGIN AREAL ----
-        rpc_proxy.close()
+        if tokenizer_manager is None:
+            return
         # ---- END AREAL ----
+
+        # ---- BEGIN AREAL ----
+        rpc_proxy = RpcProxy(port_args, result_ipc)
+        register_awex_endpoints(app, rpc_proxy)
+        # ---- END AREAL ----
+
+        setup_kwargs: dict = {"execute_warmup_func": _execute_server_warmup}
+        if "reserved_socket" in setup_params:
+            setup_kwargs["reserved_socket"] = reserved_socket
+        if "reserved_metrics_socket" in setup_params:
+            setup_kwargs["reserved_metrics_socket"] = reserved_metrics_socket
+
+        try:
+            _setup_and_run_http_server(
+                server_args,
+                tokenizer_manager,
+                template_manager,
+                port_args,
+                scheduler_init_result.scheduler_infos,
+                subprocess_watchdog,
+                **setup_kwargs,
+            )
+        finally:
+            # ---- BEGIN AREAL ----
+            rpc_proxy.close()
+            # ---- END AREAL ----
+    finally:
+        if reserved_socket is not None:
+            reserved_socket.close()
+        if reserved_metrics_socket is not None:
+            reserved_metrics_socket.close()
 
 
 if __name__ == "__main__":
     from sglang.srt.server_args import prepare_server_args
     from sglang.srt.utils import kill_process_tree
-    from sglang.srt.utils.common import suppress_noisy_warnings
 
-    suppress_noisy_warnings()
+    _suppress_noisy_warnings()
 
     server_args = prepare_server_args(sys.argv[1:])
 
