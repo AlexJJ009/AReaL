@@ -1,33 +1,35 @@
 #!/usr/bin/env bash
-# areal-ssh: run a command on an AiLab machine of the AReaL workspace, retrying only
-# connection-setup failures. Robustness mechanisms adapted from phai-relay's phai-ssh (2026-11-19).
+# areal-ssh: run a command in the remote AReaL workspace (default: dynamic PHAI H200 Pod),
+# retrying only connection-setup failures. Transport hardening aligned with phai-ssh-h200.
 #
-# Usage: areal-ssh [--on gpu|dev] [--deadline SECONDS] [--raw] [ssh options...] 'remote command'
-#        areal-ssh [--on gpu|dev] 'bash -s' < script.sh    # stdin is buffered and replayed on retry
+# Usage: areal-ssh [--on gpu|h200|dev] [--deadline SECONDS] [--raw] [ssh options...] 'remote command'
+#        areal-ssh 'bash -s' < script.sh    # stdin is buffered and replayed on retry
 #
-# Targets (both mount the same GPFS workspace, so either can edit the checkout):
-#   --on gpu (default)  the GPU worker pod   (~/.ssh/config host areal-gpu; override AREAL_GPU_HOST)
-#   --on dev            the dev machine      (~/.ssh/config host phai-ailab; override AREAL_DEV_HOST)
+# Targets:
+#   --on gpu|h200 (default: gpu)  active GPU host (`phai-h200` via ~/.ssh/config.d/phai-h200.conf;
+#                                 declared in workspace.env as AREAL_GPU_HOST; override via
+#                                 AREAL_H200_HOST / AREAL_GPU_HOST / AREAL_SSH_HOST)
+#   --on dev                      legacy AiLab dev controller (`phai-ailab`; override AREAL_DEV_HOST)
 #
-# Two checks run inside the same SSH session that will run the command, before it:
-#   * Landing: on --on dev the remote hostname must match AREAL_DEV_HOSTNAME (declared once in
-#     workspace.env, synced to ~/.config/areal-ailab/workspace.env by wsl/install-wsl.sh). The
-#     platform's HA selector has answered "backup" while the primary was healthy, silently landing
-#     calls on a stale backup dev root (2026-11-19); a mismatch exits 99 instead of running the
-#     command against the wrong state. Pin a specific pod for --on gpu with AREAL_GPU_LANDING; pods
-#     rotate (their id is already in the SSH user), so there is no default hostname to expect there.
-#   * Workspace: $AREAL_REMOTE_ROOT/Areal/.git must exist, or the call exits 98. This catches a
-#     machine where the GPFS mount is missing, which is what a wrong landing looks like in practice.
-# The remote command then runs with the workspace environment ($AREAL_REMOTE_ROOT/bin/lib.sh: TMPDIR,
-# HOME, PATH with uv, LD_LIBRARY_PATH for the real driver, resolve, cwd=<checkout>) when
-# that file exists; --raw skips lib.sh but keeps both checks.
+# When the H200 Pod is re-rented with a new IP/port/HostKeyAlias, update only
+# ~/.ssh/config.d/phai-h200.conf (shared with phai-relay).
 #
-# The whole call, retries included, ends within --deadline (default 100 s), so it fits the Bash tool's
-# default 120 s foreground timeout. Retried: handshake resets/timeouts on either hop and a broken
-# ControlMaster socket (the master is stopped first, so the next attempt starts a fresh one).
-# Not retried: the remote command's own exit status, or a drop after the command started.
+# Two checks run inside the same SSH session before the command:
+#   * Landing: verifies remote hostname when expected (AREAL_H200_LANDING / AREAL_GPU_LANDING for
+#     gpu|h200; AREAL_DEV_LANDING or AREAL_DEV_HOSTNAME for dev). Mismatch exits 99.
+#   * Workspace: $AREAL_REMOTE_ROOT/Areal/.git must exist, or the call exits 98.
+# The remote command then runs with the workspace environment ($AREAL_REMOTE_ROOT/bin/lib.sh:
+# HOME, TMPDIR, PATH, pueue config detection, resolve, cwd=<checkout>) when that file exists;
+# --raw skips lib.sh while keeping both guards.
+#
+# The whole call, retries included, ends within --deadline (default 100 s). Retried: handshake
+# resets/timeouts and a dead ControlMaster socket (kept intact if `ssh -O check` shows it live,
+# unless AREAL_SSH_ALLOW_STOP_LIVE_MASTER=1). Not retried: the remote command's own exit status,
+# or a drop/timeout after the command started.
 set -u
 _env_override_root=${AREAL_REMOTE_ROOT-}
+_env_override_gpu_host=${AREAL_GPU_HOST-}
+_env_override_dev_host=${AREAL_DEV_HOST-}
 _script_dir=$(cd -- "$(dirname -- "$0")" && pwd)
 for _ws_env in "${AREAL_WORKSPACE_ENV:-$HOME/.config/areal-ailab/workspace.env}" "$_script_dir/../workspace.env"; do
   if [ -r "$_ws_env" ]; then
@@ -41,17 +43,39 @@ deadline=100
 raw=0
 while [ $# -gt 0 ]; do
   case $1 in
-    --on) on=$2; shift 2 ;;
-    --deadline) deadline=$2; shift 2 ;;
+    --on)
+      [ $# -ge 2 ] || { echo 'areal-ssh: --on requires a value' >&2; exit 2; }
+      on=$2; shift 2 ;;
+    --on=*) on=${1#--on=}; shift ;;
+    --deadline)
+      [ $# -ge 2 ] || { echo 'areal-ssh: --deadline requires a value' >&2; exit 2; }
+      deadline=$2; shift 2 ;;
+    --deadline=*) deadline=${1#--deadline=}; shift ;;
     --raw) raw=1; shift ;;
     *) break ;;
   esac
 done
+case $deadline in
+  ''|*[!0-9]*) echo "areal-ssh: invalid --deadline: $deadline" >&2; exit 2 ;;
+esac
+[ "$deadline" -gt 0 ] || { echo "areal-ssh: invalid --deadline: $deadline" >&2; exit 2; }
 
+default_gpu_host=${_env_override_gpu_host:-${AREAL_GPU_HOST:-phai-h200}}
+default_dev_host=${_env_override_dev_host:-${AREAL_DEV_HOST:-phai-ailab}}
 case $on in
-  gpu) host=${AREAL_GPU_HOST:-areal-gpu}; expect_landing=${AREAL_GPU_LANDING:-} ;;
-  dev) host=${AREAL_DEV_HOST:-phai-ailab}; expect_landing=${AREAL_DEV_LANDING:-${AREAL_DEV_HOSTNAME:-zhangzhixia}} ;;
-  *) echo "areal-ssh: --on gpu|dev" >&2; exit 2 ;;
+  gpu)
+    host=${AREAL_H200_HOST:-$default_gpu_host}
+    expect_landing=${AREAL_GPU_LANDING:-${AREAL_H200_LANDING:-}}
+    ;;
+  h200)
+    host=${AREAL_H200_HOST:-$default_gpu_host}
+    expect_landing=${AREAL_H200_LANDING:-${AREAL_GPU_LANDING:-}}
+    ;;
+  dev)
+    host=$default_dev_host
+    expect_landing=${AREAL_DEV_LANDING:-${AREAL_DEV_HOSTNAME:-zhangzhixia}}
+    ;;
+  *) echo "areal-ssh: --on gpu|h200|dev" >&2; exit 2 ;;
 esac
 host=${AREAL_SSH_HOST:-$host}
 remote_root=${_env_override_root:-${AREAL_WORKSPACE_ROOT:-/root/phai-data/lgx}}
@@ -67,8 +91,8 @@ valid_ssh_options() {
 }
 
 guarded_command() {  # guarded_command <command>
-  printf 'expected=%s\n' "$expect_landing"
-  printf 'root=%s\n' "$remote_root"
+  printf 'expected=%q\n' "$expect_landing"
+  printf 'root=%q\n' "$remote_root"
   cat <<'GUARD'
 if [ -n "$expected" ]; then
   actual=$(hostname) || { echo "areal-ssh: could not verify remote hostname" >&2; exit 99; }
@@ -105,15 +129,19 @@ while :; do
   attempt=$((attempt + 1))
   left=$(( end - $(date +%s) ))
   if [ "$left" -lt 5 ]; then echo "areal-ssh: deadline ${deadline}s reached after $((attempt - 1)) attempts" >&2; exit 255; fi
-  timeout "$left" ssh -o ConnectTimeout=20 "$host" "$@" < "$tmp/in" 2> "$tmp/err"
+  timeout "$left" ssh -o BatchMode=yes -o ConnectTimeout=30 "$host" "$@" < "$tmp/in" 2> "$tmp/err"
   rc=$?
   # The gateway's harmless host-key probe failure is not an error of this call.
-  grep -v 'client_global_hostkeys_prove_confirm' "$tmp/err" >&2
+  grep -v 'client_global_hostkeys_.*_confirm' "$tmp/err" >&2
   # 124: the deadline killed ssh; the command may or may not have run, so it is reported, not retried.
   [ "$rc" -eq 124 ] && { echo "areal-ssh: deadline ${deadline}s reached during attempt $attempt (not retried)" >&2; exit 124; }
   # Only a 255 with a setup-phase message is retried; anything else is the remote command's own result.
   if [ "$rc" -eq 255 ] && grep -Eq "$setup_error" "$tmp/err"; then
-    ssh -O stop "$host" 2>/dev/null
+    if [ "${AREAL_SSH_ALLOW_STOP_LIVE_MASTER:-0}" = "1" ] || ! ssh -O check "$host" >/dev/null 2>&1; then
+      ssh -O stop "$host" 2>/dev/null
+    else
+      echo "areal-ssh: ControlMaster for $host is still alive; keeping it intact" >&2
+    fi
   else
     exit "$rc"
   fi

@@ -1,37 +1,494 @@
-#!/usr/bin/env bash
-# Usage: areal-wait [--on gpu|dev] [--every SECONDS] [--max SECONDS] <kind> <args...>
-# Waits for a job in the AReaL workspace by polling its non-blocking bin/check.sh (kinds: job, pueue).
-# Start it with run_in_background; it exits 0 when the job finished (printing its result), 2 when
-# check.sh cannot tell eight polls in a row, 3 on timeout, 98/99 when areal-ssh could not verify the
-# machine it landed on. Connection failures are retried by areal-ssh and do not end the wait.
-#
-# One "cannot tell" is not enough to stop: a worktree that is being created, a log file not yet
-# written, or a single bad poll all look the same as a finished-but-broken job. A wrong machine
-# (98/99) does stop immediately -- polling a second machine's state would never become true.
-set -u
-ssh_tool="$(dirname -- "$0")/areal-ssh"
-on=gpu; every=30; max=14400
-while [ $# -gt 0 ]; do
-  case $1 in
-    --on) on=$2; shift 2 ;;
-    --every) every=$2; shift 2 ;;
-    --max) max=$2; shift 2 ;;
-    *) break ;;
-  esac
-done
-[ $# -ge 1 ] || { sed -n 2,6p "$0" >&2; exit 2; }
-check="${AREAL_REMOTE_ROOT:-/root/phai-data/lgx}/bin/check.sh"
-args=$(printf '%q ' "$@")
-end=$(( $(date +%s) + max ))
-out=; unsure=0
-while [ "$(date +%s)" -lt "$end" ]; do
-  out=$("$ssh_tool" --on "$on" --deadline 60 "$check $args" 2>/dev/null); rc=$?
-  case $rc in
-    0) printf '%s\n' "$out"; exit 0 ;;
-    2) unsure=$((unsure + 1)); [ "$unsure" -ge 8 ] && { printf '%s\n' "$out"; exit 2; } ;;
-    98|99) echo "areal-wait: areal-ssh could not verify the machine (exit $rc); stopping" >&2; exit "$rc" ;;
-    *) unsure=0 ;;
-  esac
-  sleep "$every"
-done
-echo "timeout after ${max}s: $out"; exit 3
+#!/usr/bin/env python3
+"""Wait for an AReaL remote job or pueue task over areal-ssh.
+
+Usage:
+  areal-wait [--on gpu|h200|dev] [--every SECONDS] [--max SECONDS] [--stall SECONDS]
+             [--fail-on REGEX] <kind> <args...>
+
+Kinds:
+  pueue <id> [id2 ...]      Wait for one or more pueue tasks across any group (`pueue status --json`).
+  job <log_path>            Wait for an atomic `<log_path>.rc` receipt (e.g. `/root/pod-bootstrap/run-job`).
+  job <branch> <task>       Wait for `bin/run-job.sh` writing `EXIT=<rc>` to
+                            `$D/_artifacts/<branch-slug>/<task>/logs/job.txt`.
+
+Exit codes (aligned with phai-wait):
+  0   All tracked tasks/jobs finished (prints final summary and log tail).
+  2   Usage error or 8 consecutive unknown polls.
+  3   --max timeout reached.
+  4   --stall seconds elapsed with no progress (observational; remote job is not killed).
+  5   --fail-on REGEX matched new log output (observational; remote job is not killed).
+  98  areal-ssh could not find $D/Areal/.git on the target machine (stops immediately).
+  99  areal-ssh landing hostname check failed (stops immediately).
+
+The remote probe function is sent verbatim over stdin to `areal-ssh --on <target> 'python3 -B -'`,
+so it requires no remote helper script or extra files beyond Python 3 (and `pueue` for kind=pueue).
+"""
+
+import argparse
+import contextlib
+import inspect
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+
+def probe(kind, args, fail_on, cursor):
+    """Self-contained remote probe executed on the target host via `python3 -B -`."""
+    import json
+    import os
+    import re
+    import subprocess
+    from pathlib import Path
+
+    def status(state, summary, watermark=None, matches=None, next_cursor=None):
+        result = {"state": state, "summary": summary, "watermark": watermark}
+        if matches:
+            result["matches"] = matches
+        if next_cursor is not None:
+            result["cursor"] = next_cursor
+        return result
+
+    def read_tail(path, lines=20, limit=3000):
+        try:
+            with path.open("rb") as fh:
+                fh.seek(0, os.SEEK_END)
+                size = fh.tell()
+                fh.seek(max(0, size - 65536))
+                data = fh.read().decode(errors="replace")
+        except OSError:
+            return ""
+        tail = "\n".join(data.splitlines()[-lines:])
+        return tail[-limit:]
+
+    def log_mark(path):
+        try:
+            st = path.stat()
+            return [st.st_ino, st.st_size, st.st_mtime_ns]
+        except OSError:
+            return None
+
+    def scan_log(path, pattern, cur):
+        if not pattern:
+            return [], cur
+        if not path or not path.exists():
+            return [], cur
+        try:
+            st = path.stat()
+        except OSError:
+            return [], cur
+        inode, size = st.st_ino, st.st_size
+        offset = 0
+        if (
+            isinstance(cur, list)
+            and len(cur) == 2
+            and cur[0] == inode
+            and cur[1] <= size
+        ):
+            offset = cur[1]
+        try:
+            with path.open("rb") as fh:
+                fh.seek(offset)
+                chunk = fh.read(min(size - offset, 2 * 1024 * 1024))
+                new_offset = fh.tell()
+        except OSError:
+            return [], cur
+        rx = re.compile(pattern)
+        matched = [
+            line
+            for line in chunk.decode(errors="replace").splitlines()
+            if rx.search(line)
+        ]
+        return matched[:20], [inode, new_offset]
+
+    def safe_is_dir(path):
+        try:
+            return path.is_dir()
+        except OSError:
+            return False
+
+    def safe_exists(path):
+        try:
+            return path.exists()
+        except OSError:
+            return False
+
+    def safe_is_file(path):
+        try:
+            return path.is_file()
+        except OSError:
+            return False
+
+    def resolve_pueue_log_dir():
+        candidates = []
+        xdg_data = os.environ.get("XDG_DATA_HOME")
+        if xdg_data:
+            candidates.append(Path(xdg_data) / "pueue" / "task_logs")
+        home = os.environ.get("HOME")
+        if home:
+            candidates.append(Path(home) / ".local" / "share" / "pueue" / "task_logs")
+        candidates.append(Path("/root/.local/share/pueue/task_logs"))
+        for d in candidates:
+            if safe_is_dir(d):
+                return d
+        return None
+
+    def parse_pueue_status(raw_status):
+        if isinstance(raw_status, dict):
+            if "Done" in raw_status:
+                done_info = raw_status["Done"]
+                res = (
+                    done_info.get("result")
+                    if isinstance(done_info, dict)
+                    else done_info
+                )
+                if isinstance(res, dict):
+                    res_str = next(iter(res.keys()))
+                    val = res[res_str]
+                    if res_str == "Failed" and isinstance(val, int):
+                        return "done", f"Failed({val})"
+                    return "done", f"{res_str}({val})"
+                return "done", str(res)
+            for key in ("Running", "Queued", "Stashed", "Paused", "Locked"):
+                if key in raw_status:
+                    return "running", key
+            first = next(iter(raw_status.keys()), "Unknown")
+            return "unknown", str(first)
+        text = str(raw_status)
+        if text in ("Running", "Queued", "Stashed", "Paused", "Locked"):
+            return "running", text
+        if text in ("Success", "Killed") or text.startswith("Failed"):
+            return "done", text
+        return "unknown", text
+
+    def pueue_env():
+        env = os.environ.copy()
+        home_secret = (
+            Path(env.get("HOME", "")) / ".local" / "share" / "pueue" / "shared_secret"
+        )
+        if not safe_is_file(home_secret) and safe_exists(
+            Path("/root/.local/share/pueue/pueue_root.socket")
+        ):
+            env.setdefault("PUEUE_CONFIG_PATH", "/root/.config/pueue/pueue.yml")
+            env.setdefault("XDG_DATA_HOME", "/root/.local/share")
+        return env
+
+    if kind == "pueue":
+        env = pueue_env()
+        try:
+            proc = subprocess.run(
+                ["pueue", "status", "--json"],
+                capture_output=True,
+                text=True,
+                timeout=20,
+                env=env,
+            )
+        except FileNotFoundError:
+            return status("unknown", "pueue is not installed on target host")
+        except Exception as exc:
+            return status("unknown", f"pueue status failed: {exc}")
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout).strip()[-1000:]
+            return status("unknown", f"pueue status exit {proc.returncode}: {err}")
+        try:
+            data = json.loads(proc.stdout)
+        except ValueError as exc:
+            return status("unknown", f"invalid pueue JSON: {exc}")
+        tasks = data.get("tasks") or {}
+        log_dir = resolve_pueue_log_dir()
+        cur_map = dict(cursor) if isinstance(cursor, dict) else {}
+        next_cur = dict(cur_map)
+        all_matches = []
+        marks = []
+        lines = []
+        overall = "done"
+
+        for raw_id in args:
+            tid = str(raw_id)
+            task = tasks.get(tid)
+            if task is None:
+                overall = "unknown"
+                lines.append(f"pueue #{tid}: not found")
+                marks.append([tid, "missing", None])
+                continue
+            state_kind, label_status = parse_pueue_status(task.get("status"))
+            grp = task.get("group", "?")
+            lbl = task.get("label") or ""
+            lbl_part = f" ({lbl})" if lbl else ""
+            log_path = (log_dir / f"{tid}.log") if log_dir else None
+            if log_path is not None and not log_path.exists():
+                log_path = None
+            if fail_on and log_path is not None:
+                m, nc = scan_log(log_path, fail_on, cur_map.get(tid))
+                if nc is not None:
+                    next_cur[tid] = nc
+                for line in m:
+                    all_matches.append(f"[#{tid}] {line}")
+            marks.append([tid, label_status, log_mark(log_path) if log_path else None])
+            if state_kind == "unknown":
+                overall = "unknown"
+            elif state_kind == "running" and overall != "unknown":
+                overall = "running"
+
+            header = f"pueue #{tid} [{grp}]{lbl_part}: {label_status}"
+            if state_kind == "done":
+                tail = read_tail(log_path, lines=20) if log_path else ""
+                if not tail:
+                    try:
+                        lp = subprocess.run(
+                            ["pueue", "log", "--lines", "20", tid],
+                            capture_output=True,
+                            text=True,
+                            timeout=10,
+                            env=env,
+                        )
+                        if lp.returncode == 0 and lp.stdout.strip():
+                            tail = lp.stdout.strip()[-2500:]
+                    except Exception:
+                        pass
+                lines.append(f"{header}\n{tail}".rstrip())
+            else:
+                last = read_tail(log_path, lines=1, limit=200) if log_path else ""
+                lines.append(f"{header}" + (f" | {last}" if last else ""))
+
+        if all_matches:
+            return status(
+                "running",
+                "\n".join(lines),
+                marks,
+                matches=all_matches,
+                next_cursor=next_cur,
+            )
+        return status(overall, "\n".join(lines), marks, next_cursor=next_cur)
+
+    if kind == "job":
+        if len(args) == 1:
+            log_path = Path(args[0])
+            rc_path = Path(f"{args[0]}.rc")
+            matches, next_cur = scan_log(log_path, fail_on, cursor)
+            mark = log_mark(log_path)
+            if rc_path.exists():
+                try:
+                    rc_text = rc_path.read_text(errors="replace").strip()
+                except OSError as exc:
+                    return status(
+                        "unknown",
+                        f"cannot read {rc_path}: {exc}",
+                        mark,
+                        next_cursor=next_cur,
+                    )
+                if matches:
+                    return status(
+                        "running", rc_text, mark, matches=matches, next_cursor=next_cur
+                    )
+                tail = read_tail(log_path, lines=20)
+                body = f"{rc_text}\n{tail}".rstrip() if tail else rc_text
+                return status("done", body, mark, next_cursor=next_cur)
+            if matches:
+                return status(
+                    "running",
+                    f"running: {log_path}",
+                    mark,
+                    matches=matches,
+                    next_cursor=next_cur,
+                )
+            if not log_path.exists():
+                return status(
+                    "unknown",
+                    f"waiting for {log_path} (not found)",
+                    mark,
+                    next_cursor=next_cur,
+                )
+            last = read_tail(log_path, lines=1, limit=200)
+            return status(
+                "running", f"running; last: {last}", mark, next_cursor=next_cur
+            )
+
+        if len(args) == 2:
+            branch, task_name = args
+            root = Path(
+                os.environ.get("D")
+                or os.environ.get("AREAL_WORKSPACE_ROOT")
+                or "/root/phai-data/lgx"
+            )
+            slug = branch.replace("/", "-")
+            log_path = root / "_artifacts" / slug / task_name / "logs" / "job.txt"
+            matches, next_cur = scan_log(log_path, fail_on, cursor)
+            mark = log_mark(log_path)
+            if not log_path.exists():
+                return status("unknown", f"no {log_path}", mark, next_cursor=next_cur)
+            if matches:
+                return status(
+                    "running",
+                    f"running: {log_path}",
+                    mark,
+                    matches=matches,
+                    next_cursor=next_cur,
+                )
+            try:
+                tail = read_tail(log_path, lines=20)
+                text = log_path.read_text(errors="replace")
+            except OSError as exc:
+                return status(
+                    "unknown",
+                    f"cannot read {log_path}: {exc}",
+                    mark,
+                    next_cursor=next_cur,
+                )
+            if re.search(r"^EXIT=", text, re.M):
+                return status("done", tail, mark, next_cursor=next_cur)
+            last = tail.splitlines()[-1][:160] if tail else ""
+            return status(
+                "running", f"running; last: {last}", mark, next_cursor=next_cur
+            )
+
+    return status("unknown", f"unsupported kind/args: {kind} {args}")
+
+
+def parse_options():
+    parser = argparse.ArgumentParser(
+        prog="areal-wait",
+        allow_abbrev=False,
+        description="Poll a remote AReaL pueue task or detached job over areal-ssh.",
+    )
+    parser.add_argument("--on", choices=("gpu", "h200", "dev"), default="gpu")
+
+    def seconds(text):
+        if not re.fullmatch(r"[0-9]+", text):
+            raise argparse.ArgumentTypeError("expected integer seconds")
+        return int(text)
+
+    parser.add_argument("--every", type=seconds, default=30)
+    parser.add_argument("--max", type=seconds, default=14400)
+    parser.add_argument("--stall", type=seconds, default=0)
+    parser.add_argument("--fail-on")
+    parser.add_argument("kind", choices=("pueue", "job"))
+    parser.add_argument("args", nargs=argparse.REMAINDER)
+    opts = parser.parse_args()
+    if opts.every <= 0 or opts.max <= 0 or opts.stall < 0:
+        parser.error("--every and --max must be positive and --stall non-negative")
+    if opts.kind == "pueue":
+        if not opts.args or not all(re.fullmatch(r"[0-9]+", a) for a in opts.args):
+            parser.error("pueue requires one or more numeric task IDs")
+    elif opts.kind == "job":
+        if len(opts.args) not in (1, 2) or not all(opts.args):
+            parser.error("job requires either <log_path> or <branch> <task>")
+    if opts.fail_on is not None:
+        try:
+            re.compile(opts.fail_on)
+        except (re.error, OverflowError) as exc:
+            parser.error(f"invalid --fail-on regex: {exc}")
+    return opts
+
+
+def poll(opts, source, cursor, deadline, end):
+    ssh_tool = Path(__file__).with_name("areal-ssh")
+    command = [
+        str(ssh_tool),
+        "--on",
+        opts.on,
+        "--deadline",
+        str(deadline),
+        "python3 -B -",
+    ]
+    params = (opts.kind, opts.args, opts.fail_on, cursor)
+    payload = source + f"\nimport json\nprint(json.dumps(probe(*{params!r})))\n"
+    with subprocess.Popen(
+        command,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    ) as proc:
+        try:
+            stdout, stderr = proc.communicate(
+                payload.encode(), timeout=max(1.0, end - time.monotonic())
+            )
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            raise
+    rc = proc.returncode
+    out = stdout.decode(errors="replace").rstrip("\n")
+    err = stderr.decode(errors="replace").rstrip("\n")
+    if rc in (98, 99):
+        print(
+            f"areal-wait: areal-ssh could not verify the machine (exit {rc}); stopping",
+            file=sys.stderr,
+        )
+        if err:
+            print(err, file=sys.stderr)
+        raise SystemExit(rc)
+    if rc == 0:
+        # Take the last non-empty JSON line in case lib.sh printed anything unexpected.
+        for line in reversed(out.splitlines()):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                result = json.loads(line)
+                if (
+                    isinstance(result, dict)
+                    and result.get("state") in ("done", "running", "unknown")
+                    and isinstance(result.get("summary"), str)
+                ):
+                    return result
+            except ValueError:
+                break
+    detail = (err or out)[-1500:]
+    return {"state": "unknown", "summary": f"probe exit {rc}: {detail}"}
+
+
+def main():
+    opts = parse_options()
+    source = inspect.getsource(probe)
+    now = time.monotonic()
+    end = now + opts.max
+    out = ""
+    unsure = 0
+    cursor = previous = since = None
+    note = "(observational: remote workload was not terminated)"
+    while True:
+        remaining = int(end - now)
+        if remaining < 5:
+            break
+        try:
+            result = poll(opts, source, cursor, min(60, remaining), end)
+        except subprocess.TimeoutExpired:
+            break
+        now = time.monotonic()
+        state, out = result["state"], result["summary"]
+        cursor = result.get("cursor", cursor)
+        if result.get("matches"):
+            print(f"FAIL-FAST matched /{opts.fail_on}/ {note}:")
+            print("\n".join(result["matches"])[:1500])
+            return 5
+        if state == "done":
+            print(out)
+            return 0
+        unsure = unsure + 1 if state == "unknown" else 0
+        if unsure >= 8:
+            print(out)
+            return 2
+        mark = result.get("watermark")
+        if state != "running":
+            since = None
+        elif since is None or previous != mark:
+            since, previous = now, mark
+        elif opts.stall and now - since >= opts.stall:
+            print(f"STALLED after {opts.stall}s without progress {note}:\n{out}")
+            return 4
+        sleep_for = min(opts.every, max(0.0, end - time.monotonic()))
+        if sleep_for > 0:
+            time.sleep(sleep_for)
+        now = time.monotonic()
+    print(f"timeout after {opts.max}s: {out}")
+    return 3
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -42,35 +42,45 @@ else
   say WARN "/usr/bin/nvidia-smi lists no GPU (fine on the dev machine, a problem on a worker)"
 fi
 
-# 3. The binaries live in $D/bin on GPFS, so they survive the pod; only their absence is news.
+# 3. Ensure required tools exist either on PATH (e.g. /usr/local/bin on Lium H200 Pods) or in $D/bin.
+export PATH="$D/home/.local/bin:$D/bin:$PATH"
 missing=
-for t in uv uvx pueue pueued; do [ -x "$D/bin/$t" ] || missing="$missing $t"; done
+for t in uv uvx pueue pueued; do command -v "$t" >/dev/null 2>&1 || missing="$missing $t"; done
 if [ -z "$missing" ]; then
-  say OK "binaries in $D/bin: uv uvx pueue pueued"
+  say OK "tools available: uv uvx pueue pueued"
 else
-  say FAIL "missing from $D/bin:$missing -- copy them from another machine; this worker has no egress"
+  say FAIL "missing tools:$missing (not in PATH or $D/bin)"
 fi
 
-# 4. pueued is a process, so a new pod always starts without one. Its config and state live under
-# $D/home on GPFS and survive; the socket is pod-local (see pueue.yml).
-export HOME="$D/home" XDG_CONFIG_HOME="$D/home/.config" XDG_DATA_HOME="$D/home/.local/share"
-if [ -x "$D/bin/pueued" ]; then
-  mkdir -p "$XDG_CONFIG_HOME/pueue" "$XDG_DATA_HOME/pueue" /run/areal-pueue
-  if [ -s "$XDG_CONFIG_HOME/pueue/pueue.yml" ]; then
-    say OK "pueue config $XDG_CONFIG_HOME/pueue/pueue.yml (kept)"
+# 4. Verify pueued. On shared DinD Pods (e.g. phai-h200), pod-bootstrap runs a system pueued under
+# /root/.local/share/pueue; reuse it instead of starting a conflicting second daemon. On disposable
+# AiLab pods, fall back to $D/home/.config/pueue and start $D/bin/pueued.
+if [ -S /root/.local/share/pueue/pueue_root.socket ] && [ ! -f "$D/home/.local/share/pueue/shared_secret" ]; then
+  if PUEUE_CONFIG_PATH=/root/.config/pueue/pueue.yml XDG_DATA_HOME=/root/.local/share pueue status > /dev/null 2>&1; then
+    say OK "system pueued already running (/root/.local/share/pueue)"
   else
-    install -m 644 "$HERE/pueue.yml" "$XDG_CONFIG_HOME/pueue/pueue.yml"
-    say OK "pueue config installed from $HERE/pueue.yml"
+    say FAIL "system pueue socket exists at /root/.local/share/pueue but pueue status failed"
   fi
-  if "$D/bin/pueue" status > /dev/null 2>&1; then
-    say OK "pueued already running"
-  else
-    "$D/bin/pueued" --daemonize > /dev/null 2>&1 || true
-    sleep 2
-    if "$D/bin/pueue" status > /dev/null 2>&1; then
-      say OK "pueued started ($("$D/bin/pueue" status 2>/dev/null | head -1))"
+else
+  export HOME="$D/home" XDG_CONFIG_HOME="$D/home/.config" XDG_DATA_HOME="$D/home/.local/share"
+  if command -v pueued >/dev/null 2>&1; then
+    mkdir -p "$XDG_CONFIG_HOME/pueue" "$XDG_DATA_HOME/pueue" /run/areal-pueue
+    if [ -s "$XDG_CONFIG_HOME/pueue/pueue.yml" ]; then
+      say OK "pueue config $XDG_CONFIG_HOME/pueue/pueue.yml (kept)"
     else
-      say FAIL "pueued did not come up; run $D/bin/pueued in the foreground to see why"
+      install -m 644 "$HERE/pueue.yml" "$XDG_CONFIG_HOME/pueue/pueue.yml"
+      say OK "pueue config installed from $HERE/pueue.yml"
+    fi
+    if pueue status > /dev/null 2>&1; then
+      say OK "pueued already running"
+    else
+      pueued --daemonize > /dev/null 2>&1 || true
+      sleep 2
+      if pueue status > /dev/null 2>&1; then
+        say OK "pueued started ($(pueue status 2>/dev/null | head -1))"
+      else
+        say FAIL "pueued did not come up; run pueued in the foreground to see why"
+      fi
     fi
   fi
 fi

@@ -11,6 +11,13 @@ _DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export D="$AREAL_WORKSPACE_ROOT"
 export HOME=$D/home
 export XDG_CACHE_HOME=$HOME/.cache XDG_STATE_HOME=$HOME/.local/state XDG_CONFIG_HOME=$HOME/.config
+# On shared Pods (e.g. Lium DinD H200) pueued runs as root under /root/.config/pueue and
+# /root/.local/share/pueue rather than $D/home. Point pueue at the system daemon whenever the
+# workspace has no dedicated pueue secret of its own.
+if [ ! -f "$HOME/.local/share/pueue/shared_secret" ] && [ -S /root/.local/share/pueue/pueue_root.socket ]; then
+  export PUEUE_CONFIG_PATH="${PUEUE_CONFIG_PATH:-/root/.config/pueue/pueue.yml}"
+  export XDG_DATA_HOME="${XDG_DATA_HOME:-/root/.local/share}"
+fi
 # uv's cache and interpreter directory come from workspace.env when it declares them (they
 # belong on GPFS, so venvs work from both machines); the fallback keeps older copies working.
 export UV_CACHE_DIR="${UV_CACHE_DIR:-$HOME/.cache/uv}"

@@ -66,46 +66,39 @@ toolkit's.
 
 ## WSL entry points (`wsl/`, installed via `wsl/install-wsl.sh`)
 
-`phai-ssh` and `phai-ssh-gpu` are the phai-relay project's general entry points to the
-same two machines. The tools below are this project's: run
-`AReaL/scripts/ailab/wsl/install-wsl.sh` to install them into `~/.local/bin` and sync
-`~/.config/areal-ailab/workspace.env`.
+`phai-ssh-h200` and `phai-wait` are the phai-relay project's general entry points. The
+tools below are this project's: run `AReaL/scripts/ailab/wsl/install-wsl.sh` to install
+them into `~/.local/bin` and sync `~/.config/areal-ailab/workspace.env`.
 
-| Tool                                                       | Use                                                                                                                           |
-| ---------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
-| `areal-ssh [--on gpu\|dev] [--deadline S] [--raw] 'cmd'`   | run a command with the workspace environment (`bin/lib.sh`); verifies where it landed, retries only connection-setup failures |
-| `areal-wait [--on …] [--every S] [--max S] job\|pueue ...` | poll `bin/check.sh` until the job ends; run it in the background                                                              |
+| Tool                                                                                                  | Use                                                                                                                               |
+| ----------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| `areal-ssh [--on gpu\|h200\|dev] [--deadline S] [--raw] 'cmd'`                                        | run a command with the workspace environment (`bin/lib.sh`); verifies landing + workspace, retries only connection-setup failures |
+| `areal-wait [--on gpu\|h200\|dev] [--every S] [--max S] [--stall S] [--fail-on REGEX] pueue\|job ...` | inline Python probe over `areal-ssh`: waits for `pueue <id...>` (any group), `job <log>` (atomic `.rc`), or `job <branch> <task>` |
 
-`--on gpu` (the default) is the GPU worker, `--on dev` the dev machine; both mount this
-workspace, so either can read and edit the checkout. The SSH hosts are the
-`~/.ssh/config` entries `areal-gpu` and `phai-ailab` (override with `AREAL_GPU_HOST` /
-`AREAL_DEV_HOST`, or `AREAL_SSH_HOST` for both); the remote workspace root and dev
-hostname come from `workspace.env`. **When the platform gives us a different worker,
-edit the `areal-gpu` entry's `User` and nothing else.**
+`--on gpu` (default, alias `--on h200`) targets the active H200 Pod
+(`AREAL_GPU_HOST=phai-h200` from `workspace.env`, resolved via
+`~/.ssh/config.d/phai-h200.conf` shared with `phai-relay`); `--on dev` targets the
+legacy AiLab dev controller (`phai-ailab`). **When the dynamic H200 Pod is re-rented,
+update only `~/.ssh/config.d/phai-h200.conf` (IP / Port / HostKeyAlias).**
 
 ### Landing checks
 
 Before the remote command runs, in the same SSH session:
 
-- `--on dev` requires the hostname to match `AREAL_DEV_HOSTNAME` (declared in
-  `workspace.env`, currently `zhangzhixia`). The platform's HA selector has previously
-  answered "backup" while the primary was healthy (2026-11-19); a mismatch exits **99**
-  rather than reading or writing the wrong machine's state. Pin a pod for `--on gpu`
-  with `AREAL_GPU_LANDING` when it matters; pods rotate and their id is already in the
-  SSH user, so nothing is expected there by default.
-- Both targets require `$AREAL_REMOTE_ROOT/Areal/.git` to exist, or the call exits
-  **98**. A missing GPFS mount is what a wrong landing looks like in practice.
+- Landing hostname check: verified when `AREAL_GPU_LANDING` / `AREAL_H200_LANDING` (for
+  `gpu|h200`) or `AREAL_DEV_LANDING` / `AREAL_DEV_HOSTNAME` (for `dev`) is set. Mismatch
+  exits **99**.
+- Workspace check: `$AREAL_REMOTE_ROOT/Areal/.git` must exist, or the call exits **98**.
 
-`areal-wait` stops immediately on 98/99 and tolerates eight consecutive "cannot tell"
-polls before giving up, because a worktree being created and a broken job look the same
-for one poll.
+`areal-wait` stops immediately on 98/99, exits **4** on `--stall`, **5** on `--fail-on`,
+**3** on `--max` timeout, and **2** after eight consecutive unknown polls.
 
 ```bash
-areal-ssh 'new-worktree.sh codex/<topic>'
-areal-ssh 'pueue add -- uv run pytest -q tests/test_x.py'
-areal-wait pueue <id>                                      # run_in_background
-areal-ssh 'run-job.sh codex/<topic> <task> -- uv run pytest -q tests/test_x.py'
-areal-wait job codex/<topic> <task>
+areal-ssh 'pueue status'
+areal-ssh 'pueue add -g cpu -- uv run pytest -q tests/test_x.py'
+areal-wait pueue <id> --stall 600 --fail-on 'Traceback|CUDA out of memory'   # run_in_background
+areal-wait job /path/to/run.log                                              # atomic run.log.rc receipt
+areal-wait job codex/<topic> <task>                                          # legacy run-job.sh receipt
 ```
 
 ## Moving code between WSL and the workspace

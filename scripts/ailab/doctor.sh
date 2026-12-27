@@ -28,10 +28,17 @@ files="bin/lib.sh bin/check.sh bin/run-job.sh bin/new-worktree.sh AGENTS.md"
 for f in $files; do
   [ -s "$D/$f" ] && say OK "$f" || say FAIL "missing $f"
 done
-tools="uv git python3"
+tools="uv git python3 pueue"
 for t in $tools; do
   command -v "$t" > /dev/null && say OK "tool $t -> $(command -v "$t")" || say FAIL "tool $t not on PATH"
 done
+if [ "$role" != dev ] && command -v pueue > /dev/null; then
+  if pueue status > /dev/null 2>&1; then
+    say OK "pueued reachable"
+  else
+    say WARN "pueued not reachable (check PUEUE_CONFIG_PATH/XDG_DATA_HOME or run bootstrap.sh)"
+  fi
+fi
 # The real driver is at /usr/lib/x86_64-linux-gnu; /bin/nvidia-smi in the worker's rootfs is a 0-byte stub.
 if [ "$role" = dev ]; then
   say SKIP "GPUs (role=dev; training and evaluation run on the GPU worker)"
