@@ -304,38 +304,50 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
             admin_api_key=self._admin_api_key,
         )
         episode_result: AgentWorkflowResult | None = None
-        async with proxy_client:
-            # Run the user code.
-            try:
-                rewards = await self._run_agent(proxy_client.session_api_key, data)
-            except Exception as exc:
-                logger.warning(
-                    "Agent task failed (%s: %s). This trajectory will be rejected.",
-                    type(exc).__name__,
-                    exc,
-                    exc_info=True,
-                )
+        rewards = None
+        try:
+            async with proxy_client:
+                # Run the user code.
+                try:
+                    rewards = await self._run_agent(proxy_client.session_api_key, data)
+                except Exception as exc:
+                    logger.warning(
+                        "Agent task failed (%s: %s). This trajectory will be rejected.",
+                        type(exc).__name__,
+                        exc,
+                        exc_info=True,
+                    )
+                    raise
+
+                if isinstance(rewards, AgentWorkflowResult):
+                    episode_result = rewards
+                    rewards = rewards.reward
+
+                # Assign rewards back according to user code output
+                if isinstance(rewards, dict):
+                    for completion_id, reward in rewards.items():
+                        await proxy_client.set_reward(completion_id, reward)
+                elif isinstance(rewards, float):
+                    await proxy_client.set_last_reward(rewards)
+                else:
+                    raise ValueError(f"Invalid reward type: {type(rewards)}")
+        except aiohttp.ClientResponseError as exc:
+            # Only an implicit last-reward write can legitimately have no target.
+            # Export may filter incomplete interactions, so use the raw end count.
+            if (
+                not isinstance(rewards, float)
+                or exc.status != 400
+                or proxy_client.interaction_count != 0
+            ):
                 raise
-
-            if isinstance(rewards, AgentWorkflowResult):
-                episode_result = rewards
-                rewards = rewards.reward
-
-            # Assign rewards back according to user code output
-            if isinstance(rewards, dict):
-                for completion_id, reward in rewards.items():
-                    await proxy_client.set_reward(completion_id, reward)
-            elif isinstance(rewards, float):
-                await proxy_client.set_last_reward(rewards)
-            else:
-                raise ValueError(f"Invalid reward type: {type(rewards)}")
-
-        # Apply turn-level discount and export interactions
-        interactions = await proxy_client.export_interactions(
-            discount=self.discount,
-            style=self.export_style,
-            drop_retry_orphans=self.drop_retry_orphans,
-        )
+            # The failed session was already finalized and discard was attempted.
+            interactions = {}
+        else:
+            interactions = await proxy_client.export_interactions(
+                discount=self.discount,
+                style=self.export_style,
+                drop_retry_orphans=self.drop_retry_orphans,
+            )
         await self._validate_exported_interactions(interactions, data)
         # The agent finished without calling the policy, so there is nothing to
         # train on. Reject it like an empty online session.
