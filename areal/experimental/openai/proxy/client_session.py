@@ -92,6 +92,7 @@ class OpenAIProxyClient:
         self.task_id = task_id
         self._admin_api_key = admin_api_key
         self.session_id: str | None = None
+        self.interaction_count: int | None = None
         self._session_api_key: str | None = None
 
     @property
@@ -203,6 +204,7 @@ class OpenAIProxyClient:
             ),
             headers=self._admin_auth_headers(),
         )
+        self.interaction_count = None
         self.session_id = data["session_id"]
         self._session_api_key = data["api_key"]
         return self
@@ -216,22 +218,37 @@ class OpenAIProxyClient:
         """End the RL session via HTTP request.
 
         Always attempts to end the session, even on exception, to avoid
-        leaving zombie sessions on the server.
+        leaving zombie sessions on the server. On failure, discard the
+        finished session without masking the original exception.
         """
         if self.session_id is None:
             return  # Session was never started
 
-        # Always try to end the session, even on exception
         try:
-            await post_json_with_retry(
+            data = await post_json_with_retry(
                 self._session,
                 url=f"{self.base_url}{RL_END_SESSION_PATHNAME}",
                 headers=self._session_auth_headers(),
             )
+            # A failed discard does not invalidate the worker's end receipt.
+            count = data.get("interaction_count") if isinstance(data, dict) else None
+            self.interaction_count = count if type(count) is int else None
+            if exc_val is not None:
+                # Export releases the worker cache and session key. Discard the
+                # response without deserializing a failed episode's rewards.
+                async with self._session.post(
+                    f"{self.base_url}{EXPORT_TRAJECTORIES_PATHNAME}",
+                    json={"session_id": self.session_id},
+                    headers=self._admin_auth_headers(),
+                    timeout=aiohttp.ClientTimeout(total=10),
+                ) as response:
+                    response.raise_for_status()
         except Exception as e:
-            # Raised errors will be properly handled by OpenAIProxyWorkflow
-            logger.warning(f"Failed to end session {self.session_id}: {e}")
-            raise
+            logger.warning(f"Failed to finalize session {self.session_id}: {e}")
+            if exc_val is None:
+                raise
+            # Preserve the original failure for the workflow's retry policy.
+            return
 
 
 async def post_json(
@@ -311,15 +328,7 @@ async def _set_reward(
     headers: dict[str, str] | None = None,
 ):
     payload = SetRewardRequest(interaction_id=interaction_id, reward=reward)
-    try:
-        await post_json_with_retry(
-            http_session, url=url, payload=payload, headers=headers
-        )
-    except aiohttp.ClientResponseError as e:
-        if e.status == 400:
-            logger.error(f"[error code {e.status}] Error setting reward: {e.message}")
-        else:
-            raise e
+    await post_json_with_retry(http_session, url=url, payload=payload, headers=headers)
 
 
 async def set_interaction_reward(
